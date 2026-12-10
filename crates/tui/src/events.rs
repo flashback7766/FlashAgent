@@ -633,10 +633,19 @@ impl App {
                 self.turn_outcome.reasoning_chars += text.chars().count();
                 self.turn_phase = TurnPhase::Thinking;
             }
+            LoopEvent::ToolPreparing { .. } => {
+                // The server is writing the call's arguments: the prompt was
+                // read and the answer has begun.
+                self.token_tracker.on_first_output();
+            }
             LoopEvent::ToolStarted { name, args_json, .. } => {
                 self.last_tool_name = Some(name.clone());
                 self.last_tool_args = args_json.clone();
                 self.turn_outcome.tool_calls += 1;
+                // The model answered — with a call instead of prose. The prefill
+                // line ends here either way; without this it counted on through
+                // the whole call.
+                self.token_tracker.on_first_output();
                 self.token_tracker.on_tool_call(name, args_json);
                 self.turn_phase = TurnPhase::Tool;
             }

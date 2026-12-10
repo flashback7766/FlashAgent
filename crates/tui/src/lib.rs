@@ -1363,7 +1363,7 @@ fn render_single_tool_body(call: &ToolCallRecord, waiting: bool) -> Vec<RenderLi
         "list_dir" | "glob" => {
             if let Some(result) = result { rows.extend(tool_views::directory_body(result)); }
         }
-        "edit_file" | "write_file" | "patch_file" => {
+        "edit" | "edit_file" | "write_file" | "patch_file" => {
             // A failed change may have partly happened. Its result says what
             // did; its proposed diff must not look like an applied change.
             if state != CallState::Failed {
@@ -1380,8 +1380,13 @@ fn render_single_tool_body(call: &ToolCallRecord, waiting: bool) -> Vec<RenderLi
                 }
             }
             if let Some(result) = result {
-                if !rows.is_empty() { rows.push((LineKind::Tool, String::new())); }
-                rows.extend(tool_views::plain_body(result, state == CallState::Failed));
+                // A change that applied says so in its diff; its result line
+                // ("applied 1 edit(s)") repeats what the diff already shows.
+                let echo_is_the_whole_answer = state == CallState::Done && call.diff.is_some();
+                if !echo_is_the_whole_answer {
+                    if !rows.is_empty() { rows.push((LineKind::Tool, String::new())); }
+                    rows.extend(tool_views::plain_body(result, state == CallState::Failed));
+                }
             }
         }
         "git_diff" => {
@@ -2959,6 +2964,32 @@ mod tests {
         assert!(dump.contains("Add a second println to main") && dump.contains("src/main.rs"), "{dump}");
         assert!(dump.contains("Requested change · original diff not retained"), "a replay does not invent a real diff: {dump}");
         assert_eq!(dump.chars().filter(|c| *c == '╭').count(), 1, "one coherent card");
+    }
+
+    #[test]
+    fn an_edit_card_shows_the_diff_instead_of_the_tools_own_echo() {
+        // The body used to fall through to the result text — "applied 1 edit(s)" —
+        // because only the old `edit_file` name was recognised, so the one row
+        // that carries the change showed a sentence about it instead.
+        let call = ToolCallRecord {
+            id: "e".into(),
+            name: "edit".into(),
+            args_json: r#"{"path":"src/main.rs","edits":[{"old_string":"one","new_string":"one\ntwo"}]}"#.into(),
+            result: Some("applied 1 edit(s) to src/main.rs".into()),
+            is_error: false,
+            is_running: false,
+            added: 1,
+            deleted: 0,
+            diff: Some("+    two\n".into()),
+            elapsed_ms: Some(12),
+        };
+        let body = render_single_tool_body(&call, false)
+            .iter()
+            .map(|(_, text)| strip_ansi(text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("two"), "the diff is not in the body: {body}");
+        assert!(!body.contains("applied 1 edit"), "the tool's echo is the body: {body}");
     }
 
 

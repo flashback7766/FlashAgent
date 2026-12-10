@@ -149,7 +149,7 @@ fn while_running(name: &str) -> WhileRunning {
         | "uninstall" | "migrate-memory" => WhileRunning::Refuse,
         _ if name.starts_with("skill:") => WhileRunning::Refuse,
         _ if name.is_empty() || name.contains(['/', '\\', '.']) => WhileRunning::Text,
-        _ if find_skill_file(name).is_some() => WhileRunning::Refuse,
+        _ if skill_text(name).is_some() => WhileRunning::Refuse,
         _ => WhileRunning::Unknown,
     }
 }
@@ -210,7 +210,7 @@ fn starts_a_turn(name: &str, arg: &str) -> bool {
     (name == "goal" && !arg.is_empty())
         || matches!(name, "regenerate" | "retry")
         || name.starts_with("skill:")
-        || find_skill_file(name).is_some()
+        || skill_text(name).is_some()
 }
 
 fn untracked_list(files: &[&str]) -> String {
@@ -460,7 +460,7 @@ impl App {
             _ => {
                 if let Some(skill) = name.strip_prefix("skill:") {
                     self.run_skill(cx, skill);
-                } else if arg.is_empty() && find_skill_file(name).is_some() {
+                } else if arg.is_empty() && skill_text(name).is_some() {
                     self.run_skill(cx, name);
                 } else if name.is_empty() || name.contains(['/', '\\', '.']) {
                     self.input.set(typed);
@@ -719,7 +719,7 @@ impl App {
 
     fn run_skill(&mut self, cx: &LoopCtx<'_>, name: &str) {
         let name = name.trim();
-        let Some(skill_content) = find_skill_file(name).and_then(|p| std::fs::read_to_string(p).ok()) else {
+        let Some(skill_content) = skill_text(name) else {
             // A name that is close to one of the skills is that one, said out
             // loud: a typo should not need a search.
             let skills = flashagent_tui::autocomplete::load_skills(std::path::Path::new("."));

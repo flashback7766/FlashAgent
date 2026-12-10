@@ -16,8 +16,7 @@ fn skill_dirs(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-fn description(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+fn description(text: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
         for key in ["description:", "Description:", "Trigger:"] {
@@ -56,13 +55,19 @@ pub fn skill(cwd: &Path, home: Option<&Path>, action: &str, name: Option<&str>) 
                     if rows.iter().any(|(known, _)| known == stem) {
                         continue;
                     }
-                    rows.push((stem.to_string(), description(&path).unwrap_or_default()));
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    rows.push((stem.to_string(), description(&text).unwrap_or_default()));
                 }
             }
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-            if rows.is_empty() {
-                return Ok("No skills yet. Add .agents/skills/<name>.md to the project, or ~/.flashagent/skills/<name>.md for every project.".to_string());
+            // What ships in the binary comes last: a file with the same name
+            // is the owner's version of it.
+            for skill in crate::builtin_skills::BUILTIN_SKILLS {
+                if rows.iter().any(|(known, _)| known == skill.name) {
+                    continue;
+                }
+                rows.push((skill.name.to_string(), description(skill.text).unwrap_or_default()));
             }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(rows
                 .into_iter()
                 .map(|(name, what)| if what.is_empty() { format!("- {name}") } else { format!("- {name} — {what}") })
@@ -73,11 +78,15 @@ pub fn skill(cwd: &Path, home: Option<&Path>, action: &str, name: Option<&str>) 
             let name = name.map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| {
                 ToolError::Other("skill run needs a name; `skill` with action list shows them".into())
             })?;
-            let path = find(cwd, home, name).ok_or_else(|| {
-                ToolError::Other(format!("no skill named '{name}'; `skill` with action list shows them"))
-            })?;
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| ToolError::Other(format!("skill {name}: {e}")))?;
+            let text = match find(cwd, home, name) {
+                Some(path) => std::fs::read_to_string(&path)
+                    .map_err(|e| ToolError::Other(format!("skill {name}: {e}")))?,
+                None => crate::builtin_skills::builtin_skill(name)
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        ToolError::Other(format!("no skill named '{name}'; `skill` with action list shows them"))
+                    })?,
+            };
             Ok(crate::truncate_output(format!("Execute skill: {name}\n\nSkill Instructions:\n{text}")))
         }
         other => Err(ToolError::Other(format!("skill: unknown action '{other}'; use list or run"))),

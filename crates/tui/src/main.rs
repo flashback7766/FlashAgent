@@ -2465,15 +2465,22 @@ fn spawn_turn(
     })
 }
 
-/// Project `.agents/skills` first, then `~/.flashagent/skills`.
-fn find_skill_file(name: &str) -> Option<std::path::PathBuf> {
+/// Project `.agents/skills` first, then `~/.flashagent/skills`, then the
+/// skills that ship in the binary. A file with the same name is the owner's
+/// version of that skill and wins over the built-in.
+fn skill_text(name: &str) -> Option<std::borrow::Cow<'static, str>> {
     if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
         return None;
     }
     let file = format!("{name}.md");
     let project = std::path::Path::new(".agents").join("skills").join(&file);
     let global = flashagent_home_dir().map(|h| h.join("skills").join(&file));
-    std::iter::once(project).chain(global).find(|p| p.is_file())
+    if let Some(path) = std::iter::once(project).chain(global).find(|p| p.is_file()) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return Some(text.into());
+        }
+    }
+    flashagent_tools::builtin_skills::builtin_skill(name).map(std::borrow::Cow::Borrowed)
 }
 
 #[cfg(test)]

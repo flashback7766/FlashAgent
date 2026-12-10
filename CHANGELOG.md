@@ -1,5 +1,24 @@
 # Changelog
 
+## b761 — Skills that ship in the binary, and a prefill line that knows when the answer began
+
+- **`/grill-me` works on a fresh install.** The skill and the `grilling` one
+  it calls are compiled into the binary instead of being expected in a folder:
+  `crates/tools/assets/skills/` with `include_str!`. A file with the same name
+  in `.agents/skills` or `~/.flashagent/skills` is still the owner's version
+  and wins, and the built-ins are listed by autocomplete and by the `skill`
+  tool like any other.
+- **The `edit` card shows the diff, not a sentence about it.** The body
+  rendered a real diff only for the old names (`edit_file`, `write_file`,
+  `patch_file`); a call to `edit` fell through to the tool's result text, so
+  the one row that carries the change said "applied 1 edit(s)". The diff is
+  the body now, and the echo line is dropped when the diff already says it.
+- **A reply that is only a tool call ends the prefill line.** The line was tied
+  to the first streamed text, so a model answering with a call and no prose
+  left it unset and the counter ran through the whole tool: the screen said a
+  request was still being read long after it had answered. The first output,
+  text or call, ends it now.
+
 ## b760 — The web asks for its token, and four tools become two
 
 - **A search no longer barges into the bot wall.** The free DuckDuckGo endpoint

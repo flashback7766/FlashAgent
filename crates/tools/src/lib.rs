@@ -2,6 +2,7 @@
 //! working directory.
 
 pub mod ask_user;
+pub mod builtin_skills;
 pub mod env_tools;
 pub mod fs_tools;
 pub mod git;

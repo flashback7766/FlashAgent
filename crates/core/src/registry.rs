@@ -595,7 +595,7 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "skill",
-        description: "List the skills in .agents/skills and ~/.flashagent/skills, or read one so you can follow it. Running a skill through this tool means reading its instructions for the current task.",
+        description: "List the skills available here — the project's .agents/skills, ~/.flashagent/skills, and the ones built into the app — or read one so you can follow it. Running a skill through this tool means reading its instructions for the current task.",
         params: &[SKILL_ACTION, SKILL_NAME],
         required: &["action"],
         has_header: true,

@@ -1364,6 +1364,28 @@ async fn sending_a_message_and_reviewing_a_child_run_through_the_real_composite(
 }
 
 #[tokio::test]
+async fn the_skills_that_ship_in_the_binary_need_no_file_on_disk() {
+    // `/grill-me` has to work on a fresh install, where neither the project
+    // nor the home folder has a skills directory yet.
+    let project = Project::new();
+    let listed = project.call("skill", serde_json::json!({ "action": "list" })).await;
+    assert!(listed.contains("grill-me"), "the built-in is not listed: {listed}");
+    assert!(listed.contains("A relentless interview"), "the built-in has no description: {listed}");
+    let read = project.call("skill", serde_json::json!({ "action": "run", "name": "grilling" })).await;
+    assert!(read.contains("design tree"), "the built-in was not read: {read}");
+}
+
+#[tokio::test]
+async fn a_file_with_the_name_of_a_builtin_skill_wins() {
+    let project = Project::new();
+    let dir = project.dir.join(".agents").join("skills");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("grilling.md"), "description: Mine\n\nMy own rules.\n").unwrap();
+    let read = project.call("skill", serde_json::json!({ "action": "run", "name": "grilling" })).await;
+    assert!(read.contains("My own rules"), "the file did not win over the built-in: {read}");
+}
+
+#[tokio::test]
 async fn a_skill_is_listed_and_read_as_instructions() {
     let project = Project::new();
     let dir = project.dir.join(".agents").join("skills");

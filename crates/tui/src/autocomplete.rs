@@ -272,6 +272,25 @@ pub fn is_complete_sub_command(input: &str) -> bool {
 }
 
 /// From `.agents/skills/*.md` and `~/.flashagent/skills/*.md`.
+/// The one line a skill says about itself: `description:` in the frontmatter,
+/// or the `Trigger:` spelling older files use.
+pub fn skill_description(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Trigger:")
+            .or_else(|| trimmed.strip_prefix("description:"))
+            .or_else(|| trimmed.strip_prefix("Description:"))
+        {
+            let text = rest.trim().trim_matches('"').trim();
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn load_skills(cwd: &Path) -> Vec<AutocompleteItem> {
     let mut skills = Vec::new();
     let mut scanned_dirs = vec![cwd.join(".agents").join("skills")];
@@ -295,24 +314,8 @@ pub fn load_skills(cwd: &Path) -> Vec<AutocompleteItem> {
             };
 
             let desc = if let Ok(content) = std::fs::read_to_string(&path) {
-                let mut found_desc = None;
-                // `description:` is the frontmatter key skill files actually use; reading
-                // only `Trigger:` ignored it.
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed
-                        .strip_prefix("Trigger:")
-                        .or_else(|| trimmed.strip_prefix("description:"))
-                        .or_else(|| trimmed.strip_prefix("Description:"))
-                    {
-                        let text = rest.trim().trim_matches('"').trim();
-                        if !text.is_empty() {
-                            found_desc = Some(text.to_string());
-                            break;
-                        }
-                    }
-                }
-                found_desc.unwrap_or_else(|| format!("Skill defined in {}", path.file_name().unwrap_or_default().to_string_lossy()))
+                skill_description(&content)
+                    .unwrap_or_else(|| format!("Skill defined in {}", path.file_name().unwrap_or_default().to_string_lossy()))
             } else {
                 format!("Skill {stem}")
             };
@@ -324,6 +327,21 @@ pub fn load_skills(cwd: &Path) -> Vec<AutocompleteItem> {
             if !skills.iter().any(|s: &AutocompleteItem| s.trigger == trigger) {
                 skills.push(AutocompleteItem::new(trigger, desc, AutocompleteCategory::Skill));
             }
+        }
+    }
+
+    // The skills that ship in the binary are listed like the rest. A file with
+    // the same name already pushed its trigger and stays the owner's version.
+    for builtin in flashagent_tools::builtin_skills::BUILTIN_SKILLS {
+        let desc = skill_description(builtin.text).unwrap_or_else(|| format!("Skill {}", builtin.name));
+        let short = format!("/{}", builtin.name);
+        let trigger = if builtin_commands().iter().any(|c| c.trigger == short) {
+            format!("/skill:{}", builtin.name)
+        } else {
+            short
+        };
+        if !skills.iter().any(|s: &AutocompleteItem| s.trigger == trigger) {
+            skills.push(AutocompleteItem::new(trigger, desc, AutocompleteCategory::Skill));
         }
     }
 
@@ -542,6 +560,26 @@ impl AutocompletePopup {
 
 #[cfg(test)]
 mod skill_tests {
+    #[test]
+    fn the_builtin_skills_are_listed_without_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = super::load_skills(dir.path());
+        let grill = items.iter().find(|i| i.trigger == "/grill-me").expect("/grill-me is listed");
+        assert!(grill.description.contains("relentless interview"), "{}", grill.description);
+        assert!(items.iter().any(|i| i.trigger == "/grilling"), "/grilling is listed too");
+    }
+
+    #[test]
+    fn a_file_with_the_name_of_a_builtin_skill_is_the_one_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join(".agents/skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(skills.join("grilling.md"), "description: Mine\n").unwrap();
+        let items = super::load_skills(dir.path());
+        let grill = items.iter().find(|i| i.trigger == "/grilling").expect("/grilling is listed");
+        assert_eq!(grill.description, "Mine");
+    }
+
     #[test]
     fn the_repository_ships_its_unslop_skill() {
         // The file is part of the repository: moving it, or dropping its

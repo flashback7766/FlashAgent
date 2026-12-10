@@ -122,32 +122,42 @@ impl TokenTracker {
         self.is_running = true;
     }
 
+    /// The request produced its first output, text or a tool call. A reply that
+    /// is nothing but a tool call used to leave this unset: the prefill line went
+    /// on counting through the whole tool, as if a request that had already
+    /// answered were still being read.
+    pub(crate) fn on_first_output(&mut self) {
+        if self.first_token_time.is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.first_token_time = Some(now);
+        if let Some(start) = self.turn_start_time {
+            let ttft = now.duration_since(start);
+            self.last_ttft = Some(ttft);
+            let prompt = self.prompt_tokens.unwrap_or(0);
+            // What the server read of this prompt is not known yet, and the
+            // last turn's share is not a substitute: a sample recorded with a
+            // borrowed cache hit is a wrong measurement that the real usage
+            // only corrects afterwards. So the whole prompt is taken as read,
+            // and only a server that prices nothing at all gets this recorded.
+            let cached = 0;
+            let eval = prompt.saturating_sub(cached).max(1);
+            let spd = eval as f64 / ttft.as_secs_f64().max(0.001);
+            self.last_prefill_speed = Some(spd);
+            if !self.reported_usage {
+                self.prefill_tracker.record(&self.model, prompt, cached, ttft);
+            }
+        }
+    }
+
     pub(crate) fn on_delta(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         self.request_text.push_str(text);
         let now = std::time::Instant::now();
-        if self.first_token_time.is_none() {
-            self.first_token_time = Some(now);
-            if let Some(start) = self.turn_start_time {
-                let ttft = now.duration_since(start);
-                self.last_ttft = Some(ttft);
-                let prompt = self.prompt_tokens.unwrap_or(0);
-                // What the server read of this prompt is not known yet, and the
-                // last turn's share is not a substitute: a sample recorded with a
-                // borrowed cache hit is a wrong measurement that the real usage
-                // only corrects afterwards. So the whole prompt is taken as read,
-                // and only a server that prices nothing at all gets this recorded.
-                let cached = 0;
-                let eval = prompt.saturating_sub(cached).max(1);
-                let spd = eval as f64 / ttft.as_secs_f64().max(0.001);
-                self.last_prefill_speed = Some(spd);
-                if !self.reported_usage {
-                    self.prefill_tracker.record(&self.model, prompt, cached, ttft);
-                }
-            }
-        }
+        self.on_first_output();
         let count = flashagent_llm::count_tokens(&self.model, &self.request_text);
         let previous = self.request_tokens;
         self.request_tokens = count;
@@ -661,6 +671,19 @@ mod tests {
         t.on_usage(&usage(30));
         assert_eq!(t.turn_output(), 50, "20 for the first request plus 30 for the next");
         assert!(estimated > 20, "the deltas had over-counted, which is what made this worth correcting");
+    }
+
+    #[test]
+    fn a_reply_that_is_only_a_tool_call_ends_the_live_prefill_line() {
+        // The line was tied to the first streamed text. A model that answers
+        // with a call and no prose left it unset, so the counter ran through the
+        // whole tool and the screen claimed a request was still being read.
+        let mut t = TokenTracker::new("m".into());
+        t.on_turn_start("m".into(), 20_000);
+        t.on_request_start();
+        assert!(t.live_prefill_status(true).is_some(), "a request that has not answered yet is shown");
+        t.on_first_output();
+        assert!(t.live_prefill_status(true).is_none(), "the call is the answer: the prefill is over");
     }
 
     #[test]
