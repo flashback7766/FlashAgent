@@ -1,5 +1,14 @@
 # Changelog
 
+## b767 — The session lock builds where there is no /proc
+
+- **b766 did not build off Linux.** The lock's liveness check bound the pid on
+  every platform and used it only where `/proc` exists, so Windows and macOS
+  clippy stopped at `unused variable: pid`, and the dead-process test asserted
+  a `/proc` behaviour on a system that has none. The pid is read inside the
+  Linux branch now, the other platforms decide by the lock's age (half a day),
+  and that test runs where it can be true. Nothing changes on Linux.
+
 ## b766 — One window per session file
 
 - **Two windows on one session no longer eat each other's turns.** `--continue`

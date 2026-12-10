@@ -250,21 +250,23 @@ fn claim_session_in(dir: &std::path::Path, session_id: &str) -> Option<SessionCl
 }
 
 fn holder_is_alive(path: &std::path::Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else { return false };
-    let Ok(pid) = text.trim().parse::<u32>() else { return false };
     #[cfg(target_os = "linux")]
     {
+        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        let Ok(pid) = text.trim().parse::<u32>() else { return false };
         std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // No /proc to ask: a lock we cannot check is honoured for a day, which
-        // outlives any session, and then treated as stale.
+        // No /proc to ask whether that pid is still there, and a lock we cannot
+        // check is honoured for half a day — longer than any session — and then
+        // treated as stale rather than shutting the session out forever.
+        let _ = path;
         std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < std::time::Duration::from_secs(86_400))
+            .is_some_and(|age| age < std::time::Duration::from_secs(12 * 3600))
     }
 }
 
@@ -1515,6 +1517,7 @@ mod session_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_lock_left_by_a_dead_process_does_not_shut_the_session_forever() {
         let dir = tempfile::tempdir().unwrap();
