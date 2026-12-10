@@ -126,7 +126,9 @@ impl EffortMemory {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            // Whole or not at all: a crash while truncating the file used to
+            // leave half a JSON and lose every bias learned so far.
+            let _ = crate::paths::write_atomic(&path, json.as_bytes());
         }
     }
 

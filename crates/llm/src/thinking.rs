@@ -329,7 +329,7 @@ impl ThinkingProfile {
 
     pub fn resolve_effort(&self, intent: crate::types::ThinkingEffort) -> Option<&str> {
         match intent {
-            crate::types::ThinkingEffort::Auto => {
+            crate::types::ThinkingEffort::Auto | crate::types::ThinkingEffort::TgbotAuto => {
                 // Auto without message context: the default preset, else the max.
                 self.default_preset.as_deref().or_else(|| self.max_effort())
             }
@@ -364,6 +364,23 @@ impl ThinkingProfile {
         let at = self.ladder_index(Self::analyze_turn_complexity(messages)) as i32;
         // Never more than one step: switching presets between steps costs the
         // backend its prefix cache, and the cache is worth more than the step.
+        let moved = (at + i32::from(bias).clamp(-1, 1)).clamp(0, last) as usize;
+        self.presets.get(moved).map(String::as_str)
+    }
+
+    /// Telegram bot auto mode: isolates the member's actual message from
+    /// room background, envelopes and targeting notes, then maps onto the
+    /// model's ladder (e.g. `low` / `high` / `max` on DeepSeek).
+    pub fn resolve_tgbot_biased(
+        &self,
+        messages: &[crate::types::ChatMessage],
+        bias: i8,
+    ) -> Option<&str> {
+        if !self.supported || self.presets.is_empty() {
+            return None;
+        }
+        let last = self.presets.len() as i32 - 1;
+        let at = self.ladder_index(Self::analyze_tgbot_complexity(messages)) as i32;
         let moved = (at + i32::from(bias).clamp(-1, 1)).clamp(0, last) as usize;
         self.presets.get(moved).map(String::as_str)
     }
@@ -541,6 +558,7 @@ fn looks_like_failure(content: &str) -> bool {
     let c = content.trim();
     let lower = c.to_lowercase();
     lower.starts_with("error")
+        || lower.starts_with("err:")
         || lower.starts_with("failed")
         || c.contains("Traceback (most recent call last)")
         || c.contains("panicked at")
@@ -688,6 +706,146 @@ fn user_message_complexity(raw: &str) -> TaskComplexity {
         0 => TaskComplexity::Low,
         1..=2 => TaskComplexity::Medium,
         _ => TaskComplexity::High,
+    }
+}
+
+/// Strips Telegram bot wrappers (`[TURN_CONTEXT]`, `[фон комнаты ...]`,
+/// `[Ответь ровно на ...]`, `msg:N [role] who: `, `@bot`) so room background
+/// never pollutes complexity scoring. Returns `(clean_text, is_issue, has_media)`.
+fn extract_tgbot_turn(raw: &str) -> (String, bool, bool) {
+    let has_media = raw.contains("[скриншот сохранён:")
+        || raw.contains("[стикер")
+        || raw.contains("[GIF");
+    let is_issue = raw.contains("просит завести issue:")
+        || raw.contains("thread: report-")
+        || raw.contains("sender: report:");
+
+    let mut s = Self::user_text(raw);
+    if let Some(rest) = s.strip_prefix("[TURN_CONTEXT]") {
+        if let Some((_first_line, tail)) = rest.split_once('\n') {
+            s = tail.trim();
+        }
+    }
+
+    for marker in [
+        "\n\n[фон комнаты",
+        "\n\n[Ответь ровно на",
+        "\n\n[скриншот сохранён:",
+        "\n[скриншот сохранён:",
+    ] {
+        if let Some((head, _)) = s.split_once(marker) {
+            s = head.trim();
+        }
+    }
+
+    if let Some((_, after_issue)) = s.split_once("просит завести issue:") {
+        let trimmed = after_issue.trim();
+        if let Some(inner) = trimmed.strip_prefix('«') {
+            if let Some((body, _)) = inner.split_once('»') {
+                s = body.trim();
+            } else {
+                s = inner.trim();
+            }
+        } else {
+            s = trimmed;
+        }
+    } else if s.starts_with("msg:") {
+        if let Some(colon) = s.find("): ") {
+            s = s[colon + 3..].trim();
+        } else if let Some(colon) = s.find(": ") {
+            s = s[colon + 2..].trim();
+        }
+    }
+
+    while let Some(rest) = s.strip_prefix('@') {
+        match rest.split_once(char::is_whitespace) {
+            Some((_mention, tail)) => s = tail.trim_start(),
+            None => {
+                s = "";
+                break;
+            }
+        }
+    }
+
+    (s.to_string(), is_issue, has_media)
+}
+
+/// Complexity classifier tuned for Telegram community/dev rooms.
+pub fn analyze_tgbot_complexity(messages: &[crate::types::ChatMessage]) -> TaskComplexity {
+    use crate::types::Role;
+
+    let Some(last) = messages.last() else {
+        return TaskComplexity::Medium;
+    };
+    let last_failed = last.role == Role::Tool && Self::looks_like_failure(&last.content);
+
+    let Some(user_msg) = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::User)
+        .find(|m| {
+            let (clean, _, _) = Self::extract_tgbot_turn(&m.content);
+            !Self::is_bare_acknowledgement(&clean)
+        })
+    else {
+        return if last_failed {
+            TaskComplexity::Low
+        } else {
+            TaskComplexity::Minimal
+        };
+    };
+
+    let (clean, is_issue, has_media) = Self::extract_tgbot_turn(&user_msg.content);
+    let lower = clean.to_lowercase();
+    let chars = clean.chars().count();
+
+    if let Some(explicit) = Self::explicit_override(&lower) {
+        return if last_failed { Self::raise(explicit) } else { explicit };
+    }
+
+    const LOG_OR_CODE: &[&str] = &[
+        "```", "traceback", "exception", "nullpointer", "panicked at", "fatal",
+        "at com.", "adb logcat", "jni", "stacktrace", "стектрейс",
+    ];
+    if LOG_OR_CODE.iter().any(|k| lower.contains(k)) {
+        return TaskComplexity::High;
+    }
+
+    const TROUBLE: &[&str] = &[
+        "вылета", "краш", "падает", "упал", "не играет", "не груз", "не загруж",
+        "не работа", "сломал", "ошибк", "баг", "почему не", "пропада", "зависа",
+        "лагает", "миграц", "авторизац", "токен", "cookie", "куки", "error",
+        "crash", "bug", "fail", "broken", "issue",
+    ];
+    let has_trouble = TROUBLE.iter().any(|k| lower.contains(k));
+
+    let multi_step = clean.lines().filter(|l| {
+        let t = l.trim_start();
+        t.starts_with("- ") || t.starts_with("* ") || t.starts_with(|c: char| c.is_ascii_digit())
+    }).count() >= 2
+        || lower.contains("потом")
+        || lower.contains("затем")
+        || lower.contains("и ещё")
+        || lower.contains("сразу на несколько");
+
+    let base = if crate::thinking::is_greeting_text(&clean)
+        || (chars <= 40 && !has_trouble && !is_issue && !has_media && !multi_step)
+    {
+        TaskComplexity::Minimal
+    } else if chars <= 110 && !has_trouble && !is_issue && !has_media && !multi_step {
+        TaskComplexity::Low
+    } else if (chars > 260 && (has_trouble || is_issue || multi_step))
+        || (multi_step && has_trouble)
+    {
+        TaskComplexity::High
+    } else {
+        TaskComplexity::Medium
+    };
+
+    if last_failed {
+        Self::raise(base)
+    } else {
+        base
     }
 }
 
@@ -2191,6 +2349,63 @@ mod tests {
         for bias in -1..=1 {
             assert_eq!(single.resolve_dynamic_biased(&[ChatMessage::user("Fix compilation error in main.rs")], bias), Some("medium"));
         }
+    }
+
+    #[test]
+    fn tgbot_auto_maps_three_level_deepseek_cleanly() {
+        let deepseek = ThinkingProfile {
+            presets: vec!["low".into(), "high".into(), "max".into()],
+            protocol: ThinkingProtocol::ReasoningEffort,
+            supported: true,
+            default_preset: Some("high".into()),
+        };
+
+        // Background chatter containing "подробно" and long text must NOT inflate a simple ping.
+        let ping_with_bg = vec![ChatMessage::user(
+            "[TURN_CONTEXT] sender: id:1 @owner flashback | role: owner | room: users | thread: msg:712\n\
+             msg:712 [владелец] flashback (@flashback2k) (id:6834341973): @FlashAgentb731bot жив?\n\n\
+             [фон комнаты — только чтобы понять текущее сообщение]\n\
+             юзер: подробно расскажи про все настройки эквалайзера и кроссфейда в приложении, очень длинный текст\n\n\
+             [Ответь ровно на msg:712 от flashback: остальные сообщения не адресаты.]",
+        )];
+        assert_eq!(deepseek.resolve_tgbot_biased(&ping_with_bg, 0), Some("low"));
+
+        let simple_faq = vec![ChatMessage::user(
+            "[TURN_CONTEXT] sender: id:7 @u Юзер | role: user | room: users | thread: msg:10\n\
+             msg:10 [юзер] Юзер (@u) (id:7): @bot где скачать последнюю версию apk?",
+        )];
+        assert_eq!(deepseek.resolve_tgbot_biased(&simple_faq, 0), Some("low"));
+
+        let bug_report = vec![ChatMessage::user(
+            "[TURN_CONTEXT] sender: id:7 @u Юзер | role: user | room: users | thread: msg:11\n\
+             msg:11 [юзер] Юзер (@u) (id:7): @bot у меня вылетает плеер при открытии очереди",
+        )];
+        assert_eq!(deepseek.resolve_tgbot_biased(&bug_report, 0), Some("high"));
+
+        let issue_with_shot = vec![ChatMessage::user(
+            "[TURN_CONTEXT] sender: id:7 @u Юзер | role: user | room: users | thread: report-12\n\
+             msg:12 Пользователь [юзер] Юзер (@u) (id:7) просит завести issue: «не ставится обложка».\n\
+             [скриншот сохранён: shots/1.webp — открой через read mode=image]",
+        )];
+        assert_eq!(deepseek.resolve_tgbot_biased(&issue_with_shot, 0), Some("high"));
+
+        let crash_trace = vec![ChatMessage::user(
+            "[TURN_CONTEXT] sender: id:7 @u Юзер | role: user | room: users | thread: msg:13\n\
+             msg:13 [юзер] Юзер (@u) (id:7): @bot NullPointerException at com.rentalx.playa.PlayerService",
+        )];
+        assert_eq!(deepseek.resolve_tgbot_biased(&crash_trace, 0), Some("max"));
+
+        let explicit_deep = vec![ChatMessage::user(
+            "[TURN_CONTEXT] sender: id:7 @u Юзер | role: user | room: users | thread: msg:14\n\
+             msg:14 [юзер] Юзер (@u) (id:7): @bot подробно разбери почему пропадает звук",
+        )];
+        assert_eq!(deepseek.resolve_tgbot_biased(&explicit_deep, 0), Some("max"));
+
+        let failed_tool = vec![
+            bug_report[0].clone(),
+            ChatMessage::tool_result("c1", "err: у Telegram нет сообщения 999"),
+        ];
+        assert_eq!(deepseek.resolve_tgbot_biased(&failed_tool, 0), Some("max"));
     }
 }
 

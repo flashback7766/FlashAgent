@@ -43,6 +43,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("Alt+Enter, Shift+Enter, Ctrl+J, \\ Enter", "a new line in the prompt"),
     ("\u{2190}/\u{2192}, Home/End, Ctrl+A/E, Ctrl+W, Ctrl+U, Alt+K", "move and delete in the prompt, as in a shell"),
     ("Ctrl+F", "search the prompts sent before"),
+    ("Ctrl+G", "park the prompt and bring it back (for typing /compact first)"),
     ("Ctrl+V", "paste a screenshot (Ctrl+Z takes it back); dropping an image works too"),
     ("Ctrl+K", "every command and menu, searchable"),
     ("Ctrl+B", "move the running shell command to the background"),

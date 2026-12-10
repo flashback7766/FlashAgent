@@ -83,6 +83,10 @@ pub trait WritePreview: Send + Sync {
 pub struct LoopConfig {
     /// `None` means unlimited.
     pub max_steps: Option<u32>,
+    /// Soft step nudge: after this many completed tool steps, inject a gentle
+    /// reminder to answer directly if enough facts are already gathered,
+    /// without cutting off tools or ending the turn. `None` disables it.
+    pub soft_step_limit: Option<u32>,
     /// Reaching `max_steps` asks the model to wrap up and says so in its
     /// history, rather than ending the run mid-thought. A run that ends on a
     /// hard limit keeps whatever it had already said, but a child that is cut
@@ -107,6 +111,14 @@ pub struct LoopConfig {
 pub enum LoopEvent {
     TurnDelta(String),
     ReasoningDelta(String),
+    /// The model is writing a tool call: its arguments arrive a piece at a
+    /// time, and a long one takes seconds. `args_delta` is a piece of the JSON,
+    /// not the whole of it, and the same call keeps the same `index`.
+    ToolPreparing {
+        index: usize,
+        name: String,
+        args_delta: String,
+    },
     ToolStarted {
         id: String,
         name: String,
@@ -461,7 +473,9 @@ impl AgentLoop {
         mut events: impl FnMut(LoopEvent),
     ) -> Result<(SharedHistory, DoneReason), LoopError> {
         let mut history = GrowingHistory::new(shared);
-        let specs = tools.specs();
+        let mut specs = tools.specs();
+        // Deterministic tool order keeps the provider's prompt prefix cache warm.
+        crate::registry::ordered_specs(&mut specs);
         let token_model = llm.token_model();
         let known_tools: HashSet<String> = specs.iter().map(|s| s.name.clone()).collect();
         let schemas: std::collections::HashMap<&str, serde_json::Value> =
@@ -497,6 +511,7 @@ impl AgentLoop {
 
         let mut step: u32 = 0;
         let mut wrapped_up = false;
+        let mut soft_nudged = false;
         // Steps bought by the wrap-up request. The request itself is worthless
         // without a step to answer in, so it grants one; a model that ignores it
         // and calls another tool is stopped at the very next boundary.
@@ -511,6 +526,17 @@ impl AgentLoop {
                 held_answer_back(&mut transient, &mut history);
                 events(LoopEvent::Done(reason));
                 return Ok((history.into_shared(), reason));
+            }
+            if let Some(soft) = self.config.soft_step_limit {
+                if !soft_nudged && step >= soft && self.config.max_steps.is_none_or(|m| soft < m) {
+                    soft_nudged = true;
+                    history.push(ChatMessage::user(format!(
+                        "{APP_NOTICE_OPENING} you have already spent {soft} tool steps on this turn. \
+                         If you already have enough information, answer the user directly now without \
+                         extra tool calls. Make another tool call only if strictly needed to avoid guessing. \
+                         {APP_NOTICE_CLOSING}"
+                    )));
+                }
             }
             if let Some(limit) = self.config.max_steps {
                 // Saturating: a caller may legitimately set `u32::MAX` as "no
@@ -751,6 +777,11 @@ impl AgentLoop {
                             call.name = name;
                         }
                         call.args_json.push_str(&args_delta);
+                        // The screen says what the model is preparing while its
+                        // arguments are still arriving: a long edit takes
+                        // seconds, and silence reads as a stall.
+                        let preparing = LoopEvent::ToolPreparing { index, name: call.name.clone(), args_delta };
+                        events(preparing);
                     }
                     LlmEvent::Usage(u) => {
                         merge_request_usage(&mut request_usage, u);
@@ -886,6 +917,7 @@ impl AgentLoop {
                     return Ok((history.into_shared(), DoneReason::Completed));
                 }
 
+                let turn_reacted = turn_has_telegram_react(&history);
                 let is_scratchpad = is_pure_thinking_scratchpad(&assistant_text);
                 let is_duplicate_reasoning = !assistant_reasoning.is_empty()
                     && (assistant_text.trim().starts_with("Thinking Process:")
@@ -893,7 +925,7 @@ impl AgentLoop {
                         || assistant_text.trim().starts_with("[Stage:")
                         || assistant_text.trim().starts_with("### Stage:"));
 
-                if (is_scratchpad || is_duplicate_reasoning) && stall_nudges < 1 {
+                if (is_scratchpad || is_duplicate_reasoning) && stall_nudges < 1 && !turn_reacted {
                     stall_nudges += 1;
                     turn_opts.thinking = flashagent_llm::ThinkingEffort::Low;
                     turn_opts.custom_effort = None;
@@ -933,7 +965,7 @@ impl AgentLoop {
                     }
                 }
 
-                if is_scratchpad || assistant_text.trim().is_empty() {
+                if (is_scratchpad || assistant_text.trim().is_empty()) && !turn_reacted {
                     let fallback_source = if assistant_text.trim().is_empty() {
                         &assistant_reasoning
                     } else {
@@ -960,6 +992,18 @@ impl AgentLoop {
                 // and the empty assistant message now in the history is one
                 // strict templates reject on the next request.
                 if assistant_text.trim().is_empty() {
+                    if turn_reacted {
+                        if let Some(mut last) = history.last().cloned() {
+                            if last.role == Role::Assistant && last.content.trim().is_empty() {
+                                last.content = "[react]".to_string();
+                                history.replace_last(last);
+                            }
+                        } else {
+                            history.push(ChatMessage::assistant("[react]".to_string()));
+                        }
+                        events(LoopEvent::Done(DoneReason::Completed));
+                        return Ok((history.into_shared(), DoneReason::Completed));
+                    }
                     let last_empty = history
                         .last()
                         .is_some_and(|m| m.role == Role::Assistant && m.content.trim().is_empty() && m.tool_calls.is_empty());
@@ -1247,6 +1291,35 @@ const CALL_WORDS: &[&str] = &["with", "using", "use", "call", "via", "through", 
 /// since has used, once the model has made some other call and then answered
 /// in prose. A name only mentioned ("why did write_file fail?") asks for
 /// nothing, and a reply that ends on a question hands the turn to the user.
+/// True when this turn already executed a Telegram `react` call without error,
+/// allowing the assistant to stay silent without triggering STALL_NUDGE or Failed.
+fn turn_has_telegram_react(history: &[ChatMessage]) -> bool {
+    let Some(start) = history.iter().rposition(is_prompt) else {
+        return false;
+    };
+    let mut reacted_ids: HashSet<&str> = HashSet::new();
+    for msg in &history[start..] {
+        for call in &msg.tool_calls {
+            if crate::registry::canonical_name(call.name.as_str()) == "telegram" {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&call.args_json) {
+                    if v.get("action").and_then(|a| a.as_str()) == Some("react") {
+                        reacted_ids.insert(call.id.as_str());
+                    }
+                }
+            }
+        }
+    }
+    if reacted_ids.is_empty() {
+        return false;
+    }
+    history[start..].iter().any(|m| {
+        m.role == Role::Tool
+            && !m.content.trim_start().starts_with("err:")
+            && (m.tool_call_id.as_deref().is_some_and(|id| reacted_ids.contains(id))
+                || reacted_ids.len() == 1)
+    })
+}
+
 pub(crate) fn named_tool_nudge(history: &[ChatMessage], specs: &[ToolSpec], reply: &str) -> Option<String> {
     let reply = reply.trim();
     if reply.is_empty() || reply.rsplit("\n\n").next().unwrap_or(reply).contains('?') {
@@ -1946,9 +2019,40 @@ mod tests {
         assert_eq!(calls[1].name, "read");
     }
 
+    /// The screen has to see the call being written, not only the finished
+    /// call: the arguments arrive a piece at a time and a long edit takes
+    /// seconds, during which the turn looked stalled.
     #[test]
-    fn stream_interruption_fails_loudly() {
+    fn a_call_being_written_is_announced_piece_by_piece() {
         let llm = MockLlm {
+            turns: std::sync::Mutex::new(vec![
+                MockTurn {
+                    events: vec![
+                        Ok(LlmEvent::ToolCallDelta { index: 0, id: Some("a".into()), name: Some("shell".into()), args_delta: "{\"comm".into() }),
+                        Ok(LlmEvent::ToolCallDelta { index: 0, id: None, name: None, args_delta: "and\":\"ls\"}".into() }),
+                        Ok(LlmEvent::Done(FinishReason::ToolUse)),
+                    ],
+                },
+                text_turn("ok"),
+            ]),
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let l = AgentLoop::new(LoopConfig::default(), Arc::new(AtomicBool::new(false)));
+        run_loop(&l, &llm, &MockTools::new(), move |event| sink.lock().unwrap().push(event));
+        let seen = seen.lock().unwrap();
+        let pieces: Vec<&str> = seen
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::ToolPreparing { name, args_delta, .. } if name == "shell" => Some(args_delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pieces, ["{\"comm", "and\":\"ls\"}"], "every piece reaches the screen with its tool: {seen:?}");
+    }
+
+    #[test]
+    fn stream_interruption_fails_loudly() {        let llm = MockLlm {
             turns: std::sync::Mutex::new(vec![MockTurn {
                 events: vec![
                     Ok(LlmEvent::TextDelta("part".into())),
@@ -3996,5 +4100,39 @@ mod tests {
         let mut inbox = inbox.into_inner().unwrap();
         inbox.turn_ended(false);
         assert_eq!(inbox.wake(false), None, "a delivered notice woke another turn");
+    }
+
+    #[test]
+    fn silent_telegram_react_completes_without_stall_nudge() {
+        let react_turn = MockTurn {
+            events: vec![
+                Ok(LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_react".into()),
+                    name: Some("telegram".into()),
+                    args_delta: r#"{"action":"react","msg_id":42,"emoji":"🔥"}"#.into(),
+                }),
+                Ok(LlmEvent::Done(FinishReason::ToolUse)),
+            ],
+        };
+        let empty_final = MockTurn {
+            events: vec![Ok(LlmEvent::Done(FinishReason::Stop))],
+        };
+        let llm = MockLlm {
+            turns: std::sync::Mutex::new(vec![react_turn, empty_final]),
+        };
+        let tools = MockTools::new();
+        let l = AgentLoop::new(LoopConfig::default(), Arc::new(AtomicBool::new(false)));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (history, done) = rt
+            .block_on(l.run(&llm, &tools, SharedHistory::new(vec![ChatMessage::user("Отличная сборка!")]), |_| {}))
+            .unwrap();
+        assert_eq!(done, DoneReason::Completed);
+        let history = history.snapshot();
+        assert_protocol_valid(&history);
+        assert_eq!(history.last().unwrap().role, Role::Assistant);
+        assert_eq!(history.last().unwrap().content, "[react]");
+        // Must have called the LLM only twice (no third stall_nudge retry).
+        assert!(llm.turns.lock().unwrap().is_empty());
     }
 }

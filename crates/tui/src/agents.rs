@@ -157,6 +157,14 @@ impl AgentTree {
                 child.phase = ChildPhase::Tooling(name.clone());
                 return set_doing(child, crate::i18n::tr_fill("calling {name}", &[("name", name)])) || chat_changed;
             }
+            // A child writing a call says so by name before the call exists:
+            // its row is a status, and "calling" is the honest word for it.
+            LoopEvent::ToolPreparing { name, .. } => {
+                if !name.is_empty() {
+                    child.phase = ChildPhase::Tooling(name.clone());
+                    return set_doing(child, crate::i18n::tr_fill("calling {name}", &[("name", name)])) || chat_changed;
+                }
+            }
             LoopEvent::ToolFinished { is_error, .. } => {
                 let name = child.current_call.take().map(|(n, _)| n).unwrap_or_else(|| "a tool".into());
                 // The result is in; the model has it and has not spoken yet.

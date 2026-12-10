@@ -68,7 +68,11 @@ fn abort_warm_task(warm: &mut Option<(u64, tokio::task::JoinHandle<bool>)>) {
 impl App {
     fn warm_key(&self, server: &str, perm: &'static PermissionedTools) -> (u64, Vec<ChatMessage>, Vec<flashagent_llm::ToolSpec>) {
         let messages = warm_messages(&self.history);
-        let specs = perm.specs();
+        let mut specs = perm.specs();
+        // The turn sends its tools in this order too. In any other order the
+        // warm-up warms a prefix the turn will not send, and the cache misses:
+        // the request is paid for and buys nothing.
+        flashagent_core::registry::ordered_specs(&mut specs);
         (prefix_key(server, &self.current_model, &messages, &specs), messages, specs)
     }
 
@@ -103,7 +107,10 @@ impl App {
         opts.max_tokens = Some(1);
         // Under "auto" the thinking switch depends on the unwritten prompt, and some
         // templates put it in the system turn; the warm-up assumes a task.
-        if opts.thinking == flashagent_llm::ThinkingEffort::Auto {
+        if matches!(
+            opts.thinking,
+            flashagent_llm::ThinkingEffort::Auto | flashagent_llm::ThinkingEffort::TgbotAuto
+        ) {
             opts.thinking = flashagent_llm::ThinkingEffort::Medium;
         }
         let source = source.clone();

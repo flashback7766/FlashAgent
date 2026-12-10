@@ -215,7 +215,7 @@ fn plan(client: &Client, model: &str, messages: &[ChatMessage], options: &TurnOp
     let base = client.base_url();
     // Adaptive thinking already sizes itself to each request, and an effort
     // that changed with each prompt would re-bill the whole conversation uncached.
-    let think = if family.mode == Mode::Adaptive && options.thinking == ThinkingEffort::Auto && options.custom_effort.is_none() {
+    let think = if family.mode == Mode::Adaptive && matches!(options.thinking, ThinkingEffort::Auto | ThinkingEffort::TgbotAuto) && options.custom_effort.is_none() {
         Think::Adaptive(None)
     } else {
         think_for(&family, client.resolve_effort(messages, options).as_deref())

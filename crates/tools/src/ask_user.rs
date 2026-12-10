@@ -397,6 +397,10 @@ pub async fn run_user_interaction(
             None => question,
         }
     };
+    // One deadline for every mode. It used to be read by `attach` and `form`
+    // alone, so a `handoff` or `steps` call in a room with nobody at the
+    // keyboard waited for ever, which is the hang the field exists to stop.
+    let deadline = args.timeout_secs.map(|s| std::time::Instant::now() + Duration::from_secs(s.min(3600)));
 
     match mode.as_str() {
         "ask" => {
@@ -466,7 +470,6 @@ pub async fn run_user_interaction(
                 .filter(|p| !p.is_empty())
                 .unwrap_or("Attach a file: type its path, or drop it here; one path per line.");
             let accept = args.accept.as_deref().unwrap_or("any");
-            let deadline = args.timeout_secs.map(|s| std::time::Instant::now() + Duration::from_secs(s.min(3600)));
             let question = with_why(format!("{prompt}\n\n(accepts: {accept})"));
             let (answer, _) = ask_once(gate, &question, None, false, deadline).await?;
             let paths = attached_paths(cwd, &answer);
@@ -508,7 +511,7 @@ pub async fn run_user_interaction(
                 path.display(),
                 if instructions.is_empty() { String::new() } else { format!("\n\n{instructions}") }
             ));
-            let (answer, _) = ask_once(gate, &question, Some(&["Done".into(), "Cancel".into()]), false, None).await?;
+            let (answer, _) = ask_once(gate, &question, Some(&["Done".into(), "Cancel".into()]), false, deadline).await?;
             if !answer.eq_ignore_ascii_case("done") {
                 return Ok("No handoff: the user cancelled.".to_string());
             }
@@ -529,7 +532,6 @@ pub async fn run_user_interaction(
             if args.fields.is_empty() {
                 return Err(ToolError::Other("user_interaction form needs fields".into()));
             }
-            let deadline = args.timeout_secs.map(|s| std::time::Instant::now() + Duration::from_secs(s.min(3600)));
             let mut values: Vec<(String, String)> = Vec::new();
             for field in &args.fields {
                 let label = field.label.as_deref().filter(|l| !l.is_empty()).unwrap_or(&field.name);
@@ -589,7 +591,7 @@ pub async fn run_user_interaction(
                     options.push("Back".into());
                 }
                 options.push("Stop".into());
-                let (answer, _) = ask_once(gate, &question, Some(&options), false, None).await?;
+                let (answer, _) = ask_once(gate, &question, Some(&options), false, deadline).await?;
                 match answer.trim().to_ascii_lowercase().as_str() {
                     "next" => at += 1,
                     "back" if at > 0 => at -= 1,

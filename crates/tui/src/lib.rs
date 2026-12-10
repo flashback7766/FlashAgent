@@ -372,8 +372,20 @@ pub fn content_width(cols: usize) -> usize {
 }
 
 #[derive(Default)]
+/// A tool call the model is still writing. Its arguments arrive a piece at a
+/// time, and the screen says what is being prepared before the call is whole
+/// enough to run: a long edit takes seconds, and silence reads as a stall.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDraft {
+    pub name: String,
+    pub args: String,
+}
+
+#[derive(Default)]
 pub struct ChatView {
     lines: Vec<ChatLine>,
+    /// The calls being written right now, by the stream's own index.
+    drafts: std::collections::BTreeMap<usize, ToolDraft>,
     /// An approval or question card is up: the call in flight has not run.
     awaiting_user: bool,
     /// The assistant line being streamed.
@@ -1178,6 +1190,14 @@ impl ChatView {
                 self.needs_reprint = true;
             }
             // Status line only, so the transcript does not gain a line per iteration.
+            LoopEvent::ToolPreparing { index, name, args_delta } => {
+                let draft = self.drafts.entry(*index).or_default();
+                if !name.is_empty() {
+                    draft.name = name.clone();
+                }
+                draft.args.push_str(args_delta);
+                self.needs_reprint = true;
+            }
             LoopEvent::StepStarted { .. } => {}
             LoopEvent::Done(reason) => {
                 self.streaming = None;
@@ -1187,7 +1207,7 @@ impl ChatView {
                     self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
                 }
                 self.open_tool = None;
-                // The enum's own name ("— StepLimit —") used to reach the chat.
+                self.drafts.clear();
                 let said = match reason {
                     flashagent_core::DoneReason::StepLimit => Some(crate::i18n::tr("stopped: the step limit was reached")),
                     flashagent_core::DoneReason::TokenBudget => Some(crate::i18n::tr("stopped: the token budget was spent")),
@@ -1690,7 +1710,7 @@ impl ChatView {
             let is_last_turn = i >= last_user_idx;
             // A card the user opened or folded by clicking keeps that.
             let is_expanded = line.is_expanded.unwrap_or(expansion.all || (expansion.last && is_last_turn));
-            if line.kind == LineKind::Tool || line.kind == LineKind::ToolError {
+            if matches!(line.kind, LineKind::Tool | LineKind::ToolError | LineKind::Subagent) {
                 let has_card = !line.tool_calls.is_empty() || line.tool_name.is_some() || line.details.is_some();
                 starts.last_mut().unwrap().3 = !is_expanded || has_card;
             }
@@ -1776,7 +1796,7 @@ impl ChatView {
                 }
             }
 
-            if line.kind == LineKind::Tool || line.kind == LineKind::ToolError {
+            if matches!(line.kind, LineKind::Tool | LineKind::ToolError | LineKind::Subagent) {
                 let has_card = !line.tool_calls.is_empty() || line.tool_name.is_some() || line.details.is_some();
                 let waiting = self.awaiting_user && self.open_tool == Some(i);
                 if is_expanded && has_card {
@@ -1856,7 +1876,7 @@ impl ChatView {
             let marks: Vec<(usize, usize, bool)> = starts.iter().filter(|(s, ..)| *s == settled_rows).map(|(_, at, i, control)| (*at, *i, *control)).collect();
             for (k, (at, i, control)) in marks.iter().enumerate() {
                 let end = marks.get(k + 1).map_or(rows.len(), |(next, ..)| *next);
-                let foldable = matches!(self.lines[*i].kind, LineKind::Reasoning | LineKind::Tool | LineKind::ToolError | LineKind::Assistant);
+                let foldable = matches!(self.lines[*i].kind, LineKind::Reasoning | LineKind::Tool | LineKind::ToolError | LineKind::Subagent | LineKind::Assistant);
                 // A line can own no rows at all: an answer that was nothing but a
                 // think block, when reasoning has its own line already. There is
                 // nothing to fold and no row to put a click on.
@@ -1892,7 +1912,16 @@ impl ChatView {
             }
             owners
         };
-        let live_owners = owners_of(&live, false);
+        let mut live_owners = owners_of(&live, false);
+        // What the model is writing right now. A tool's arguments arrive a
+        // piece at a time, and the call's own card replaces these rows the
+        // moment the call is whole: a draft answers no click.
+        if !self.drafts.is_empty() {
+            for draft in self.drafts.values() {
+                live.push((LineKind::Tool, tool_cards::preparing_row(&draft.name, &draft.args, width)));
+                live_owners.push(None);
+            }
+        }
         let live_tool_zones = tool_zones.iter().filter(|(settled, _)| !settled).map(|(_, zone)| *zone).collect();
         let zones_of_settled = || tool_zones.iter().filter(|(settled, _)| *settled).map(|(_, zone)| *zone).collect::<Vec<_>>();
         let (settled, settled_owners, settled_tool_zones) = match cached_prefix {

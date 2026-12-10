@@ -311,6 +311,15 @@ impl App {
                 self.renderer.request_reprint();
             }
 
+            // Ctrl+G: the prompt goes aside and comes back. A prompt written
+            // and not yet sent has to survive the command typed over it, and
+            // the command that asks for it is usually /compact.
+            KeyCode::Char('g') | KeyCode::Char('G') | KeyCode::Char('\u{043f}') | KeyCode::Char('\u{041f}')
+                if mods.contains(KeyModifiers::CONTROL) && self.overlay.is_none() && cx.question_gate.pending().is_none() =>
+            {
+                self.park_prompt();
+            }
+
             KeyCode::F(4)
             | KeyCode::Char('t') | KeyCode::Char('T') | KeyCode::Char('\u{0435}') | KeyCode::Char('\u{0415}')
                 if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) || matches!(code, KeyCode::F(4)) =>
@@ -327,6 +336,35 @@ impl App {
             _ => return None,
         }
         Some(Flow::Next)
+    }
+
+    /// Ctrl+G: one key takes the prompt aside and one key brings it back. What
+    /// is in the composer and what was parked swap places, so pressing it twice
+    /// is where it started: the long prompt sits still while /compact is typed,
+    /// and the empty prompt left behind is what the slot holds.
+    pub(crate) fn park_prompt(&mut self) {
+        let written = self.input.take();
+        let parked = self.parked_prompt.take();
+        let back = parked.as_deref().map(|text| text.chars().count()).unwrap_or(0);
+        self.input.set(parked.unwrap_or_default());
+        let kept = written.trim().chars().count();
+        if kept > 0 {
+            self.parked_prompt = Some(written);
+        }
+        let said = if back > 0 {
+            tr_fill("Prompt back ({n} characters) \u{b7} Ctrl+G parks it again", &[("n", &back.to_string())])
+        } else if kept > 0 {
+            tr_fill("Prompt parked ({n} characters) \u{b7} Ctrl+G brings it back", &[("n", &kept.to_string())])
+        } else {
+            tr("There is no prompt to park").to_string()
+        };
+        if back > 0 {
+            // A restored prompt fills the composer, so the line under it is the
+            // only place left to say that it came back.
+            self.say(BackgroundNotice::fading(said, 5));
+        } else {
+            self.notice(said);
+        }
     }
 
     fn handle_clipboard_key(&mut self, cx: &mut LoopCtx<'_>, code: KeyCode, mods: KeyModifiers) -> Option<Flow> {
@@ -744,5 +782,31 @@ mod tests {
         assert_eq!(latin('q'), 'q');
         assert_eq!(latin_key_char('q'), None);
         assert_eq!(latin_key_char('7'), None);
+    }
+
+    /// Ctrl+G is what keeps a written prompt while /compact is typed over it:
+    /// the first press frees the composer, the second puts the prompt back.
+    #[test]
+    fn ctrl_g_parks_the_prompt_and_brings_it_back() {
+        let mut app = crate::tests::test_app();
+        app.input.set("перепиши вот это всё");
+        app.park_prompt();
+        assert!(app.input.is_empty(), "the composer is free for the command");
+        app.park_prompt();
+        assert_eq!(app.input.text(), "перепиши вот это всё", "the prompt came back");
+        assert!(app.parked_prompt.is_none(), "and the slot is empty again");
+    }
+
+    /// A prompt already parked is not thrown away by parking another: the two
+    /// change places, so a second press is where the first one started.
+    #[test]
+    fn parking_another_prompt_swaps_the_two() {
+        let mut app = crate::tests::test_app();
+        app.input.set("first");
+        app.park_prompt();
+        app.input.set("second");
+        app.park_prompt();
+        assert_eq!(app.input.text(), "first");
+        assert_eq!(app.parked_prompt.as_deref(), Some("second"));
     }
 }

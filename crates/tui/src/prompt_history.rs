@@ -39,7 +39,17 @@ fn append_to(path: &std::path::Path, prompt: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    // Every prompt the user ever sent lives in this file, pasted keys and paths
+    // included. The mode is set when it is created, so another account never
+    // holds it open, not even for the moment before a chmod.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut f) = options.open(path) {
         let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 }

@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -1024,8 +1025,18 @@ pub(crate) fn glob_files(cwd: &Path, pattern: &str) -> Result<String, ToolError>
     };
     let paths = glob::glob(&full).map_err(|e| ToolError::Other(format!("bad pattern: {e}")))?;
     let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    // The same budget as a content search: `**` over a home directory answers
+    // in minutes otherwise, and the caller waits for all of it.
+    let deadline = Instant::now() + SEARCH_BUDGET;
     let mut out: Vec<String> = Vec::new();
     for p in paths.flatten() {
+        if Instant::now() > deadline {
+            out.push(format!(
+                "...[stopped at the {}s search budget: this tree is larger than one search may read; name the folder in the pattern]",
+                SEARCH_BUDGET.as_secs()
+            ));
+            break;
+        }
         if confine && !p.canonicalize().is_ok_and(|resolved| resolved.starts_with(&root)) {
             continue;
         }
@@ -1038,26 +1049,83 @@ pub(crate) fn glob_files(cwd: &Path, pattern: &str) -> Result<String, ToolError>
     Ok(if out.is_empty() { "no matches".into() } else { out.join("\n") })
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 32 {
-        return;
+/// How long one search may look before it reports what it has. A project is
+/// answered in milliseconds; a search started in a home directory with more
+/// than a million files under it used to walk the whole tree and read every
+/// file in it, which pegged every core and read as a hang.
+const SEARCH_BUDGET: Duration = Duration::from_secs(8);
+
+/// Directories that hold no source. A search that descends into them spends
+/// the whole budget on files nobody meant to search.
+const SKIPPED_DIRS: &[&str] = &[
+    ".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".cache", "dist", "build", ".cargo",
+    ".rustup", ".local", ".npm", ".pnpm-store", ".yarn", ".gradle", ".m2", ".terraform", ".tox",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", "snap", "DerivedData",
+];
+
+fn skipped_dir(name: &str) -> bool {
+    // A vendored environment is named after its tool, not always exactly:
+    // `.venv-test` beside `.venv` is the same wall of files.
+    SKIPPED_DIRS.contains(&name) || name.starts_with(".venv")
+}
+
+fn entry_matches(cwd: &Path, file: &Path, matcher: &glob::Pattern) -> bool {
+    let rel = file.strip_prefix(cwd).unwrap_or(file);
+    matcher.matches(&rel.to_string_lossy()) || file.file_name().is_some_and(|n| matcher.matches(&n.to_string_lossy()))
+}
+
+/// One sorted level of the tree: its entries and how far the walk has come.
+type Level = (Vec<(PathBuf, bool)>, usize);
+
+/// A walk that hands out one file at a time and can be cut off at any moment:
+/// the search looks at a chunk of files and comes back for the next one, so a
+/// tree with a million files in it costs what the answer costs instead of what
+/// the whole tree costs. Entries are sorted, so the same tree answers the same
+/// search in the same order.
+struct Walk {
+    levels: Vec<Level>,
+    /// Left behind when the deadline cut the walk short, so the answer can say
+    /// that more files were never looked at.
+    stopped: bool,
+}
+
+impl Walk {
+    fn new(root: &Path) -> Self {
+        Walk { levels: vec![(Self::entries(root), 0)], stopped: false }
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_dir() {
-            if matches!(
-                name,
-                ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".cache" | "dist" | "build"
-            ) {
+
+    fn entries(dir: &Path) -> Vec<(PathBuf, bool)> {
+        let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut entries: Vec<(PathBuf, bool)> =
+            read.flatten().filter_map(|entry| Some((entry.path(), entry.file_type().ok()?.is_dir()))).collect();
+        entries.sort();
+        entries
+    }
+
+    /// The next file in path order. A directory is descended into, not handed
+    /// out, and a symlink is neither: `file_type` does not follow one, so the
+    /// walk cannot be led out of the tree or into a loop.
+    fn next_file(&mut self, deadline: Instant) -> Option<PathBuf> {
+        while let Some((entries, at)) = self.levels.last_mut() {
+            let Some((path, is_dir)) = entries.get(*at).cloned() else {
+                self.levels.pop();
                 continue;
+            };
+            *at += 1;
+            if Instant::now() > deadline {
+                self.stopped = true;
+                return None;
             }
-            walk(&path, out, depth + 1);
-        } else if kind.is_file() {
-            out.push(path);
+            if is_dir {
+                let skip = path.file_name().and_then(|n| n.to_str()).is_some_and(skipped_dir);
+                if !skip && self.levels.len() < 33 {
+                    self.levels.push((Self::entries(&path), 0));
+                }
+            } else {
+                return Some(path);
+            }
         }
+        None
     }
 }
 
@@ -1071,9 +1139,11 @@ const MAX_GREP_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const GREP_CHUNK: usize = 16;
 
 /// Returns `path:line:text`, up to 200 matches, in path and line order: the
-/// same search always gives the same answer.
+/// same search always gives the same answer, and it gives it within the search
+/// budget whatever the tree looks like.
 pub(crate) fn grep(
     cwd: &Path,
+    root: Option<&str>,
     pattern: &str,
     glob_filter: Option<&str>,
     case_insensitive: bool,
@@ -1086,16 +1156,11 @@ pub(crate) fn grep(
         .transpose()
         .map_err(|e| ToolError::Other(format!("bad glob: {e}")))?;
 
-    let mut files = Vec::new();
-    walk(cwd, &mut files, 0);
-    if let Some(m) = &matcher {
-        files.retain(|file| {
-            let rel = file.strip_prefix(cwd).unwrap_or(file);
-            m.matches(&rel.to_string_lossy()) || file.file_name().is_some_and(|n| m.matches(&n.to_string_lossy()))
-        });
-    }
-    files.sort();
-
+    let deadline = Instant::now() + SEARCH_BUDGET;
+    // A path says where to look. It used to be read for `list` alone, so a
+    // search asked for inside a folder quietly searched the whole tree.
+    let start = root.map(|r| resolve(cwd, r)).unwrap_or_else(|| cwd.to_path_buf());
+    let mut walk = Walk::new(&start);
     // Cut like the other capped paths: the note names the cap, and the model
     // can then ask for the rest instead of believing nothing more was found.
     let mut out = String::new();
@@ -1104,7 +1169,19 @@ pub(crate) fn grep(
     let mut per_file_capped = false;
     let mut byte_capped = false;
     let mut line_capped = false;
-    'chunks: for chunk in files.chunks(GREP_CHUNK) {
+    let mut chunk: Vec<PathBuf> = Vec::with_capacity(GREP_CHUNK);
+    'chunks: loop {
+        chunk.clear();
+        while chunk.len() < GREP_CHUNK {
+            let Some(file) = walk.next_file(deadline) else { break };
+            // The filter keeps a file out of the search, not out of the walk.
+            if matcher.as_ref().is_none_or(|m| entry_matches(cwd, &file, m)) {
+                chunk.push(file);
+            }
+        }
+        if chunk.is_empty() {
+            break;
+        }
         let walked = chunk.par_iter().map(|file| grep_file(cwd, file, &re)).collect::<Vec<_>>();
         for found in walked {
             per_file_capped |= found.hits.len() == MAX_GREP_HITS_PER_FILE;
@@ -1124,9 +1201,19 @@ pub(crate) fn grep(
                 }
             }
         }
+        if walk.stopped || Instant::now() > deadline {
+            break;
+        }
     }
+    let stopped = walk.stopped || Instant::now() > deadline;
     if out.is_empty() {
         out.push_str("no matches");
+    }
+    if stopped {
+        out.push_str(&format!(
+            "\n...[stopped at the {}s search budget: this tree is larger than one search may read; narrow it with a glob or search a smaller directory]",
+            SEARCH_BUDGET.as_secs()
+        ));
     }
     if hit_the_global_cap {
         out.push_str(&format!("\n...[limit {MAX_GREP_HITS} reached]"));
@@ -1890,10 +1977,10 @@ mod tests {
         let globs = glob_files(&dir, "**/*.rs").unwrap();
         assert!(globs.contains("code.rs"));
 
-        let hits = grep(&dir, "hello", None, false).unwrap();
+        let hits = grep(&dir, None, "hello", None, false).unwrap();
         assert!(hits.contains("sub/code.rs:2"));
 
-        let hits = grep(&dir, "NEEDLE", Some("*.txt"), true).unwrap();
+        let hits = grep(&dir, None, "NEEDLE", Some("*.txt"), true).unwrap();
         assert!(hits.contains("top.txt:1"));
     }
 
@@ -1905,7 +1992,7 @@ mod tests {
         for (name, n) in [("c.txt", 2), ("a.txt", 2), ("b/z.txt", 60), ("b/a.txt", 60), ("d.txt", 60), ("e.txt", 60)] {
             std::fs::write(dir.join(name), hits(n)).unwrap();
         }
-        let out = grep(&dir, "^hit", None, false).unwrap();
+        let out = grep(&dir, None, "^hit", None, false).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         // The hits and the two notes that say where they stop.
         assert_eq!(lines.len(), MAX_GREP_HITS + 2);
@@ -1915,12 +2002,22 @@ mod tests {
         assert_eq!(lines[MAX_GREP_HITS - 1], "e.txt:91:hit 46");
         assert!(out.contains("...[limit 200 reached]"), "the cap says its name: {out}");
         assert!(out.contains("...[limit 50 per file]"), "the per-file cap says its name: {out}");
-        assert_eq!(grep(&dir, "^hit", None, false).unwrap(), out, "the same search gave another answer");
+        assert_eq!(grep(&dir, None, "^hit", None, false).unwrap(), out, "the same search gave another answer");
     }
 
     #[test]
-    fn long_grep_hits_and_parallel_chunk_output_stay_bounded() {
-        let dir = tempfile::tempdir().unwrap();
+    fn a_content_search_can_be_asked_for_inside_one_folder() {
+        let dir = tempdir();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "needle\n").unwrap();
+        std::fs::write(dir.join("b.md"), "needle\n").unwrap();
+        let out = grep(&dir, Some("src"), "needle", None, false).unwrap();
+        assert!(out.contains("src/a.rs"), "{out}");
+        assert!(!out.contains("b.md"), "the search left the folder it was given: {out}");
+    }
+
+    #[test]
+    fn long_grep_hits_and_parallel_chunk_output_stay_bounded() {        let dir = tempfile::tempdir().unwrap();
         let long = format!("hit {}\n", "界".repeat(MAX_GREP_HIT_BYTES));
         let body = long.repeat(MAX_GREP_HITS_PER_FILE);
         for n in 0..GREP_CHUNK {
@@ -1931,7 +2028,7 @@ mod tests {
         assert!(found.byte_capped);
         assert!(found.hits.iter().all(|hit| hit.len() <= MAX_GREP_HIT_BYTES + 30));
         assert!(found.hits.iter().map(String::len).sum::<usize>() < crate::MAX_OUTPUT_BYTES + MAX_GREP_HIT_BYTES + 30);
-        let out = grep(dir.path(), "^hit", None, false).unwrap();
+        let out = grep(dir.path(), None, "^hit", None, false).unwrap();
         assert!(out.len() < crate::MAX_OUTPUT_BYTES + 300);
         assert!(out.contains("truncated"));
         assert!(out.starts_with("00.txt:1:hit"), "path order changed");
@@ -1943,7 +2040,7 @@ mod tests {
         let hits = (1..=50).map(|i| format!("hit {i}\nmiss\n")).collect::<String>();
         std::fs::write(dir.join("a.txt"), &hits).unwrap();
         std::fs::write(dir.join("b.txt"), &hits).unwrap();
-        let out = grep(&dir, "^hit", None, false).unwrap();
+        let out = grep(&dir, None, "^hit", None, false).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2 * MAX_GREP_HITS_PER_FILE + 1, "{out}");
         assert!(out.contains("...[limit 50 per file]"), "{out}");
@@ -1958,7 +2055,7 @@ mod tests {
         std::fs::write(outside.path().join("secret.txt"), "outside-only-marker\n").unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.join("linked-outside")).unwrap();
 
-        assert_eq!(grep(&dir, "outside-only-marker", None, false).unwrap(), "no matches");
+        assert_eq!(grep(&dir, None, "outside-only-marker", None, false).unwrap(), "no matches");
         assert!(!glob_files(&dir, "**/*").unwrap().contains("secret.txt"));
         // The same rule as `grep`: a symlink out of the project is not
         // followed, so the file behind it is not part of the project.

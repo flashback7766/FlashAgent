@@ -13,6 +13,7 @@ pub mod patch;
 pub mod plan_tool;
 pub mod shell;
 pub mod skill_tools;
+pub mod audio_tool;
 pub mod github;
 pub mod subagents;
 pub mod telegram;
@@ -33,7 +34,7 @@ pub use shell::{ShellRegistry, TaskInfo, TaskNotice, TaskState};
 pub use ask_user::{QuestionGate, GOAL_QUESTION_TIMEOUT};
 pub use subagents::{agent_tools, BuiltinSubagentFactory, CompositeTools, ToolSubset};
 pub use github::{GitHub, GitHubConfig};
-pub use telegram::{scope_turn, TgBridge, TgBridgeConfig};
+pub use telegram::{scope_turn, scope_turn_unlimited, TgBridge, TgBridgeConfig};
 
 /// Hard cap on a tool result fed back to the model.
 const MAX_OUTPUT_CHARS: usize = 32_000;
@@ -67,6 +68,37 @@ fn parse_args<T: DeserializeOwned>(json: &str, tool: &str) -> Result<T, ToolErro
     let value = flashagent_llm::effective_args(json, tool)
         .ok_or_else(|| ToolError::Other(format!("bad arguments: not a JSON object: {json}")))?;
     serde_json::from_value(value).map_err(|e| ToolError::Other(format!("bad arguments: {e}")))
+}
+
+/// Lenient deserializer for `Option<i64>` tool arguments: accepts JSON numbers
+/// (`5`) as well as numeric strings (`"5"`), because some models stringify
+/// integer parameters. Empty/null values decode to `None`.
+pub(crate) fn de_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom(format!("expected integer, got {n}"))),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| serde::de::Error::custom(format!("expected integer, got string {s:?}")))
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected integer or numeric string, got {other}"
+        ))),
+    }
 }
 
 /// How long one foreground command may hold a turn. A turn waiting on a shell
@@ -254,11 +286,11 @@ impl BuiltinTools {
             chat_enabled: config.chat_enabled,
             tg: config
                 .tg_bridge
-                .map(|cfg| telegram::TgBridge::new(cfg))
+                .map(telegram::TgBridge::new)
                 .transpose()?,
             gh: config
                 .github
-                .map(|cfg| GitHub::new(cfg))
+                .map(GitHub::new)
                 .transpose()?,
             specs_cache: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -532,6 +564,7 @@ impl BuiltinTools {
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"));
+                let looks_like_audio = audio_tool::is_audio_ext(&a.path);
                 if mode == "image" || (mode == "auto" && looks_like_image && a.files.is_empty()) {
                     if a.path.trim().is_empty() {
                         return Err(ToolError::Other("read: mode image needs one path".into()));
@@ -544,6 +577,8 @@ impl BuiltinTools {
                         is_error: true,
                         images: Vec::new(),
                     })))
+                } else if mode == "audio" || (mode == "auto" && looks_like_audio && a.files.is_empty()) {
+                    audio_tool::read_audio(&self.cwd, &a.path).await.map(Answer::Text)
                 } else {
                     Ok(Answer::Text(self.off_runtime(move |cwd| a.read(cwd)).await?))
                 }
@@ -926,8 +961,9 @@ impl SearchToolArgs {
                 let pattern = self.pattern.ok_or_else(|| ToolError::Other("search mode content needs a pattern".into()))?;
                 let glob = self.glob;
                 let case = self.case_insensitive;
+                let path = self.path;
                 tools
-                    .off_runtime(move |cwd| fs_tools::grep(cwd, &pattern, glob.as_deref(), case))
+                    .off_runtime(move |cwd| fs_tools::grep(cwd, path.as_deref(), &pattern, glob.as_deref(), case))
                     .await?
             }
             other => return Err(ToolError::Other(format!("search: unknown mode '{other}'; use list, files or content"))),

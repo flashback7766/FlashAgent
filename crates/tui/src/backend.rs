@@ -38,6 +38,14 @@ impl BackendSource {
         self.0.set_effort_bias(steps);
     }
 
+    pub(crate) fn resolve_effort(
+        &self,
+        messages: &[ChatMessage],
+        options: &flashagent_llm::TurnOptions,
+    ) -> Option<String> {
+        self.0.resolve_effort(messages, options)
+    }
+
     pub(crate) async fn measure_image_cost(&self, probe: &[u8], w: u32, h: u32) -> Option<(f32, f32)> {
         self.0.measure_image_cost(probe, w, h).await
     }

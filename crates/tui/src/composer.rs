@@ -221,11 +221,13 @@ impl Composer {
                 'w' | 'h' => {
                     self.delete_word_before();
                 }
-                'k' => {
-                    self.delete_to_line_end();
-                }
                 _ => return false,
             },
+            // Alt+K, as /help says. Ctrl+K belongs to the command palette, and
+            // it used to eat the rest of the line in a free-text answer.
+            KeyCode::Char('k') | KeyCode::Char('K') if alt => {
+                self.delete_to_line_end();
+            }
             KeyCode::Char('b') if alt => self.word_left(),
             KeyCode::Char('f') if alt => self.word_right(),
             _ => return false,

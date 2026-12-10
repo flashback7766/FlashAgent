@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{parse_args, ToolError};
+use super::{de_opt_i64, parse_args, ToolError};
 
 /// The bridge connection a tgbot serve is built with. `cross_room` marks the
 /// dev session: only it may act outside its own room (`target: users|channel`).
@@ -33,6 +33,7 @@ pub struct TgBridgeConfig {
 pub struct TurnBudget {
     mutations: u32,
     last_at: Option<Instant>,
+    unlimited: bool,
 }
 
 /// The per-turn cap over mutating Telegram and GitHub calls together.
@@ -42,29 +43,39 @@ pub const MUTATION_THROTTLE: Duration = Duration::from_secs(2);
 
 impl TurnBudget {
     pub fn new() -> Self {
-        Self { mutations: 0, last_at: None }
+        Self { mutations: 0, last_at: None, unlimited: false }
+    }
+    pub fn unlimited() -> Self {
+        Self { mutations: 0, last_at: None, unlimited: true }
     }
 
     /// Charges one mutating call, or names the limit the model just hit. The
     /// verdict is a tool error on purpose: the model must see the refusal as
     /// the call's answer, not as something to retry blind.
-    fn charge(&mut self) -> Result<(), ToolError> {
+    fn charge(&mut self, throttle: bool) -> Result<(), ToolError> {
+        if self.unlimited {
+            return Ok(());
+        }
         if self.mutations >= TURN_MUTATION_CAP {
             return Err(ToolError::Other(format!(
                 "err: лимит хода исчерпан — не более {TURN_MUTATION_CAP} действий за ход; закончи ход"
             )));
         }
-        if let Some(at) = self.last_at {
-            let spent = at.elapsed();
-            if spent < MUTATION_THROTTLE {
-                let wait = (MUTATION_THROTTLE - spent).as_millis().max(1);
-                return Err(ToolError::Other(format!(
-                    "err: слишком часто — подожди {wait} мс до следующего действия"
-                )));
+        if throttle {
+            if let Some(at) = self.last_at {
+                let spent = at.elapsed();
+                if spent < MUTATION_THROTTLE {
+                    let wait = (MUTATION_THROTTLE - spent).as_millis().max(1);
+                    return Err(ToolError::Other(format!(
+                        "err: слишком часто — подожди {wait} мс до следующего действия"
+                    )));
+                }
             }
         }
         self.mutations += 1;
-        self.last_at = Some(Instant::now());
+        if throttle {
+            self.last_at = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -73,6 +84,12 @@ impl TurnBudget {
     #[cfg(test)]
     fn force_count(&mut self, n: u32) {
         self.mutations = n;
+    }
+}
+
+impl Default for TurnBudget {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -86,6 +103,11 @@ pub async fn scope_turn<F: std::future::Future>(f: F) -> F::Output {
     TURN_BUDGET.scope(RefCell::new(TurnBudget::new()), f).await
 }
 
+/// Runs one dev-room turn without per-turn mutation caps or throttles.
+pub async fn scope_turn_unlimited<F: std::future::Future>(f: F) -> F::Output {
+    TURN_BUDGET.scope(RefCell::new(TurnBudget::unlimited()), f).await
+}
+
 /// True when the current task carries a turn budget (a serve turn does).
 pub fn has_turn_scope() -> bool {
     TURN_BUDGET.try_with(|_| ()).is_ok()
@@ -95,7 +117,17 @@ pub fn has_turn_scope() -> bool {
 /// shares this cap with the Telegram tool (A8: ТГ и GitHub вместе).
 pub fn charge_shared_mutation() -> Result<(), ToolError> {
     TURN_BUDGET
-        .try_with(|b| b.borrow_mut().charge())
+        .try_with(|b| b.borrow_mut().charge(true))
+        .unwrap_or_else(|_| {
+            Err(ToolError::Other(
+                "err: ход не размечен — тул живёт только внутри хода serve".into(),
+            ))
+        })
+}
+
+fn charge_unthrottled_mutation() -> Result<(), ToolError> {
+    TURN_BUDGET
+        .try_with(|b| b.borrow_mut().charge(false))
         .unwrap_or_else(|_| {
             Err(ToolError::Other(
                 "err: ход не размечен — тул живёт только внутри хода serve".into(),
@@ -109,19 +141,31 @@ pub fn charge_shared_mutation() -> Result<(), ToolError> {
 pub struct TelegramArgs {
     pub action: String,
     pub target: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
     pub msg_id: Option<i64>,
     pub text: Option<String>,
     pub user: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
     pub minutes: Option<i64>,
     pub reason: Option<String>,
     pub emoji: Option<String>,
+    pub query: Option<String>,
+    pub scope: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub limit: Option<i64>,
+    pub path: Option<String>,
+    pub url: Option<String>,
+    pub filename: Option<String>,
+    pub timestamps: Option<String>,
 }
 
 /// The `tg_journal` tool's arguments: everything is optional, the empty call
 /// reads the room's recent lines.
 #[derive(Deserialize)]
 pub struct TgJournalArgs {
+    #[serde(default, deserialize_with = "de_opt_i64")]
     pub minutes: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
     pub last: Option<i64>,
     pub user: Option<String>,
     pub query: Option<String>,
@@ -134,13 +178,15 @@ fn is_mutation(action: &str) -> bool {
     matches!(
         action,
         "delete" | "ban" | "unban" | "mute" | "unmute" | "pin" | "unpin" | "react"
-            | "publish" | "forget_user"
+            | "publish" | "forget_user" | "send_file" | "faq_set" | "faq_del"
     )
 }
 
 /// How long the tool waits for the bot (H14). A slower bridge is a stalled
-/// turn; three seconds is a verdict, not a wait.
+/// turn; three seconds is a verdict, not a wait. File uploads/downloads get a
+/// longer budget so a 20-50 MB APK from GitHub can finish.
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(3);
+const BRIDGE_FILE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub struct TgBridge {
     http: reqwest::Client,
@@ -160,10 +206,19 @@ impl TgBridge {
     /// One POST to the bot. The bot's verdict comes back as `{"ok":..}`; a
     /// rejection keeps its Russian text so the model sees why it was refused.
     async fn post(&self, body: serde_json::Value) -> Result<serde_json::Value, ToolError> {
+        self.post_with_timeout(body, BRIDGE_TIMEOUT).await
+    }
+
+    async fn post_with_timeout(
+        &self,
+        body: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, ToolError> {
         let url = format!("{}/bridge", self.cfg.base_url);
         let resp = self
             .http
             .post(&url)
+            .timeout(timeout)
             .bearer_auth(&self.cfg.token)
             .json(&body)
             .send()
@@ -255,10 +310,40 @@ impl TgBridge {
                 }
             }
             "publish" => need("text", &a.text)?,
-            "room_info" | "resolve" => {
-                if action == "resolve" {
+            "send_file" => {
+                let has_path = a.path.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                let has_url = a.url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                if !has_path && !has_url {
+                    return Err(ToolError::Other(
+                        "err: send_file требует path или url".into(),
+                    ));
+                }
+            }
+            "kb_search" | "faq_list" => {}
+            "faq_set" => {
+                need("query", &a.query)?;
+                let q = a.query.as_deref().map(str::trim).unwrap_or("");
+                if q.chars().count() < 3 {
+                    return Err(ToolError::Other(
+                        "err: ключ автоFAQ (query) должен быть не короче 3 символов".into(),
+                    ));
+                }
+                need("text", &a.text)?;
+            }
+            "faq_del" => {
+                need("query", &a.query)?;
+            }
+            "room_info" | "resolve" | "avatar" => {
+                if action == "resolve" || action == "avatar" {
                     need("user", &a.user)?;
                 }
+            }
+            "video_zoom" => {
+                need("path", &a.path)?;
+                need("timestamps", &a.timestamps)?;
+            }
+            "spectrogram" | "shazam" => {
+                need("path", &a.path)?;
             }
             other => {
                 return Err(ToolError::Other(format!(
@@ -267,7 +352,9 @@ impl TgBridge {
             }
         }
 
-        if is_mutation(&action) {
+        if matches!(action.as_str(), "react" | "faq_set" | "faq_del") {
+            charge_unthrottled_mutation()?;
+        } else if is_mutation(&action) {
             charge_shared_mutation()?;
         }
 
@@ -281,6 +368,12 @@ impl TgBridge {
             ("user", a.user),
             ("reason", a.reason),
             ("emoji", a.emoji),
+            ("query", a.query),
+            ("scope", a.scope),
+            ("path", a.path),
+            ("url", a.url),
+            ("filename", a.filename),
+            ("timestamps", a.timestamps),
         ] {
             if let Some(v) = value {
                 let v = v.trim().to_string();
@@ -295,7 +388,19 @@ impl TgBridge {
         if let Some(v) = a.minutes {
             body["minutes"] = serde_json::json!(v);
         }
-        let answer = self.post(body).await?;
+        if let Some(v) = a.limit {
+            body["limit"] = serde_json::json!(v);
+        }
+        let timeout = if action == "send_file" {
+            BRIDGE_FILE_TIMEOUT
+        } else if action == "shazam" {
+            Duration::from_secs(45)
+        } else if action == "video_zoom" || action == "spectrogram" {
+            Duration::from_secs(30)
+        } else {
+            BRIDGE_TIMEOUT
+        };
+        let answer = self.post_with_timeout(body, timeout).await?;
         Ok(answer
             .get("result")
             .and_then(serde_json::Value::as_str)
@@ -400,7 +505,7 @@ mod tests {
             for _ in 0..2 {
                 outcomes.push(
                     TURN_BUDGET
-                        .with(|b| b.borrow_mut().charge())
+                        .with(|b| b.borrow_mut().charge(true))
                         .and_then(|()| Err(ToolError::Other("network would fail here".into())))
                         .map(|_: ()| ())
                         .unwrap_err()
@@ -419,11 +524,66 @@ mod tests {
         let err = scope_turn(async {
             TURN_BUDGET.with(|b| {
                 let mut b = b.borrow_mut();
-                b.charge().unwrap();
-                b.charge().unwrap_err()
+                b.charge(true).unwrap();
+                b.charge(true).unwrap_err()
             })
         })
         .await;
         assert!(err.to_string().contains("подожди"), "{err}");
+    }
+
+    #[test]
+    fn telegram_args_accept_stringified_integers() {
+        let a: TelegramArgs = parse_args(
+            r#"{"action":"kb_search","query":"audio","limit":"5","msg_id":"42","minutes":"10"}"#,
+            "telegram",
+        )
+        .unwrap();
+        assert_eq!(a.limit, Some(5));
+        assert_eq!(a.msg_id, Some(42));
+        assert_eq!(a.minutes, Some(10));
+    }
+
+    #[tokio::test]
+    async fn send_file_requires_path_or_url() {
+        let err = call(serde_json::json!({"action": "send_file"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("path или url"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn faq_set_and_del_validate_inputs() {
+        let short_err = call(serde_json::json!({
+            "action": "faq_set",
+            "query": "аб",
+            "text": "ответ",
+        }))
+        .await
+        .unwrap_err();
+        assert!(short_err.to_string().contains("3 символов"), "{short_err}");
+
+        let text_err = call(serde_json::json!({
+            "action": "faq_set",
+            "query": "где логи",
+        }))
+        .await
+        .unwrap_err();
+        assert!(text_err.to_string().contains("требует text"), "{text_err}");
+
+        let del_err = call(serde_json::json!({"action": "faq_del"}))
+            .await
+            .unwrap_err();
+        assert!(del_err.to_string().contains("требует query"), "{del_err}");
+    }
+
+    #[tokio::test]
+    async fn unlimited_turn_scope_skips_cap_and_throttle() {
+        scope_turn_unlimited(async {
+            for _ in 0..(TURN_MUTATION_CAP + 5) {
+                charge_shared_mutation().expect("dev turn should have no cap or throttle");
+            }
+        })
+        .await;
     }
 }

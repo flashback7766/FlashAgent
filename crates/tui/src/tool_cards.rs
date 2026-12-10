@@ -475,6 +475,56 @@ impl Summary {
     }
 }
 
+/// The row for a call the model is still writing. Its arguments arrive a piece
+/// at a time and may not parse yet, so the one value worth showing (the path,
+/// the command, the pattern) is read out of the half-written JSON by hand: it
+/// is readable long before the closing brace, and it grows as the model types.
+pub(crate) fn preparing_row(name: &str, args: &str, width: usize) -> String {
+    let summary = Summary {
+        state: CallState::Running,
+        action: preparing_action(name).to_string(),
+        target: partial_target(args).to_string(),
+        outcome: None,
+        elapsed_ms: None,
+    };
+    summary.row(width, true)
+}
+
+/// What is being written, in the words of the tool it will become.
+fn preparing_action(name: &str) -> &'static str {
+    match name {
+        "run_shell" => crate::i18n::tr("Preparing command"),
+        "edit" | "edit_file" | "write_file" | "patch_file" => crate::i18n::tr("Preparing edit"),
+        "search" | "grep" | "glob" | "list_dir" => crate::i18n::tr("Preparing search"),
+        "read" | "read_file" | "outline_file" => crate::i18n::tr("Preparing read"),
+        "git" | "git_status" | "git_diff" => crate::i18n::tr("Preparing git command"),
+        "web" | "web_search" | "web_fetch" | "http_request" => crate::i18n::tr("Preparing request"),
+        "agent" | "spawn_agent" | "send_message" | "review_agent" => crate::i18n::tr("Preparing subagent call"),
+        "memory" | "memory_read" => crate::i18n::tr("Preparing memory change"),
+        "user_interaction" | "ask_user" => crate::i18n::tr("Preparing question"),
+        "" => crate::i18n::tr("Preparing call"),
+        _ => crate::i18n::tr("Preparing tool call"),
+    }
+}
+
+/// The first field of the argument list that says what the call is about.
+fn partial_target(args: &str) -> &str {
+    ["path", "command", "pattern", "query", "url", "task", "name"]
+        .iter()
+        .find_map(|key| partial_field(args, key))
+        .unwrap_or("")
+}
+
+/// The text of a JSON string field in a document that may be cut off: a
+/// half-written object does not parse, and a preview does not need it to.
+fn partial_field<'a>(args: &'a str, key: &str) -> Option<&'a str> {
+    let at = args.find(&format!("\"{key}\""))?;
+    let rest = args[at + key.len() + 2..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let end = rest.find(['"', '\n']).unwrap_or(rest.len());
+    Some(rest[..end].trim()).filter(|text| !text.is_empty())
+}
+
 fn call_summary(call: &ToolCallRecord, waiting: bool) -> Summary {
     let parsed = arguments(call);
     Summary {
@@ -605,6 +655,8 @@ fn sync_line(line: &mut ChatLine) {
 impl ChatView {
     pub fn tool_started(&mut self, name: &str, args_json: &str, diff: Option<String>) {
         self.streaming = None;
+        // The call is whole: the card that follows is the record of it.
+        self.drafts.clear();
         let started = self.reasoning_start.take();
         if let Some(i) = self.streaming_reasoning.take() {
             self.lines[i].reasoning_secs.get_or_insert_with(|| crate::thought_secs(started));
@@ -682,6 +734,23 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The row has to say what is coming while the arguments are still being
+    /// written: a half-written edit already names its file, and the name grows
+    /// as the model types.
+    #[test]
+    fn a_call_being_written_says_what_it_is_preparing() {
+        let plain = crate::strip_ansi(&preparing_row("edit", "{\"path\": \"crates/tui/src/ma", 100));
+        assert!(plain.contains("Preparing edit"), "{plain}");
+        assert!(plain.contains("crates/tui/src/ma"), "the file being prepared is not shown: {plain}");
+
+        let plain = crate::strip_ansi(&preparing_row("run_shell", "{\"command\":\"cargo te", 100));
+        assert!(plain.contains("Preparing command") && plain.contains("cargo te"), "{plain}");
+
+        // A name that has not arrived yet still says something useful.
+        let plain = crate::strip_ansi(&preparing_row("", "{", 100));
+        assert!(plain.contains("Preparing call"), "{plain}");
+    }
 
     fn started(name: &str, args: &str) -> ChatView {
         let mut chat = ChatView::default();

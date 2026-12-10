@@ -412,6 +412,7 @@ Roles match the app's existing RGB palette and nearby shades at frame output, pr
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Interrupt the running turn · otherwise copy the prompt text, or the last answer when the prompt is empty · on an empty prompt, a second press within a second quits (the first does when there is nothing to copy) |
 | <kbd>Ctrl</kbd>+<kbd>K</kbd> | Every command, searchable by name or key |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search earlier prompts; <kbd>Ctrl</kbd>+<kbd>F</kbd> again goes further back, <kbd>Enter</kbd> takes the match |
+| <kbd>Ctrl</kbd>+<kbd>G</kbd> | Park the prompt and bring it back: what you wrote waits in one slot while `/compact` or another command is typed, and the same key swaps the two |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste a screenshot from the clipboard as an attachment (text pastes as text) · <kbd>Ctrl</kbd>+<kbd>Z</kbd> removes the last one |
 | <kbd>Tab</kbd> | Settings (empty prompt) · complete a `/command` |
 | <kbd>Shift</kbd>+<kbd>Tab</kbd> | Cycle permission mode |

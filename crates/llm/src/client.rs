@@ -443,7 +443,7 @@ impl Client {
 
     /// The effort this request asks for, as a preset name, or `None` for the
     /// model's own default.
-    pub(crate) fn resolve_effort(&self, messages: &[ChatMessage], options: &TurnOptions) -> Option<String> {
+    pub fn resolve_effort(&self, messages: &[ChatMessage], options: &TurnOptions) -> Option<String> {
         // Unknown abilities default to nothing: a guessed preset puts fields in the
         // request that the server warns about.
         let profile = self.profile().unwrap_or_default();
@@ -469,6 +469,7 @@ impl Client {
         match options.thinking {
             ThinkingEffort::Off => Some(profile.resolve_effort(options.thinking).unwrap_or("off").to_string()),
             ThinkingEffort::Auto => profile.resolve_dynamic_biased(messages, self.effort_bias()).map(String::from),
+            ThinkingEffort::TgbotAuto => profile.resolve_tgbot_biased(messages, self.effort_bias()).map(String::from),
             ThinkingEffort::Default => profile.default_preset.clone(),
             _ => profile.resolve_effort(options.thinking).map(String::from),
         }

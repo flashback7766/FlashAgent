@@ -69,6 +69,9 @@ use cards::*;
 use toolcheck_cli::*;
 use provider_switch::ProviderSwitch;
 use overlay_keys::navigate_menu;
+// The card a finished child leaves in the transcript waits in `App`, so the
+// type is named here as well as in the module that fills it.
+use tasks::PendingSubagentCard;
 
 #[derive(Default, Clone)]
 struct QuestionUiState {
@@ -1078,6 +1081,13 @@ struct App {
     foreign_tasks: std::collections::HashSet<u32>,
     /// Transcript lines of tasks that ended while a turn was writing.
     task_lines: Vec<String>,
+    /// A child's card, or a message between children, that arrived while the
+    /// parent was still writing its answer. A line written then splits that
+    /// answer in two and the rest of it continues under the card, which is what
+    /// made a finished child look like it had painted over the model's text.
+    /// It goes in where a background task's line goes: at the next quiet
+    /// moment, not in the middle of a sentence.
+    pending_subagent_cards: Vec<PendingSubagentCard>,
     tasks_refreshed: std::time::Instant,
     /// The subagents of this session: one row each, live, and the notices
     /// their answers become.
@@ -1091,6 +1101,10 @@ struct App {
     /// Where the drag has reached: the other end of the selection the screen
     /// paints while the button is held. Both ends go when it ends.
     selection_head: Option<(u16, u16)>,
+    /// The prompt Ctrl+G took out of the composer, waiting to be put back. One
+    /// slot: a prompt written but not yet sent has to survive the command typed
+    /// over it, and `/compact` is the one it usually has to survive.
+    parked_prompt: Option<String>,
     /// Where the mouse is, as the last event said. A screen under the pointer
     /// marks what a press would reach.
     mouse_at: Option<(u16, u16)>,
@@ -1783,6 +1797,7 @@ fn initial_app(init: InitialApp) -> App {
         expanded_agents: std::collections::HashSet::new(),
         selection_anchor: None,
         selection_head: None,
+        parked_prompt: None,
         mouse_at: None,
         hovered: None,
         click_flash: None,
@@ -1790,6 +1805,7 @@ fn initial_app(init: InitialApp) -> App {
             
         wheel_momentum: 0,
         task_lines: Vec::new(),
+        pending_subagent_cards: Vec::new(),
         tasks_refreshed: std::time::Instant::now(),
         quit_armed: None,
         cancel_requested: None,
@@ -2389,6 +2405,9 @@ fn build_turn_options(
     };
     if effort == "auto" || effort.is_empty() {
         opts.thinking = flashagent_llm::ThinkingEffort::Auto;
+        opts.custom_effort = None;
+    } else if matches!(effort.to_ascii_lowercase().as_str(), "tgbot-auto" | "tgbot_auto") {
+        opts.thinking = flashagent_llm::ThinkingEffort::TgbotAuto;
         opts.custom_effort = None;
     } else if effort == "default" {
         // The server's advertised default preset.

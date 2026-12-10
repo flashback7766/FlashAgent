@@ -189,12 +189,20 @@ pub enum Availability {
     Vision,
     /// Only while web tools are on in Settings.
     Web,
-    /// Only the conversation at the top: a subagent does not review the work
+/// Only the conversation at the top: a subagent does not review the work
     /// that sent it, and a tool it can never call is a tool it will ask for.
     Parent,
     /// Only when the host wired a chat outbox (`flashagent --serve` with the
     /// bot's room on the other side): the tool posts into that chat.
     Serve,
+}
+
+/// The tools in the order a request carries them. One order everywhere: a
+/// warm-up, a retry or a turn that sends the same tools in another order sends
+/// a different prefix, and the provider's prompt cache misses it. That is a
+/// whole re-prefill paid for a sort nobody needed.
+pub fn ordered_specs(specs: &mut [flashagent_llm::ToolSpec]) {
+    specs.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 pub struct ToolDef {
@@ -281,8 +289,8 @@ const MEMORY_PARAMS: &[Param] = &[
 const READ_MODE: Param = Param {
     name: "mode",
     kind: Kind::Str,
-    description: "auto (by file type), text, outline (definitions and headings), or image.",
-    choices: &["auto", "text", "outline", "image"],
+    description: "auto (by file type), text, outline (definitions and headings), image, or audio (analyze speech, music, and signal stats).",
+    choices: &["auto", "text", "outline", "image", "audio"],
     optional: true,
 };
 
@@ -298,7 +306,7 @@ const EDIT_MODE: Param = one_of(
     &["write", "replace", "patch"],
 );
 
-const SEARCH_PATH: Param = opt_str("path", "For list: the directory. Defaults to the working directory.");
+const SEARCH_PATH: Param = opt_str("path", "For list: the directory; for content: the subtree to search. Defaults to the working directory.");
 const SEARCH_PATTERN: Param = opt_str("pattern", "For files: a glob such as src/**/*.rs. For content: a regular expression.");
 const SEARCH_GLOB: Param = opt_str("glob", "For content: only files matching this glob.");
 const SEARCH_CASE: Param = opt_bool("case_insensitive", "For content: match regardless of case.");
@@ -346,19 +354,20 @@ const TASK_ID: Param = opt_int("task_id", "The id run_shell returned when it sta
 
 const GH_ACTION: Param = one_of(
     "action",
-    "search — найти существующие issues; get — прочитать один; create — завести новый; comment — дописать комментарий; close/reopen — закрыть или переоткрыть (обе требуют комментарий с причиной); edit — поправить заголовок или тело; commits — последние коммиты; file — прочитать файл репозитория; diff — дифф коммита.",
+    "search — найти существующие issues; list — список issues по state/labels/limit без текстового запроса; get — прочитать один; create — завести новый; comment — дописать комментарий; close/reopen — закрыть или переоткрыть (обе требуют комментарий с причиной); edit — поправить заголовок или тело; commits — последние коммиты; file — прочитать файл репозитория; diff — дифф коммита.",
     &[
-        "search", "get", "create", "comment", "close", "reopen", "edit", "attach",
+        "search", "list", "get", "create", "comment", "close", "reopen", "edit", "attach",
         "commits", "file", "diff",
     ],
 );
 
 const TG_ACTION: Param = one_of(
     "action",
-    "reply — ответить на сообщение; delete — удалить сообщение; ban/unban — бан и разбан; mute/unmute — мут и размут; pin/unpin — закрепить и открепить; react — реакция; room_info — состав и статусы комнаты; resolve — ник в id; forget_user — забыть данные юзера; publish — пост в канал.",
+    "reply — ответить на сообщение; delete — удалить сообщение; ban/unban — бан и разбан; mute/unmute — мут и размут; pin/unpin — закрепить и открепить; react — реакция; room_info — состав и статусы комнаты; resolve — ник в id; avatar — скачать аватарку пользователя (user: id или @ник) в shots/ для read mode=image; video_zoom — вырезать 1–4 полноразмерных кадра ('00:04, 00:12.5') или 15 FPS раскадровку диапазона ('00:04-00:05.5', до 2 сек -> 1 сетка) из видео в shots/; spectrogram — построить спектрограмму аудиофайла (path, опционально msg_id для отправки в чат); shazam — распознать музыкальный трек из аудио- или видеофайла (path в shots/, опционально timestamps как стартовая секунда); forget_user — забыть данные юзера; publish — пост в канал; kb_search — поиск по базе знаний RX Playa (query, scope: all|releases|issues|docs|facts, limit); faq_list — список автоFAQ записей (опц. фильтр query); faq_set — создать или обновить автоFAQ (query — триггер >= 3 симв., text — ответ, только админ/дев); faq_del — удалить автоFAQ (query — ключ-триггер, только админ/дев); send_file — отправить файл/APK/документ в чат (path или GitHub url, опционально filename, text как подпись, msg_id, target).",
     &[
         "reply", "delete", "ban", "unban", "mute", "unmute", "pin", "unpin", "react", "room_info",
-        "resolve", "forget_user", "publish",
+        "resolve", "avatar", "video_zoom", "spectrogram", "shazam", "forget_user", "publish",
+        "kb_search", "faq_list", "faq_set", "faq_del", "send_file",
     ],
 );
 const PLAN_ACTION: Param = one_of(
@@ -652,16 +661,23 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "telegram",
-        description: "Действия в Telegram через бот-мост. reply — ответ на сообщение (msg_id, text, HTML); delete — удалить (msg_id); ban/unban/mute/unmute берут user (id или @ник), длительность мута решай сам (minutes); pin/unpin/react (emoji) берут msg_id — число после msg:, не id автора; reaction — лёгкий жест: ставь часто, без заголовка и без строки в ответе. room_info — состав, муты, активность за сутки; resolve — @ник в id и имя; publish — пост в канал по согласованному драфту. Чужая комната — только через target и если разрешено. Публичный вердикт модерации формулируешь сам через reply. Мутирующие действия: не больше 8 за ход, раз в 2 секунды.",
+        description: "Действия в Telegram через бот-мост. reply — ответ (msg_id, text, HTML); delete — удалить (msg_id); ban/unban/mute/unmute берут user (id/@ник), срок мута решай сам (minutes); pin/unpin/react (emoji) берут msg_id (число после msg:, не id автора); чтобы отреагировать молча — вызови react и заверши ход пустым текстом или '[молчу]' без chat_reply. room_info — состав и статусы; resolve — @ник в id; publish — пост в канал. Чужая комната — target (если разрешено). В дев-комнате лимитов на ход нет (в users — до 8 мутаций, раз в 2с).",
         params: &[
             TG_ACTION,
             opt_str("target", "Чужая комната для действия: users или channel; без него действие идёт в свою комнату"),
             opt_int("msg_id", "Номер сообщения (msg:N) для reply/delete/pin/unpin/react — не id участника"),
-            opt_str("text", "Текст для reply или publish; Telegram HTML разрешён"),
+            opt_str("text", "Текст для reply, publish или faq_set (ответ автоFAQ); Telegram HTML разрешён"),
             opt_str("user", "Кого касается ban/unban/mute/unmute/forget_user: числовой id или @ник"),
             opt_int("minutes", "Длительность мута в минутах (решение модели)"),
             opt_str("reason", "Причина бана для аудита; необязательно, но аудит всё запишет"),
             opt_str("emoji", "Реакция для react; по умолчанию ❤‍🔥 (сердце в огне) — переопределяй по случаю"),
+            opt_str("query", "Для kb_search (поисковый запрос) или faq_list/faq_set/faq_del (ключ-триггер автоFAQ)"),
+            opt_str("scope", "Для kb_search: область поиска — all, releases, issues, docs или facts"),
+            opt_int("limit", "Для kb_search: сколько результатов вернуть (1–10, по умолчанию 5)"),
+            opt_str("path", "Для send_file/video_zoom/spectrogram/shazam: локальный путь к файлу внутри рабочей папки комнаты"),
+            opt_str("url", "Для send_file: HTTPS-ссылка на файл с GitHub (релиз, raw, релизный APK и т.д.)"),
+            opt_str("filename", "Для send_file: имя файла при отправке в Telegram (необязательно)"),
+            opt_str("timestamps", "Для video_zoom: 1–4 таймкода ('00:04, 00:12.5') и/или 15 FPS диапазона ('00:04-00:05.5', до 2 сек -> 1 сетка)"),
         ],
         required: &["action"],
         has_header: true,
@@ -696,15 +712,17 @@ pub static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "github",
-        description: "Issues и код репозитория проекта. search ищет существующие по строке — всегда ищи, прежде чем создавать: похожий баг уходит комментарием, а закрытый — reopen'ом с комментарием. get читает один issue (number). create заводит новый (title, body по-русски, labels, images — скрины прикрепляются к issue и видны на GitHub). comment пишет комментарий (number, body). close/reopen требуют comment (причина остаётся в issue). edit правит заголовок/тело (number, title?, body?). commits, file (path) и diff (sha) читают код. attach докидывает скрины к готовому issue. Репозиторий один, параметра нет.",
+        description: "Issues и код репозитория проекта. search ищет существующие по строке — всегда ищи, прежде чем создавать: похожий баг уходит комментарием, а закрытый — reopen'ом с комментарием. list отдаёт список issues без текстового поиска (state: open|closed|all, labels, limit). get читает один issue (number). create заводит новый (title, body по-русски, labels, images — скрины прикрепляются к issue и видны на GitHub). comment пишет комментарий (number, body). close/reopen требуют comment (причина остаётся в issue). edit правит заголовок/тело (number, title?, body?). commits, file (path) и diff (sha) читают код. attach докидывает скрины к готовому issue. Репозиторий один, параметра нет.",
         params: &[
             GH_ACTION,
             opt_str("query", "Для search: слова, которые заведомо есть в похожем issue"),
+            opt_str("state", "Для list: состояние issues — open (по умолчанию), closed или all"),
+            opt_int("limit", "Для list: сколько issues вернуть (1–50, по умолчанию 20)"),
             opt_int("number", "Для get/comment/close/reopen/edit: номер issue"),
             opt_str("title", "Для create/edit: заголовок issue"),
             opt_str("body", "Для create/comment/edit/close/reopen: текст, по-русски"),
             opt_str("comment", "Для close/reopen: причина, она же комментарий в issue"),
-            opt_str("labels", "Для create: метки через запятую (bug, enhancement)"),
+            opt_str("labels", "Для create/list: метки через запятую (bug, enhancement)"),
             opt_str("path", "Для file: путь файла в репозитории"),
             opt_str("sha", "Для diff: хеш коммита (по умолчанию последний)"),
             strings("images", "Для create/attach: локальные пути картинок (shots/...) — будут загружены в ветку вложений и показаны в issue"),

@@ -9,6 +9,15 @@ use flashagent_tui::i18n::tr_fill;
 use flashagent_tools::{TaskInfo, TaskNotice, TaskState};
 use flashagent_tui::{TasksAction, TasksModal};
 
+/// What a child's event writes into the transcript, held back when the parent
+/// is still writing.
+pub(crate) enum PendingSubagentCard {
+    /// A finished child's answer, folded the way a tool call is.
+    Answer(flashagent_core::SubagentFinished, String, u64),
+    /// One child's message to another, same shape.
+    Message { from_role: String, from: String, to: String, text: String },
+}
+
 /// The transcript's line for a task that ended.
 pub(crate) fn task_line(notice: &TaskNotice) -> String {
     let colour = match notice.state {
@@ -156,6 +165,16 @@ impl App {
         for line in std::mem::take(&mut self.task_lines) {
             self.chat.push_system(&line);
         }
+        // A child's card waits for the same moment a task's line does: neither
+        // may be written while the model is in the middle of a sentence.
+        for card in std::mem::take(&mut self.pending_subagent_cards) {
+            match card {
+                PendingSubagentCard::Answer(finished, role, secs) => self.chat.push_subagent_answer(&finished, &role, secs),
+                PendingSubagentCard::Message { from_role, from, to, text } => {
+                    self.chat.push_subagent_message(&from_role, &from, &to, &text);
+                }
+            }
+        }
     }
 
     /// Into the running turn through its steering channel, or, with the app
@@ -271,18 +290,28 @@ impl App {
         let row = self.agents.rows().into_iter().find(|r| r.id == finished.id);
         let role = row.as_ref().map(|r| r.role.clone()).unwrap_or_else(|| finished.role.clone());
         let secs = row.as_ref().map(|r| r.seconds).unwrap_or_default();
-        self.chat.push_subagent_answer(&finished, &role, secs);
-
-        let Some(notice) = self.agents.notice(&finished) else {
-            self.renderer.request_reprint();
-            return;
-        };
+        let notice = self.agents.notice(&finished);
         let said = format!(
             "{role} {} {}",
             finished.id,
             if finished.done == flashagent_core::DoneReason::Completed { "answered" } else { "stopped early" },
         );
-        self.chat.push_system(&said);
+        // The card is the transcript's record of the answer; the plain row that
+        // said the same words beside it is gone, because the card's own head
+        // says them. And a card written while the parent is still streaming
+        // splits the answer in two, with the rest of it landing under the card,
+        // which is what made a finished child look like it painted over the
+        // text: it waits for the next quiet moment instead.
+        if self.running {
+            self.pending_subagent_cards.push(PendingSubagentCard::Answer(finished, role, secs));
+        } else {
+            self.chat.push_subagent_answer(&finished, &role, secs);
+        }
+
+        let Some(notice) = notice else {
+            self.renderer.request_reprint();
+            return;
+        };
         self.task_inbox.push(notice);
         self.refresh_agents_view();
         self.say(BackgroundNotice::fading(format!("Subagent {said} \u{b7} the agent will be told"), 6));
@@ -310,7 +339,18 @@ impl App {
         // another, and printed whole it read as something the user said.
         self.agents.record_message(&message.from, &message.from_role, &to, &message.text);
         self.refresh_agents_view();
-        self.chat.push_subagent_message(&message.from_role, &message.from, &to, &message.text);
+        // A card in the middle of the parent's answer splits it, the way a
+        // background task's line did: it waits for the next quiet moment.
+        if self.running {
+            self.pending_subagent_cards.push(PendingSubagentCard::Message {
+                from_role: message.from_role.clone(),
+                from: message.from.clone(),
+                to: to.clone(),
+                text: message.text.clone(),
+            });
+        } else {
+            self.chat.push_subagent_message(&message.from_role, &message.from, &to, &message.text);
+        }
         let notice = format!(
             "[Message from {} ({}) to {to}]\n{}\n[This is an automatic notice from send_message, \
              not a message from the user. It is what one agent told another while working on the \
@@ -342,7 +382,13 @@ impl App {
         // A report and its review belong to the transcript, not only to a row in
         // `/agents`: `notice_lines` reads a background task's message and says
         // nothing about a sentence, so this line was never shown.
-        self.chat.push_system(&said);
+        if self.running {
+            // Written now it would split the answer being streamed; it goes in
+            // with the lines a background task leaves behind.
+            self.task_lines.push(said);
+        } else {
+            self.chat.push_system(&said);
+        }
         let notice = format!(
             "[Review of subagent {} ({role}): {}, {}.]\n[This is an automatic notice from \
              review_agent, not a message from the user. It is the check the parent did before \
@@ -470,9 +516,28 @@ mod tests {
         assert_eq!(tasks_left_running(&later), vec![(1, "python -m http.server".to_string())]);
     }
 
+    /// A child's card waits while the parent is still writing: written then, it
+    /// split the answer in two and the rest of it landed under the card, which
+    /// is exactly what the completion plaque looked like on screen.
     #[test]
-    fn a_task_started_before_the_session_changed_does_not_wake_the_new_session() {
+    fn a_child_s_card_waits_for_the_quiet_moment() {
         let mut app = crate::tests::test_app();
+        let before = app.chat.settled_boundary();
+        app.pending_subagent_cards.push(PendingSubagentCard::Message {
+            from_role: "researcher".into(),
+            from: "sub1".into(),
+            to: "parent".into(),
+            text: "found it".into(),
+        });
+        app.task_lines.push("a background task ended".into());
+        assert_eq!(app.chat.settled_boundary(), before, "nothing may be written into a half-written answer");
+        app.flush_task_lines();
+        assert!(app.chat.settled_boundary() > before, "the line and the card land together at the quiet moment");
+        assert!(app.pending_subagent_cards.is_empty() && app.task_lines.is_empty(), "and nothing is left waiting");
+    }
+
+    #[test]
+    fn a_task_started_before_the_session_changed_does_not_wake_the_new_session() {        let mut app = crate::tests::test_app();
         app.foreign_tasks.insert(4);
         assert!(!app.claims_task_notice(4), "a task left running by the previous session is not this conversation's");
         assert!(app.claims_task_notice(4), "the claim is spent once, then the id is an ordinary task");

@@ -1421,7 +1421,13 @@ impl PermissionedTools {
 
     /// Whether this tool is one of the ones that are off.
     pub fn tool_disabled(&self, name: &str) -> bool {
-        self.disabled.read().map(|d| d.iter().any(|n| n == name)).unwrap_or(false)
+        // A poisoned lock must not switch the tools back on: reading through it
+        // is what keeps the owner's "off" off.
+        self.disabled
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|n| n == name)
     }
 
     pub fn state(&self) -> &Arc<PermissionState> {

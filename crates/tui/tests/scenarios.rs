@@ -1891,6 +1891,27 @@ fn the_prompt_edits_as_a_shell_does_and_ctrl_u_does_not_update() {
 
 #[cfg(unix)]
 #[test]
+fn ctrl_g_keeps_a_written_prompt_through_a_command_that_replaces_it() {
+    // The prompt is what a person writes before they decide to compact first:
+    // typing /compact over it used to lose every word of it.
+    let server = MockServer::start(Vec::new());
+    let home = Home::new();
+    let term = ready(&home, &server);
+    term.type_text("rewrite the whole loader");
+    term.wait_for("rewrite the whole loader", WAIT);
+    term.send("\x07"); // Ctrl+G parks it
+    term.wait_gone("rewrite the whole loader", WAIT);
+    term.wait_for("Prompt parked", WAIT);
+    term.type_text("/help");
+    term.send(ENTER);
+    term.wait_for("/compact", WAIT);
+    term.send("\x07"); // Ctrl+G brings it back
+    term.wait_for("rewrite the whole loader", WAIT);
+    assert!(term.screen().contains("Prompt back"), "the screen does not say it came back:\n{}", term.screen());
+}
+
+#[cfg(unix)]
+#[test]
 fn ctrl_x_ctrl_e_writes_the_prompt_in_an_external_editor() {
     let server = MockServer::start(Vec::new());
     let home = Home::new();

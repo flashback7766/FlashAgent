@@ -8,7 +8,7 @@
 
 use serde::Deserialize;
 
-use super::{parse_args, ToolError};
+use super::{de_opt_i64, parse_args, ToolError};
 
 /// The connection a serve is built with when the environment names a repo.
 /// `base_url` exists so tests can point the tool at a mock; production
@@ -55,8 +55,12 @@ impl GitHubConfig {
 pub struct GitHubArgs {
     pub action: String,
     pub query: Option<String>,
+    pub state: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub limit: Option<i64>,
     pub title: Option<String>,
     pub body: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
     pub number: Option<i64>,
     pub comment: Option<String>,
     pub labels: Option<String>,
@@ -71,6 +75,7 @@ const GITHUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub struct GitHub {
     http: reqwest::Client,
     cfg: GitHubConfig,
+    attachments_cache: tokio::sync::OnceCell<(String, String)>,
 }
 
 impl GitHub {
@@ -81,7 +86,11 @@ impl GitHub {
             .user_agent("FlashAgent")
             .build()
             .map_err(|e| ToolError::Other(format!("github client: {e}")))?;
-        Ok(Self { http, cfg })
+        Ok(Self {
+            http,
+            cfg,
+            attachments_cache: tokio::sync::OnceCell::new(),
+        })
     }
 
     fn need<'a>(
@@ -111,6 +120,10 @@ impl GitHub {
             "search" => {
                 let query = Self::need("query", &a.query, "search")?;
                 self.search(query).await
+            }
+            "list" => {
+                self.list(a.state.as_deref(), a.labels.as_deref(), a.limit)
+                    .await
             }
             "get" => {
                 let number = a
@@ -247,6 +260,63 @@ impl GitHub {
             out.push(format!("#{number} [{state}] {title}"));
         }
         Ok(format!("Найдено:\n{}", out.join("\n")))
+    }
+
+    async fn list(
+        &self,
+        state: Option<&str>,
+        labels: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<String, ToolError> {
+        let state = match state.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("open") | None => "open",
+            Some("closed") => "closed",
+            Some("all") => "all",
+            Some(other) => {
+                return Err(ToolError::Other(format!(
+                    "err: неизвестный state '{other}' — бывают open, closed, all"
+                )));
+            }
+        };
+        let lim = limit.unwrap_or(20).clamp(1, 50) as usize;
+        // Request a bit extra to account for pull requests filtered out of /issues.
+        let per_page = (lim * 2).min(100);
+        let mut path = format!("/issues?state={state}&sort=updated&per_page={per_page}");
+        if let Some(lbl) = labels.map(str::trim).filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&labels={}", urlencode(lbl)));
+        }
+        let value = self.call(reqwest::Method::GET, &path, None).await?;
+        let items = value.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for item in items {
+            if item.get("pull_request").is_some() {
+                continue;
+            }
+            let number = item.get("number").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let st = item.get("state").and_then(serde_json::Value::as_str).unwrap_or("?");
+            let title = item.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+            let lbls: Vec<&str> = item
+                .get("labels")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.get("name").and_then(serde_json::Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if lbls.is_empty() {
+                out.push(format!("#{number} [{st}] {title}"));
+            } else {
+                out.push(format!("#{number} [{st}] ({}) {title}", lbls.join(", ")));
+            }
+            if out.len() >= lim {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return Ok(format!("issues ({state}) не найдено"));
+        }
+        Ok(format!("Issues ({state}, {}):\n{}", out.len(), out.join("\n")))
     }
 
     async fn get(&self, number: i64) -> Result<String, ToolError> {
@@ -441,8 +511,16 @@ impl GitHub {
     }
 
     /// The attachments repo, created on first use: `{bot}/rx-playa-attachments`,
-    /// public, auto-initialised so `main` exists.
+    /// public, auto-initialised so `main` exists. Cached per process so we do
+    /// not repeat GET /user + GET /repos on every screenshot upload.
     async fn attachments_target(&self) -> Result<(String, String), ToolError> {
+        self.attachments_cache
+            .get_or_try_init(|| self.resolve_attachments_target())
+            .await
+            .cloned()
+    }
+
+    async fn resolve_attachments_target(&self) -> Result<(String, String), ToolError> {
         let login = self.call_root(reqwest::Method::GET, "/user", None).await?
             .get("login")
             .and_then(serde_json::Value::as_str)
@@ -760,14 +838,6 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ToolError> {
         }
     }
     Ok(out)
-}
-
-fn serde_urlencoded(params: &[(&str, String)]) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{k}={}", urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
 }
 
 fn urlencode(s: &str) -> String {

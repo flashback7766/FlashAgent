@@ -42,6 +42,13 @@ struct ServeState {
     events_base: usize,
     /// The turn's answer so far: every `TurnDelta` in order.
     text: String,
+    /// Token count of the last request the model actually read: the context
+    /// gauge's number. A provider that omits usage leaves the last known
+    /// size in place instead of pretending the window is empty.
+    prompt_tokens: usize,
+    /// Bumped whenever a turn takes or replaces the history: an operator's
+    /// compaction that raced a turn must not overwrite the newer history.
+    history_epoch: u64,
     pending: Option<serde_json::Value>,
     /// The history the last finished turn left behind; the next turn starts
     /// from it, which is what makes one process a continuing session.
@@ -51,6 +58,10 @@ struct ServeState {
     /// The live turn's steering channel. Gone between turns: a steer into an
     /// idle brain is a 409 the bot shows the room, not a queue nobody drains.
     steer_tx: Option<tokio::sync::mpsc::UnboundedSender<flashagent_core::Steer>>,
+    /// Long-polling wakeup signal for `GET /events?since=N&wait=S`.
+    notify: Arc<tokio::sync::Notify>,
+    /// Last activity timestamp for idle session reaping (`svc-*`, old `report-*`).
+    last_active: Option<std::time::Instant>,
 }
 
 impl ServeState {
@@ -63,6 +74,8 @@ impl ServeState {
             self.events.drain(..drop);
             self.events_base += drop;
         }
+        self.last_active = Some(std::time::Instant::now());
+        self.notify.notify_waiters();
     }
 
     fn total_events(&self) -> usize {
@@ -274,12 +287,138 @@ impl flashagent_tools::ask_user::QuestionGate for ServeQuestions {
     }
 }
 
+/// The context gauge shows what the server actually said it read for the
+/// last request: a local estimate would drift from the model's own window.
+fn note_usage(st: &mut ServeState, event: &flashagent_core::LoopEvent) {
+    if let flashagent_core::LoopEvent::Usage(u) = event {
+        if let Some(prompt) = u.prompt {
+            // The provider reports a signed count; a negative number is a
+            // provider bug, and a window gauge must never go backwards.
+            st.prompt_tokens = prompt.max(0) as usize;
+        }
+    }
+}
+
+/// Whether the next prompt needs the history folded first. The rule is the
+/// TUI's: the window is nearly full (or the next turn would not fit) and
+/// there is an earlier exchange to summarize. One prompt is the current one:
+/// nothing to fold.
+fn between_turns_verdict(
+    used: usize,
+    capacity: usize,
+    fixed: usize,
+    threshold_pct: usize,
+    history: &[ChatMessage],
+) -> bool {
+    let verdict = flashagent_core::should_compact(flashagent_core::CompactionInput {
+        used,
+        capacity,
+        fixed,
+        // The next turn is assumed to be about one step's worth on top.
+        last_turn_growth: 4_000,
+        threshold_pct,
+    });
+    verdict.should()
+        && history
+            .iter()
+            .filter(|m| flashagent_core::is_prompt(m))
+            .count()
+            > 1
+}
+
+/// The between-prompts half of compaction: the TUI runs it when a turn
+/// ends, the serve runs it when the next one starts — the history the model
+/// is about to read is the one that must fit, and the new prompt is already
+/// part of it. A failed summary leaves the conversation exactly as it was.
+async fn compact_between_prompts(
+    compactor: Arc<crate::compact::TurnCompactor>,
+    history: Vec<ChatMessage>,
+    prompt_tokens: usize,
+) -> Vec<ChatMessage> {
+    let Some(archive) = compactor.archive.clone() else {
+        return history;
+    };
+    // The server's own count of the last request; a provider that reports
+    // no usage gets the local estimate of the same history.
+    let used = if prompt_tokens > 0 {
+        prompt_tokens
+    } else {
+        crate::compact::used_tokens(&compactor.model, &history, None)
+    };
+    if !between_turns_verdict(
+        used,
+        compactor.capacity,
+        compactor.fixed,
+        compactor.threshold_pct,
+        &history,
+    ) {
+        return history;
+    }
+    let mut work = history.clone();
+    let result = crate::compact::compact_context_with_sink(
+        compactor.source.as_ref(),
+        &mut work,
+        crate::compact::Compaction {
+            focus_prompt: None,
+            archive_path: &archive,
+            real_used: Some(used),
+            room: Some(crate::compact::room_for(
+                compactor.capacity,
+                compactor.fixed,
+            )),
+            allow_growth: false,
+            model: &compactor.model,
+        },
+        None,
+    )
+    .await;
+    if result.is_some() {
+        work
+    } else {
+        history
+    }
+}
+
+/// A compaction the operator (or the night job) asked for: forced even when
+/// the summary is not smaller — the point is a window ready for the morning.
+async fn compact_now(
+    compactor: Arc<crate::compact::TurnCompactor>,
+    history: Vec<ChatMessage>,
+    used: usize,
+) -> Option<(Vec<ChatMessage>, usize)> {
+    let archive = compactor.archive.clone()?;
+    let mut work = history;
+    let result = crate::compact::compact_context_with_sink(
+        compactor.source.as_ref(),
+        &mut work,
+        crate::compact::Compaction {
+            focus_prompt: None,
+            archive_path: &archive,
+            real_used: (used > 0).then_some(used),
+            room: Some(crate::compact::room_for(
+                compactor.capacity,
+                compactor.fixed,
+            )),
+            // An explicit request is honoured even if the summary is not
+            // smaller: the person asked for a smaller window.
+            allow_growth: true,
+            model: &compactor.model,
+        },
+        None,
+    )
+    .await?;
+    Some((work, result.saved))
+}
+
 /// The map from a loop event to what the client polls.
 use flashagent_core::loop_::ToolExec as _;
 
 fn event_to_json(event: &flashagent_core::LoopEvent) -> serde_json::Value {
     use flashagent_core::LoopEvent;
     match event {
+        // The client draws a call from "tool_start"; what the model is still
+        // writing is a local courtesy row, not something the room polls for.
+        LoopEvent::ToolPreparing { .. } => serde_json::Value::Null,
         LoopEvent::TurnDelta(text) => serde_json::json!({"type": "text", "text": text}),
         LoopEvent::ReasoningDelta(_) => serde_json::json!({"type": "thinking"}),
         LoopEvent::ToolStarted { name, args_json, .. } => serde_json::json!({
@@ -356,9 +495,17 @@ struct ServeBase {
     /// `(capacity, fixed, threshold_pct)` when the operator bounded the
     /// window with `--compact-at`; `None` keeps every session uncompacted.
     compactor: Option<(usize, usize, usize)>,
+    /// The room's window and the token count where its compactor fires
+    /// (`None`: this room never compacts). `/status` hands both to the
+    /// bot's `/context`.
+    context_cap: usize,
+    compact_at: Option<usize>,
     /// The room's profile, for `/status` and nothing else: the constants it
     /// brought were already poured into the base at start.
     profile: Option<&'static TgbotProfile>,
+    /// True when the model can see pictures: decided once from the server's
+    /// own model list, since every request with an image depends on it.
+    vision: bool,
 }
 
 /// One named brain of the serve: `main`, `report-1234`, ... A room's busy
@@ -540,6 +687,14 @@ struct ServeApp {
     /// Mid-turn compaction for rooms with a bounded window (`--context-cap`):
     /// the TUI's TurnCompactor, pointed at the same session archive.
     compactor: Option<Arc<crate::compact::TurnCompactor>>,
+    /// Soft step nudge from the room profile (`None` = unlimited without nudge).
+    soft_step_limit: Option<u32>,
+    /// True when the model behind this serve can see pictures: a room that
+    /// sends a screenshot gets it into the first request, not only a note
+    /// pointing at a file the model may never open.
+    vision: bool,
+    /// True for rooms (dev) where per-turn mutation caps/throttles are off.
+    unlimited_turn_budget: bool,
 }
 
 impl ServeApp {
@@ -578,10 +733,13 @@ impl ServeApp {
             effort: base.effort.clone(),
             system_prompt: base.system_prompt.clone(),
             compactor,
+            soft_step_limit: base.profile.and_then(|p| p.soft_step_limit),
+            vision: base.vision,
+            unlimited_turn_budget: base.profile.is_some_and(|p| p.unlimited_turn_budget),
         }
     }
 
-    fn start_turn(&mut self, text: &str) -> Result<(), String> {
+    fn start_turn(&mut self, text: &str, images: Vec<String>) -> Result<String, String> {
         {
             let st = self.state.lock().expect("serve state");
             if st.running {
@@ -592,18 +750,39 @@ impl ServeApp {
             return Err("empty prompt".into());
         }
         self.cancel.store(false, Ordering::Relaxed);
-        let mut history = self.state.lock().expect("serve state").history.take().unwrap_or_default();
+        let mut history = {
+            let mut st = self.state.lock().expect("serve state");
+            st.history_epoch = st.history_epoch.wrapping_add(1);
+            st.history.take().unwrap_or_default()
+        };
         if history.first().is_none_or(|m| m.role != flashagent_llm::Role::System) {
             history.insert(0, ChatMessage::system(self.system_prompt.clone()));
         }
-        history.push(ChatMessage::user(text.to_string()));
+        // A screenshot rides the prompt itself: the model reads the picture on
+        // the very first request instead of spending a step on a tool that may
+        // not even be offered (the users' room has no `view_image`).
+        let mut prompt = ChatMessage::user(text.to_string());
+        if self.vision {
+            prompt.images = images;
+        }
+        history.push(prompt);
+        let turn_opts = build_turn_options(&self.config, &self.effort);
+        let resolved_effort = self
+            .source
+            .resolve_effort(&history, &turn_opts)
+            .unwrap_or_else(|| self.effort.clone());
         {
             let mut st = self.state.lock().expect("serve state");
             st.running = true;
             st.text.clear();
-            st.push_event(serde_json::json!({"type": "turn_started"}));
+            st.push_event(serde_json::json!({
+                "type": "turn_started",
+                "effort": resolved_effort,
+            }));
         }
-        let turn_opts = build_turn_options(&self.config, &self.effort);
+        // The last request the old history produced: the honest size the
+        // between-prompts compaction decides on.
+        let prompt_tokens = self.state.lock().expect("serve state").prompt_tokens;
         let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel();
         {
             // The channel lives exactly as long as the turn: /steer finds it
@@ -614,18 +793,32 @@ impl ServeApp {
         let state = self.state.clone();
         let source = self.source.clone();
         let cancel = self.cancel.clone();
-        let shared = flashagent_core::loop_::SharedHistory::new(history.clone());
         let session_id = self.session_id.clone();
         let cwd_display = self.cwd_display.clone();
         let model = self.model.clone();
         let perm = self.perm;
         let compactor = self.compactor.clone();
+        let between_turns = self.compactor.clone();
+        let soft_step_limit = self.soft_step_limit;
+        let unlimited_turn_budget = self.unlimited_turn_budget;
         let session_map = self.session_map.clone();
         let session_map_path = self.session_map_path.clone();
         let session_key = self.session_key.clone();
         tokio::spawn(async move {
-            let loop_config =
-                flashagent_core::loop_::LoopConfig { base_turn_options: turn_opts, ..Default::default() };
+            // The TUI compacts between prompts; the serve only had the
+            // mid-turn cut, which needs several steps inside ONE turn. A
+            // room that talks in short exchanges never reaches it and grows
+            // past its window a message at a time — that is this call.
+            let history = match between_turns {
+                Some(compactor) => compact_between_prompts(compactor, history, prompt_tokens).await,
+                None => history,
+            };
+            let shared = flashagent_core::loop_::SharedHistory::new(history);
+            let loop_config = flashagent_core::loop_::LoopConfig {
+                base_turn_options: turn_opts,
+                soft_step_limit,
+                ..Default::default()
+            };
             let mut loop_ =
                 flashagent_core::loop_::AgentLoop::with_steering(loop_config, cancel, steer_rx);
             if let Some(compactor) = compactor {
@@ -662,6 +855,7 @@ impl ServeApp {
                     }
                     _ => {}
                 }
+                note_usage(&mut st, &event);
                 st.push_event(event_to_json(&event));
             };
             // The approval gate finds this session through the task-local:
@@ -670,14 +864,14 @@ impl ServeApp {
             // way: each turn starts with a fresh one, parallel turns of
             // parallel sessions never share it.
             let run_state = state.clone();
-            let res = flashagent_tools::scope_turn(async move {
-                CURRENT_SESSION
-                    .scope(run_state, async move {
-                        loop_.run(source.as_ref(), perm, shared, &mut on_event).await
-                    })
-                    .await
-            })
-            .await;
+            let turn_fut = CURRENT_SESSION.scope(run_state, async move {
+                loop_.run(source.as_ref(), perm, shared, &mut on_event).await
+            });
+            let res = if unlimited_turn_budget {
+                flashagent_tools::scope_turn_unlimited(turn_fut).await
+            } else {
+                flashagent_tools::scope_turn(turn_fut).await
+            };
             let mut st = state.lock().expect("serve state");
             st.running = false;
             st.steer_tx = None;
@@ -719,7 +913,7 @@ impl ServeApp {
             // next request can arrive: a restart from here resumes this turn.
             remember_session(&session_map, &session_map_path, &session_key, &session_id);
         });
-        Ok(())
+        Ok(resolved_effort)
     }
 
     fn reset(&mut self) -> bool {
@@ -728,7 +922,11 @@ impl ServeApp {
             return false;
         }
         self.session_id = crate::sessions::new_session_id();
-        self.state.lock().expect("serve state").history = None;
+        {
+            let mut st = self.state.lock().expect("serve state");
+            st.history = None;
+            st.history_epoch = st.history_epoch.wrapping_add(1);
+        }
         forget_session(&self.session_map, &self.session_map_path, &self.session_key);
         true
     }
@@ -842,9 +1040,10 @@ fn since_of(query: &str) -> usize {
 /// POST /steer: words into a turn that is already running — the "умный
 /// steering" the bot speaks. A steer into an idle brain is a 409, not a
 /// queue: the bot only steers what it saw while the brain was answering.
-fn steer_answer(state: &SharedState, body: &[u8]) -> (u16, serde_json::Value) {
-    let text = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
+fn steer_answer(state: &SharedState, body: &[u8], vision: bool) -> (u16, serde_json::Value) {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let text = value
+        .as_ref()
         .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
         .unwrap_or_default();
     if text.trim().is_empty() {
@@ -853,9 +1052,10 @@ fn steer_answer(state: &SharedState, body: &[u8]) -> (u16, serde_json::Value) {
             serde_json::json!({"error": "body needs {\"text\": ...}"}),
         );
     }
+    let images = value.as_ref().map(|v| accepted_images(v, vision)).unwrap_or_default();
     let st = state.lock().expect("serve state");
     match st.steer_tx.as_ref() {
-        Some(tx) => match tx.send(flashagent_core::Steer::text(text)) {
+        Some(tx) => match tx.send(flashagent_core::Steer { text, images }) {
             Ok(()) => (200u16, serde_json::json!({"ok": true})),
             // The turn ended between the busy check and the send: the bot
             // must start its own turn instead of believing it was accepted.
@@ -907,18 +1107,76 @@ enum TurnPath {
 }
 
 /// POST /turn while a turn is already running is a steer by itself.
-fn turn_path(state: &SharedState, text: &str) -> TurnPath {
+fn turn_path(state: &SharedState, text: &str, images: Vec<String>) -> TurnPath {
     let st = state.lock().expect("serve state");
     if st.running {
         return match st.steer_tx.as_ref() {
             Some(tx) => {
-                let _ = tx.send(flashagent_core::Steer::text(text.to_string()));
+                let _ = tx.send(flashagent_core::Steer { text: text.to_string(), images });
                 TurnPath::Steered
             }
             None => TurnPath::BusyWithoutChannel,
         };
     }
     TurnPath::Start
+}
+
+/// One picture more than a phone screenshot plus a couple of zoomed crops.
+const MAX_TURN_IMAGES: usize = 8;
+/// The ceiling on what one request carries: base64 inflates by a third, and a
+/// handful of MB is already more than any provider wants in a chat turn.
+const MAX_TURN_IMAGE_CHARS: usize = 12 * 1024 * 1024;
+/// Said in the prompt when the pictures were dropped: the model must know a
+/// screenshot was sent, or it answers the caption and never mentions it.
+const NO_VISION_NOTE: &str =
+    "\n\n[к сообщению приложены изображения, но текущая модель их не видит: картинки не переданы]";
+
+/// The pictures a `/turn` or `/steer` body carries, ready for `ChatMessage`.
+///
+/// Anything that is not an inline image drops out instead of failing the
+/// request: one malformed entry must not cost a room its screenshot. The
+/// count and the total size are capped here, before the body reaches a
+/// provider that would reject it with a 400.
+fn turn_images(body: &serde_json::Value) -> Vec<String> {
+    let Some(items) = body.get("images").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    for item in items {
+        let Some(url) = item.as_str().map(str::trim) else { continue };
+        // `data:` only: a URL would make the provider fetch a resource on our
+        // behalf, and the bot has already downloaded the file anyway.
+        if !url.starts_with("data:image/") || !url.contains(";base64,") {
+            continue;
+        }
+        if out.len() >= MAX_TURN_IMAGES {
+            break;
+        }
+        if chars + url.len() > MAX_TURN_IMAGE_CHARS {
+            break;
+        }
+        chars += url.len();
+        out.push(url.to_string());
+    }
+    out
+}
+
+/// What of the body's pictures this room's model can actually receive.
+fn accepted_images(body: &serde_json::Value, vision: bool) -> Vec<String> {
+    if vision {
+        turn_images(body)
+    } else {
+        Vec::new()
+    }
+}
+
+/// A prompt that still mentions the pictures when the model cannot see them.
+fn turn_text(text: &str, body: &serde_json::Value, vision: bool) -> String {
+    if vision || turn_images(body).is_empty() {
+        return text.to_string();
+    }
+    format!("{text}{NO_VISION_NOTE}")
 }
 
 /// The whole API: small on purpose. The bot polls `/events`, starts turns,
@@ -960,19 +1218,28 @@ async fn handle(
                     serde_json::json!({"ok": true, "version": flashagent_svc::updater::current_version()}),
                 ),
                 ("GET", "/status") => {
-                    let (running, events_len, text_chars, turns_done, last_error) = {
+                    let (session_id, model) = {
+                        let app = session.app.lock().expect("serve app");
+                        (app.session_id.clone(), app.model.clone())
+                    };
+                    let (running, events_len, text_chars, turns_done, last_error, prompt_tokens) = {
                         let st = session.state.lock().expect("serve state");
+                        let used = if st.prompt_tokens > 0 {
+                            st.prompt_tokens
+                        } else {
+                            st.history
+                                .as_ref()
+                                .map(|h| crate::compact::used_tokens(&model, h, None))
+                                .unwrap_or(0)
+                        };
                         (
                             st.running,
                             st.total_events(),
                             st.text.chars().count(),
                             st.turns_done,
                             st.last_error.clone(),
+                            used,
                         )
-                    };
-                    let (session_id, model) = {
-                        let app = session.app.lock().expect("serve app");
-                        (app.session_id.clone(), app.model.clone())
                     };
                     let total = sessions.lock().expect("serve sessions").len();
                     let tool_names: Vec<String> =
@@ -991,11 +1258,158 @@ async fn handle(
                             "text_chars": text_chars,
                             "turns_done": turns_done,
                             "last_error": last_error,
+                            // The context gauge: the last request the model
+                            // read, the room's window and where its
+                            // compactor fires (null when it never does).
+                            "context_used": prompt_tokens,
+                            "context_cap": base.context_cap,
+                            "compact_at": base.compact_at,
                         }),
                     )
                 }
+                ("POST", "/compact") => {
+                    // An explicit compaction is the operator's word (the
+                    // `/compact` command and the night job): it runs between
+                    // turns, refuses to race one, and reports what it freed.
+                    let (running, epoch, history, used) = {
+                        let st = session.state.lock().expect("serve state");
+                        (
+                            st.running,
+                            st.history_epoch,
+                            st.history.clone(),
+                            st.prompt_tokens,
+                        )
+                    };
+                    if running {
+                        (
+                            409u16,
+                            serde_json::json!({
+                                "error": "compaction waits for the turn to finish"
+                            }),
+                        )
+                    } else if base.context_cap == 0 {
+                        (
+                            400u16,
+                            serde_json::json!({
+                                "error": "the model's window is unknown — cannot size a summary"
+                            }),
+                        )
+                    } else if history.as_ref().is_none_or(|h| h.is_empty()) {
+                        (
+                            400u16,
+                            serde_json::json!({"error": "nothing to compact yet"}),
+                        )
+                    } else {
+                        let history = history.expect("checked above");
+                        // A manual compaction is allowed even in a room that
+                        // never auto-compacts (the dev room keeps its whole
+                        // history): the person asked for it, and the window
+                        // size is known. The threshold is irrelevant here.
+                        let (capacity, fixed, threshold_pct) = match base.compactor {
+                            Some((capacity, fixed, pct)) => (capacity, fixed, pct),
+                            None => (
+                                base.context_cap,
+                                flashagent_llm::count_tokens(&base.model, &base.system_prompt) + 4,
+                                0,
+                            ),
+                        };
+                        let session_id = session
+                            .app
+                            .lock()
+                            .expect("serve app")
+                            .session_id
+                            .clone();
+                        let compactor = Arc::new(crate::compact::TurnCompactor {
+                            source: base.source_dyn.clone(),
+                            archive: crate::sessions::session_path(&session_id),
+                            capacity,
+                            fixed,
+                            threshold_pct,
+                            report: Arc::new(Mutex::new(None)),
+                            sink: None,
+                            model: base.model.clone(),
+                        });
+                        match compact_now(compactor, history, used).await {
+                            Some((work, saved)) => {
+                                let applied = {
+                                    let mut st = session.state.lock().expect("serve state");
+                                    // A turn that started meanwhile owns the
+                                    // newer history: the summary is dropped,
+                                    // never written over it.
+                                    if st.history_epoch == epoch && !st.running {
+                                        st.prompt_tokens = crate::compact::used_tokens(
+                                            &base.model,
+                                            &work,
+                                            None,
+                                        );
+                                        st.history = Some(work.clone());
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if applied {
+                                    let session_id = session
+                                        .app
+                                        .lock()
+                                        .expect("serve app")
+                                        .session_id
+                                        .clone();
+                                    let _ = crate::sessions::save_session_file(
+                                        &session_id,
+                                        &base.model,
+                                        &base.cwd_display,
+                                        &work,
+                                        &[],
+                                        None,
+                                        None,
+                                    );
+                                }
+                                let used_after =
+                                    session.state.lock().expect("serve state").prompt_tokens;
+                                (
+                                    200u16,
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "applied": applied,
+                                        "saved": saved,
+                                        "used_after": used_after,
+                                    }),
+                                )
+                            }
+                            None => (
+                                500u16,
+                                serde_json::json!({"error": "compaction failed"}),
+                            ),
+                        }
+                    }
+                }
                 ("GET", "/events") => {
                     let since = since_of(&req.query);
+                    let wait_secs: u64 = req
+                        .query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("wait="))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(15);
+                    if wait_secs > 0 {
+                        let maybe_notify = {
+                            let st = session.state.lock().expect("serve state");
+                            if st.running && st.total_events() == since {
+                                Some(st.notify.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(notify) = maybe_notify {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(wait_secs),
+                                notify.notified(),
+                            )
+                            .await;
+                        }
+                    }
                     let st = session.state.lock().expect("serve state");
                     (
                         200u16,
@@ -1027,18 +1441,28 @@ async fn handle(
                         )
                         .await;
                     }
-                    match turn_path(&session.state, &text) {
-                        TurnPath::Steered => {
-                            (200u16, serde_json::json!({"ok": true, "steered": true}))
-                        }
+                    // A screenshot the model cannot see still changes the
+                    // prompt: it says a picture came, so the answer is
+                    // honest instead of silently about the caption alone.
+                    let text = turn_text(&text, &body_value, base.vision);
+                    let images = accepted_images(&body_value, base.vision);
+                    let sent = images.len();
+                    match turn_path(&session.state, &text, images.clone()) {
+                        TurnPath::Steered => (
+                            200u16,
+                            serde_json::json!({"ok": true, "steered": true, "images": sent}),
+                        ),
                         TurnPath::BusyWithoutChannel => (
                             409u16,
                             serde_json::json!({"error": "a turn is already running"}),
                         ),
                         TurnPath::Start => {
                             let mut app = session.app.lock().expect("serve app");
-                            match app.start_turn(&text) {
-                                Ok(()) => (200u16, serde_json::json!({"ok": true})),
+                            match app.start_turn(&text, images) {
+                                Ok(effort) => (
+                                    200u16,
+                                    serde_json::json!({"ok": true, "effort": effort, "images": sent}),
+                                ),
                                 Err(why) => (409u16, serde_json::json!({"error": why})),
                             }
                         }
@@ -1085,7 +1509,7 @@ async fn handle(
                         (409u16, serde_json::json!({"error": "a turn is running"}))
                     }
                 }
-                ("POST", "/steer") => steer_answer(&session.state, &req.body),
+                ("POST", "/steer") => steer_answer(&session.state, &req.body, base.vision),
                 _ => (404u16, serde_json::json!({"error": "no such route"})),
             }
         }
@@ -1160,6 +1584,11 @@ pub(crate) struct TgbotProfile {
     /// D5: the actions the room's github tool may use; None = all. The
     /// users' room files and amends, the dev room also closes.
     pub github_actions: Option<&'static [&'static str]>,
+    /// Gentle step nudge: after N tool steps, remind the model to answer if
+    /// it already has enough facts, without hard-stopping complex reports.
+    pub soft_step_limit: Option<u32>,
+    /// True when the room runs without per-turn mutation/throttle limits.
+    pub unlimited_turn_budget: bool,
 }
 
 const TG_LANGUAGE: &str = "ЯЗЫК И ТОН КОМНАТЫ: отвечай только по-русски, независимо от языка собеседника. Живой, дружелюбный тон без официоза; эмодзи не используй. На провокации и не по теме — короткий живой юмор, одна-две фразы, без холодных отписок.";
@@ -1167,7 +1596,7 @@ const TG_LANGUAGE: &str = "ЯЗЫК И ТОН КОМНАТЫ: отвечай т�
 static TG_BOT_DEV: TgbotProfile = TgbotProfile {
     name: "tgbot-dev",
     prompt_detail: "full",
-    effort: "high",
+    effort: "max",
     permission_mode: "bypass",
     allowlist: &[],
     disabled: &["edit", "plan", "skill", "agent", "spawn_agent", "send_message", "review_agent"],
@@ -1178,12 +1607,14 @@ static TG_BOT_DEV: TgbotProfile = TgbotProfile {
     room: "dev",
     language_directive: TG_LANGUAGE,
     github_actions: None,
+    soft_step_limit: None,
+    unlimited_turn_budget: true,
 };
 
 static TG_BOT_USERS: TgbotProfile = TgbotProfile {
     name: "tgbot-users",
     prompt_detail: "standard",
-    effort: "low",
+    effort: "tgbot-auto",
     permission_mode: "planning",
     allowlist: &[
         "telegram",
@@ -1231,8 +1662,10 @@ static TG_BOT_USERS: TgbotProfile = TgbotProfile {
     // closing an issue is the dev room's word (D5), and the tool refuses
     // it here.
     github_actions: Some(&[
-        "search", "get", "create", "comment", "reopen", "edit", "attach",
+        "search", "list", "get", "create", "comment", "reopen", "edit", "attach",
     ]),
+    soft_step_limit: Some(5),
+    unlimited_turn_budget: false,
 };
 
 /// The profile a `--profile` flag names, or None when it names nothing.
@@ -1325,7 +1758,10 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
     if let Some(disc) = &discovery {
         source.0.adopt_discovery(disc);
     }
-    source.0.set_model(&model);
+        source.0.set_model(&model);
+    // Whether this model can see a screenshot: a picture sent into a request
+    // the model cannot read is a provider 400, not an answer.
+    let vision = crate::attachments::model_sees_images(&source, &model);
     let effort = opts
         .effort
         .clone()
@@ -1402,6 +1838,7 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
         cfg.cwd = cwd.clone();
         cfg
     });
+    let plan_available = !disabled.iter().any(|d| d == "plan");
     let tools = Arc::new(flashagent_tools::BuiltinTools::new(flashagent_tools::BuiltinToolsConfig {
         cwd: cwd.clone(),
         brave_api_key: std::env::var("BRAVE_API_KEY").ok().filter(|k| !k.trim().is_empty()),
@@ -1516,6 +1953,8 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
             uses_emoji: false,
             subagents_available: false,
             ask_user_available: true,
+            plan_available,
+            tgbot_mode: profile.is_some(),
             goal_mode: false,
             detail,
             reasoning_supported,
@@ -1546,6 +1985,9 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
     } else {
         None
     };
+    // The gauge only promises compaction when one is actually wired: a room
+    // with the numbers but no compactor says "не настроена", not a fake ETA.
+    let compact_threshold = if compactor.is_some() { compact_at } else { None };
 
     let source_dyn: Arc<dyn flashagent_core::LlmSource> = source.clone();
     // The last session of every key lives next to the serve's cwd: a reboot
@@ -1574,7 +2016,10 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
         cwd_display,
         system_prompt,
         compactor,
+        context_cap: capacity,
+        compact_at: compact_threshold,
         profile,
+        vision,
     };
 
     // Sessions are created lazily: `main` exists from the start, every
@@ -1590,6 +2035,40 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
     trace("serve: listening");
     let server_sessions = sessions.clone();
     let server_base = Arc::new(base);
+    // Periodic reaper: evict finished throwaway `svc-*` sessions after 2 min
+    // and idle `report-*` sessions after 4 h (their history is already saved
+    // on disk and reloads transparently on the next turn).
+    {
+        let reaper_sessions = sessions.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            loop {
+                interval.tick().await;
+                let now = std::time::Instant::now();
+                let mut map = reaper_sessions.lock().expect("serve sessions");
+                map.retain(|key, sess| {
+                    if key == "main" {
+                        return true;
+                    }
+                    let st = sess.state.lock().expect("serve state");
+                    if st.running {
+                        return true;
+                    }
+                    let Some(last) = st.last_active else {
+                        return true;
+                    };
+                    let age = now.saturating_duration_since(last);
+                    if key.starts_with("svc-") {
+                        age < Duration::from_secs(120)
+                    } else if key.starts_with("report-") {
+                        age < Duration::from_secs(4 * 3600)
+                    } else {
+                        true
+                    }
+                });
+            }
+        });
+    }
     // A stop — an update, a reboot, an operator's restart — must not orphan
     // the answer being written. Stop taking requests, let the running turns
     // finish and save their session, then leave; the next process resumes
@@ -1828,19 +2307,19 @@ mod tests {
         let state: SharedState = Arc::new(Mutex::new(ServeState::default()));
         // Idle: the words have nowhere to land, and the bot says so to the room.
         let (status, body) =
-            steer_answer(&state, r#"{"text":"стоп, не так"}"#.as_bytes());
+            steer_answer(&state, r#"{"text":"стоп, не так"}"#.as_bytes(), true);
         assert_eq!(status, 409);
         assert_eq!(body["error"], "no turn is running");
         // With a live channel the steer reaches the loop's receiver.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         state.lock().unwrap().steer_tx = Some(tx);
         let (status, _) =
-            steer_answer(&state, r#"{"text":"стоп, не так"}"#.as_bytes());
+            steer_answer(&state, r#"{"text":"стоп, не так"}"#.as_bytes(), true);
         assert_eq!(status, 200);
         let steer = rx.try_recv().expect("the steer is delivered");
         assert_eq!(steer.text, "стоп, не так");
         // A body without text is a bad request, not a mystery.
-        let (status, _) = steer_answer(&state, b"{}");
+        let (status, _) = steer_answer(&state, b"{}", true);
         assert_eq!(status, 400);
     }
 
@@ -1848,7 +2327,7 @@ mod tests {
     fn a_turn_while_a_turn_runs_is_a_steer_by_itself() {
         let state: SharedState = Arc::new(Mutex::new(ServeState::default()));
         // Idle: a prompt starts a turn.
-        assert!(matches!(turn_path(&state, "го"), TurnPath::Start));
+        assert!(matches!(turn_path(&state, "го", Vec::new()), TurnPath::Start));
         // A prompt into a running turn flies in as a steer — the client just
         // posts /turn and never learns the difference.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1857,12 +2336,12 @@ mod tests {
             st.running = true;
             st.steer_tx = Some(tx);
         }
-        assert!(matches!(turn_path(&state, "стоп, не так"), TurnPath::Steered));
+        assert!(matches!(turn_path(&state, "стоп, не так", Vec::new()), TurnPath::Steered));
         assert_eq!(rx.try_recv().expect("delivered").text, "стоп, не так");
         // A running turn with no channel left: busy, nothing to fly into.
         state.lock().unwrap().steer_tx = None;
         assert!(matches!(
-            turn_path(&state, "го"),
+            turn_path(&state, "го", Vec::new()),
             TurnPath::BusyWithoutChannel
         ));
     }
@@ -1925,7 +2404,10 @@ mod tests {
             cwd_display: std::env::temp_dir().display().to_string(),
             system_prompt: "test prompt".into(),
             compactor: None,
+            context_cap: 128_000,
+            compact_at: None,
             profile: None,
+            vision: true,
         }
     }
 
@@ -1941,6 +2423,93 @@ mod tests {
             "report-9"
         );
         assert_eq!(session_key_of("session=", &serde_json::json!({})), "main");
+    }
+
+    #[test]
+    fn a_picture_a_room_sends_rides_the_prompt_as_a_data_url() {
+        // What the bot posts after downloading a Telegram photo: the bytes
+        // inline, so the model reads the screenshot on the first request.
+        let body = serde_json::json!({
+            "text": "что на скрине?",
+            "images": [
+                "data:image/jpeg;base64,/9j/4AAQ",
+                "data:image/png;base64,iVBORw0KGgo=",
+            ],
+        });
+        let images = accepted_images(&body, true);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0], "data:image/jpeg;base64,/9j/4AAQ");
+        // Nothing to say about pictures the model can see.
+        assert_eq!(turn_text("что на скрине?", &body, true), "что на скрине?");
+        // A model that cannot see gets the note instead of a provider 400.
+        assert!(accepted_images(&body, false).is_empty());
+        let said = turn_text("что на скрине?", &body, false);
+        assert!(said.starts_with("что на скрине?"), "{said}");
+        assert!(said.contains("их не видит"), "{said}");
+        // A text-only prompt must not grow the note.
+        let plain = serde_json::json!({"text": "привет"});
+        assert_eq!(turn_text("привет", &plain, false), "привет");
+    }
+
+    #[test]
+    fn a_stray_image_entry_costs_only_itself() {
+        let body = serde_json::json!({
+            "text": "скрин",
+            "images": [
+                "https://cdn.example/a.jpg",
+                "data:image/jpeg;base64,/9j/",
+                42,
+                "data:text/plain;base64,aGk=",
+                "data:image/png;base64,",
+            ],
+        });
+        // A URL would make the provider fetch on our behalf; non-images are
+        // not pictures. The two real ones survive in order.
+        assert_eq!(
+            turn_images(&body),
+            vec![
+                "data:image/jpeg;base64,/9j/".to_string(),
+                "data:image/png;base64,".to_string(),
+            ]
+        );
+        // No `images` at all is not an error.
+        assert!(turn_images(&serde_json::json!({"text": "привет"})).is_empty());
+        assert!(turn_images(&serde_json::json!({"images": "не массив"})).is_empty());
+    }
+
+    #[test]
+    fn a_thousand_pictures_are_capped_not_forwarded() {
+        let one = "data:image/jpeg;base64,".to_string() + &"A".repeat(1024);
+        let body = serde_json::json!({
+            "text": "альбом",
+            "images": vec![one.clone(); 50],
+        });
+        assert_eq!(turn_images(&body).len(), MAX_TURN_IMAGES);
+        // The size ceiling bites before the count does.
+        let huge = "data:image/jpeg;base64,".to_string() + &"A".repeat(MAX_TURN_IMAGE_CHARS);
+        let body = serde_json::json!({"text": "одна", "images": [huge.clone(), huge]});
+        assert!(turn_images(&body).is_empty(), "nothing fits, nothing is sent");
+    }
+
+    #[test]
+    fn a_steer_carries_the_screenshot_it_was_sent_with() {
+        let state: SharedState = Arc::new(Mutex::new(ServeState::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.lock().unwrap().steer_tx = Some(tx);
+        let body = serde_json::json!({
+            "text": "вот скрин",
+            "images": ["data:image/png;base64,iVBORw0KGgo="],
+        });
+        let (status, _) = steer_answer(&state, serde_json::to_string(&body).unwrap().as_bytes(), true);
+        assert_eq!(status, 200);
+        let steer = rx.try_recv().expect("the steer is delivered");
+        assert_eq!(steer.images.len(), 1, "the picture flies in with the words");
+        // A model that cannot see gets the words only — the steer still lands.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.lock().unwrap().steer_tx = Some(tx);
+        let (status, _) = steer_answer(&state, serde_json::to_string(&body).unwrap().as_bytes(), false);
+        assert_eq!(status, 200);
+        assert!(rx.try_recv().expect("delivered").images.is_empty());
     }
 
     #[test]
@@ -2085,6 +2654,60 @@ mod tests {
     }
 
     #[test]
+    fn a_room_of_short_turns_still_gets_its_window_folded() {
+        let history = vec![
+            ChatMessage::system("prompt"),
+            ChatMessage::user("вопрос 1"),
+            ChatMessage::assistant("ответ 1"),
+            ChatMessage::user("вопрос 2"),
+        ];
+        // 284k of a 256k window: a turn of one step never reaches the
+        // mid-turn cut, so the between-prompts rule has to fire here.
+        assert!(between_turns_verdict(
+            284_000, 256_000, 20_000, 78, &history
+        ));
+        // Well under the threshold: the conversation stays as it is.
+        assert!(!between_turns_verdict(
+            50_000, 256_000, 20_000, 78, &history
+        ));
+        // The very first prompt has nothing earlier to summarize.
+        let first = vec![
+            ChatMessage::system("prompt"),
+            ChatMessage::user("вопрос"),
+        ];
+        assert!(!between_turns_verdict(
+            284_000, 256_000, 20_000, 78, &first
+        ));
+    }
+
+    #[test]
+    fn the_context_gauge_remembers_the_last_request_size() {
+        let mut st = ServeState::default();
+        note_usage(
+            &mut st,
+            &flashagent_core::LoopEvent::Usage(flashagent_llm::Usage {
+                prompt: Some(1_234),
+                completion: Some(10),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(st.prompt_tokens, 1_234);
+        // A provider that omits the count must not erase the last size.
+        note_usage(
+            &mut st,
+            &flashagent_core::LoopEvent::Usage(flashagent_llm::Usage::default()),
+        );
+        assert_eq!(st.prompt_tokens, 1_234);
+        let usage = event_to_json(&flashagent_core::LoopEvent::Usage(flashagent_llm::Usage {
+            prompt: Some(1_234),
+            completion: Some(10),
+            ..Default::default()
+        }));
+        assert_eq!(usage["type"], "usage");
+        assert_eq!(usage["prompt"], 1_234);
+    }
+
+    #[test]
     fn the_since_parameter_counts_events_not_bytes() {
         assert_eq!(since_of(""), 0);
         assert_eq!(since_of("since=12"), 12);
@@ -2113,5 +2736,27 @@ mod tests {
         let stale = st.events_since(0);
         assert_eq!(stale.len(), st.events.len());
         assert!(st.total_events() >= stale.len());
+    }
+
+    #[test]
+    fn context_used_falls_back_to_history_estimate_when_prompt_tokens_zero() {
+        let mut st = ServeState::default();
+        let hist = vec![flashagent_llm::ChatMessage::user(
+            "hello world from a restored session",
+        )];
+        st.history = Some(hist);
+        let used = if st.prompt_tokens > 0 {
+            st.prompt_tokens
+        } else {
+            st.history
+                .as_ref()
+                .map(|h| crate::compact::used_tokens("deepseek-v4.1-flash", h, None))
+                .unwrap_or(0)
+        };
+        assert!(used > 0);
+        assert_eq!(
+            used,
+            crate::compact::used_tokens("deepseek-v4.1-flash", st.history.as_ref().unwrap(), None)
+        );
     }
 }

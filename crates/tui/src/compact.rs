@@ -264,7 +264,7 @@ impl TurnCompactor {
 /// messages and cost as much as the text around them; the gauge counts them, and
 /// the trigger used to count only `content`, so a turn of large edits looked
 /// small until the request no longer fit the window.
-fn used_tokens(model: &str, history: &[ChatMessage], prompt_tokens: Option<usize>) -> usize {
+pub(crate) fn used_tokens(model: &str, history: &[ChatMessage], prompt_tokens: Option<usize>) -> usize {
     prompt_tokens.unwrap_or_else(|| {
         history
             .iter()

@@ -248,6 +248,7 @@ pub enum LlmError {
 pub enum ThinkingEffort {
     #[default]
     Auto,
+    TgbotAuto,
     Default,
     Off,
     Low,

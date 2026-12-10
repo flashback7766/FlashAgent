@@ -5,6 +5,7 @@ use std::io::IsTerminal as _;
 use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub use flashagent_core::base64_encode;
@@ -46,80 +47,80 @@ fn wait_briefly(child: &mut Child) -> bool {
     }
 }
 
+/// Feeds the text to one clipboard tool and waits for it to exit.
+fn pipe_to(command: &mut Command, text: &str) -> bool {
+    // A helper that forks a server keeps the handles it was given: a wl-copy
+    // daemon holding this process's stdout keeps whoever reads it - a terminal
+    // recorder, a test runner - waiting for an end that never comes.
+    let Ok(mut child) = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    // Closing stdin (the handle dropped above) is what lets the tool finish.
+    wait_briefly(&mut child)
+}
+
+/// arboard's clipboard is kept for the life of the process. On X11 the
+/// selection is served by a window this object owns, and dropping it hands the
+/// data to a clipboard manager or destroys it. A copy that made its own object
+/// and then dropped it reported success and left the buffer empty on a session
+/// with no manager to take the data - Hyprland reached through XWayland - while
+/// the screen said the text had been copied.
+fn copy_with_arboard(text: &str) -> bool {
+    static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+    let mut held = CLIPBOARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if held.is_none() {
+        *held = arboard::Clipboard::new().ok();
+    }
+    match held.as_mut() {
+        Some(cb) => cb.set_text(text.to_string()).is_ok(),
+        None => false,
+    }
+}
+
+/// A selection on Linux belongs to the connection that set it and dies with
+/// it. These tools fork a server of their own that keeps serving after the
+/// one-shot command exits, so they are what a copy across processes needs.
+#[cfg(target_os = "linux")]
+fn copy_with_linux_tools(text: &str) -> bool {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && pipe_to(&mut Command::new("wl-copy"), text) {
+        return true;
+    }
+    if pipe_to(Command::new("xclip").args(["-selection", "clipboard"]), text) {
+        return true;
+    }
+    pipe_to(Command::new("xsel").args(["-b", "-i"]), text)
+}
+
+/// The pasteboard of macOS and Windows takes the data itself, so the tool may
+/// exit and arboard's object may go with it.
+#[cfg(not(target_os = "linux"))]
+fn copy_with_system_tool(text: &str) -> bool {
+    let mut command = if cfg!(target_os = "macos") {
+        Command::new("pbcopy")
+    } else if cfg!(target_os = "windows") {
+        Command::new("clip")
+    } else {
+        return false;
+    };
+    pipe_to(&mut command, text)
+}
+
+/// On Linux the clipboard lives in a connection, so the tools that fork a
+/// server go first and arboard - kept for the whole process - after them: the
+/// other order reported a copy that was gone by the next paste.
+#[cfg(target_os = "linux")]
 fn set_via_backends(text: &str) -> bool {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        if cb.set_text(text.to_string()).is_ok() {
-            return true;
-        }
-    }
+    copy_with_linux_tools(text) || copy_with_arboard(text)
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            if let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                if wait_briefly(&mut child) {
-                    return true;
-                }
-            }
-        }
-
-        if let Ok(mut child) = Command::new("xclip")
-            .arg("-selection")
-            .arg("clipboard")
-            .stdin(Stdio::piped())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if wait_briefly(&mut child) {
-                return true;
-            }
-        }
-
-        if let Ok(mut child) = Command::new("xsel")
-            .arg("-b")
-            .arg("-i")
-            .stdin(Stdio::piped())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if wait_briefly(&mut child) {
-                return true;
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if wait_briefly(&mut child) {
-                return true;
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(mut child) = Command::new("clip").stdin(Stdio::piped()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if wait_briefly(&mut child) {
-                return true;
-            }
-        }
-    }
-
-    false
+/// The system pasteboard takes the data itself, so arboard's object may go
+/// with the copy.
+#[cfg(not(target_os = "linux"))]
+fn set_via_backends(text: &str) -> bool {
+    copy_with_arboard(text) || copy_with_system_tool(text)
 }
 
 /// The OSC 52 escape, the only clipboard path that works without a display
@@ -269,6 +270,30 @@ mod tests {
         assert_eq!(slow, None);
         assert!(started.elapsed() < Duration::from_millis(400), "waited {:?}", started.elapsed());
         assert_eq!(within(Duration::from_secs(1), || Some("text".to_string())), Some(Some("text".to_string())));
+    }
+
+    /// A copy has to be there for the next process that pastes it, not only
+    /// while the backend that made it is still in memory. On Linux a selection
+    /// belongs to the connection that set it: the copy used to make an arboard
+    /// clipboard, report success, and drop it, which took the data with it, so
+    /// the screen said "copied" and the buffer was empty.
+    /// Ignored by default: it writes the session's real clipboard.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "writes the real clipboard; needs wl-paste or xclip to check it"]
+    fn the_copied_text_is_still_there_when_another_process_pastes() {
+        let probe = "flashagent clipboard probe";
+        assert!(set_clipboard_text(probe), "no backend took the copy");
+        // A paste is another process: what a backend keeps in its own memory is
+        // not on the clipboard.
+        let read = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            Command::new("wl-paste").arg("--no-newline").output()
+        } else {
+            Command::new("xclip").args(["-selection", "clipboard", "-o"]).output()
+        };
+        let Ok(read) = read else { panic!("no clipboard reader on this machine") };
+        assert!(read.status.success(), "the reader failed: {read:?}");
+        assert_eq!(String::from_utf8_lossy(&read.stdout), probe, "the clipboard did not keep the copy");
     }
 }
 
