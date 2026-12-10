@@ -401,6 +401,7 @@ static RU: &[(&str, &str)] = &[
     ("Allowed once \u{b7} this command is too broad to allow always", "Разрешено один раз \u{b7} команда слишком широкая, чтобы разрешать всегда"),
     ("Sampling parameters updated", "Параметры сэмплинга обновлены"),
     ("Copied input to clipboard", "Ввод скопирован в буфер"),
+    ("A model is needed: start the server, or type the model id", "Нужна модель: запустите сервер или введите id модели"),
     ("Preparing command", "Готовит команду"),
     ("Preparing edit", "Готовит правку"),
     ("Preparing search", "Готовит поиск"),

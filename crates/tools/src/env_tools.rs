@@ -34,6 +34,17 @@ async fn check_tool_version(cmd: &str, arg: &str, timeout: Duration) -> Option<S
     None
 }
 
+/// The first of `candidates` that answers, so one entry covers the names a
+/// platform gives the same tool.
+async fn probe_first(candidates: &[&str], arg: &str) -> Option<String> {
+    for name in candidates {
+        if let Some(version) = check_tool_version(name, arg, VERSION_TIMEOUT).await {
+            return Some(version);
+        }
+    }
+    None
+}
+
 pub async fn env_info(cwd: &Path) -> Result<String, ToolError> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -43,27 +54,31 @@ pub async fn env_info(cwd: &Path) -> Result<String, ToolError> {
     report.push(format!("Platform: {os} ({family}) - {arch}"));
     report.push(format!("Working Directory: {}", cwd.display()));
 
-    let tools = [
-        ("git", "--version"),
-        ("cargo", "--version"),
-        ("rustc", "--version"),
-        ("node", "--version"),
-        ("npm", "--version"),
-        ("python3", "--version"),
-        ("go", "version"),
-        ("gcc", "--version"),
-        ("clang", "--version"),
+    // A platform names its tools differently: Windows has `python`/`py` and
+    // `cl` rather than `python3` and `gcc`, and a container often has `cc`
+    // only. The first name that answers is the one reported, so a user with
+    // Python and the MSVC toolchain is not told that nothing is installed.
+    let tools: [(&str, &[&str], &str); 8] = [
+        ("git", &["git"], "--version"),
+        ("cargo", &["cargo"], "--version"),
+        ("rustc", &["rustc"], "--version"),
+        ("node", &["node"], "--version"),
+        ("npm", &["npm"], "--version"),
+        ("python", &["python3", "python", "py"], "--version"),
+        ("go", &["go"], "version"),
+        ("C compiler", &["cc", "gcc", "clang", "cl"], "--version"),
     ];
 
     // All at once: each asks a separate program, and `npm --version` alone can
     // take a second.
     let found_tools: Vec<String> = futures::future::join_all(
-        tools.iter().map(|&(name, arg)| check_tool_version(name, arg, VERSION_TIMEOUT)),
+        tools
+            .iter()
+            .map(|&(name, candidates, arg)| async move { (name, probe_first(candidates, arg).await) }),
     )
     .await
     .into_iter()
-    .zip(tools.iter())
-    .filter_map(|(answer, &(name, _))| answer.map(|ver| format!("  - {name}: {ver}")))
+    .filter_map(|(name, answer)| answer.map(|ver| format!("  - {name}: {ver}")))
     .collect();
 
     if !found_tools.is_empty() {

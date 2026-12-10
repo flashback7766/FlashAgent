@@ -140,8 +140,19 @@ elif [ -x /tmp/appimagetool ]; then
 fi
 
 if [ -n "${APPIMAGETOOL}" ]; then
-    (ARCH=x86_64 "${APPIMAGETOOL}" --appimage-extract-and-run "${APPDIR}" "${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage" || ARCH=x86_64 "${APPIMAGETOOL}" "${APPDIR}" "${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage") || true
-    chmod +x "${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage" 2>/dev/null || true
+    (ARCH=x86_64 "${APPIMAGETOOL}" --appimage-extract-and-run "${APPDIR}" "${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage" || ARCH=x86_64 "${APPIMAGETOOL}" "${APPDIR}" "${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage")
+    chmod +x "${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage"
+    # The release notes name this file, and a checksum manifest without it is a
+    # 404 for anyone who follows them: a build that cannot make it is a failed
+    # build, not a quiet one.
+    if [ ! -f "${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage" ]; then
+        echo "Error: appimagetool ran but ${DIST_DIR}/FlashAgent-${VERSION}-x86_64.AppImage does not exist." >&2
+        exit 1
+    fi
+else
+    echo "Error: appimagetool is not installed, so the AppImage the release notes name cannot be built." >&2
+    echo "       Install appimagetool, or drop the AppImage from the release notes first." >&2
+    exit 1
 fi
 rm -rf "${APPDIR}"
 

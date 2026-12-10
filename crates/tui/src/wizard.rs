@@ -664,6 +664,17 @@ impl SetupWizard {
                         // Not listed, or the server did not answer: what is typed is the id.
                         self.profile.model = self.model_search.trim().to_string();
                     }
+                    // A model is the one thing the app cannot run without. The
+                    // step used to advance with an empty id, save a provider
+                    // with no model and mark setup complete, and every later
+                    // launch died in `prepare_backend` with no way back into
+                    // the wizard except `--setup`.
+                    if self.profile.model.trim().is_empty() {
+                        self.connection_status = Some(crate::i18n::tr(
+                            "A model is needed: start the server, or type the model id",
+                        ).to_string());
+                        return None;
+                    }
                     if self.provider_only {
                         return self.finish();
                     }
@@ -1314,6 +1325,10 @@ mod tests {
         assert!(wizard.render(80).join("\n").contains("Step 2: Choose the model"));
         assert_eq!(wizard.total_steps(), 4);
 
+        // The step does not go on without a model: see
+        // `a_machine_without_a_model_cannot_finish_setup`. A listed one is
+        // picked here, as it is on a working machine.
+        wizard.available_models = vec!["qwen3.8".into()];
         wizard.handle_key(KeyCode::Enter, KeyModifiers::empty());
         assert_eq!(wizard.step, 3);
         assert_eq!(wizard.config.permission_mode, PermissionMode::AcceptEdits);
@@ -1378,9 +1393,13 @@ mod tests {
         }
         wizard.handle_key(KeyCode::Enter, KeyModifiers::empty());
         assert_eq!(wizard.step, 2, "went on with a model the user never saw: {}", wizard.profile.model);
-        // Nothing listed at all: going on to pick a model later still works.
+        // Nothing listed at all: the step stays until a model is named, then
+        // goes on.
         wizard.available_models.clear();
         wizard.model_search.clear();
+        wizard.handle_key(KeyCode::Enter, KeyModifiers::empty());
+        assert_eq!(wizard.step, 2, "went on with no model at all");
+        wizard.model_search = "qwen3.8".into();
         wizard.handle_key(KeyCode::Enter, KeyModifiers::empty());
         assert_eq!(wizard.step, 3);
     }
@@ -1821,7 +1840,30 @@ mod tests {
     }
 
     #[test]
-    fn test_wizard_handle_paste_instantly_updates_fields() {        let mut wizard = SetupWizard::new(AppConfig::default());
+    fn a_machine_without_a_model_cannot_finish_setup() {
+        // A machine whose server is not started yet opens the wizard with an
+        // empty model list. Enter used to advance anyway, save a provider with
+        // no model and mark setup complete: every later launch died in
+        // `prepare_backend`, and the wizard never opened again.
+        let mut wizard = SetupWizard::new(AppConfig::default());
+        wizard.step = 2;
+        wizard.available_models.clear();
+        wizard.model_search.clear();
+        wizard.profile.model.clear();
+        wizard.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(wizard.step, 2, "the step advanced without a model");
+        assert!(wizard.connection_status.is_some(), "nothing said what was missing");
+        assert!(!wizard.config.setup_completed, "setup was marked done with no model");
+        // A typed id is a model, and the step goes on.
+        wizard.model_search = "llama-3.1-8b".into();
+        wizard.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(wizard.step, 2, "a typed model did not move the wizard on");
+        assert_eq!(wizard.profile.model, "llama-3.1-8b");
+    }
+
+    #[test]
+    fn test_wizard_handle_paste_instantly_updates_fields() {
+        let mut wizard = SetupWizard::new(AppConfig::default());
         wizard.select_row(SetupWizard::custom_idx());
 
         wizard.handle_paste("http://192.168.1.50:8000/v1\r\n");

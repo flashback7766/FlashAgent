@@ -1367,6 +1367,12 @@ async fn handle(
                                 }
                                 let used_after =
                                     session.state.lock().expect("serve state").prompt_tokens;
+                                // Текст сводки — его просит показать человек, а не только счётчик.
+                                let summary = work
+                                    .iter()
+                                    .find(|m| m.content.contains(crate::compact::COMPACTED_INTRO))
+                                    .map(|m| m.content.clone())
+                                    .unwrap_or_default();
                                 (
                                     200u16,
                                     serde_json::json!({
@@ -1374,6 +1380,7 @@ async fn handle(
                                         "applied": applied,
                                         "saved": saved,
                                         "used_after": used_after,
+                                        "summary": summary,
                                     }),
                                 )
                             }

@@ -177,7 +177,9 @@ fn split_indent(line: &str) -> (String, String) {
 
 /// Active ANSI styles carry across wraps; each line ends with a reset.
 pub fn wrap_styled(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(10);
+    // One column is a real window on a phone-sized terminal: widening the ask
+    // to ten made every row wider than the screen and the end was clipped off.
+    let width = width.max(1);
     let mut out = Vec::new();
 
     for line in text.lines() {

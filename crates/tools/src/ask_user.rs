@@ -355,17 +355,27 @@ async fn ask_once(
 }
 
 /// The user typed paths, one per line or comma-separated; a path outside the
-/// project is refused rather than followed.
-fn attached_paths(cwd: &std::path::Path, answer: &str) -> Vec<std::path::PathBuf> {
-    answer
-        .split(['\n', ','])
-        .map(str::trim)
-        .map(|p| p.trim_matches(['"', '\'', '`']).trim())
-        .filter(|p| !p.is_empty())
-        .map(|p| flashagent_core::resolve_path(cwd, p))
-        .filter(|p| p.is_file())
-        .filter(|p| flashagent_core::path_is_inside(cwd, &p.to_string_lossy()))
-        .collect()
+/// project is refused rather than followed. The refusals come back beside the
+/// accepted paths: a screenshot on the desktop used to be dropped in silence,
+/// and "nothing was attached" left the model asking again with no idea why.
+fn attached_paths(cwd: &std::path::Path, answer: &str) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut refused = Vec::new();
+    for raw in answer.split(['\n', ',']) {
+        let typed = raw.trim().trim_matches(['"', '\'', '`']).trim();
+        if typed.is_empty() {
+            continue;
+        }
+        let path = flashagent_core::resolve_path(cwd, typed);
+        if !path.is_file() {
+            refused.push(format!("{typed} (no such file)"));
+        } else if !flashagent_core::path_is_inside(cwd, &path.to_string_lossy()) {
+            refused.push(format!("{typed} (outside the project)"));
+        } else {
+            kept.push(path);
+        }
+    }
+    (kept, refused)
 }
 
 fn kind_of(path: &std::path::Path) -> &'static str {
@@ -472,19 +482,30 @@ pub async fn run_user_interaction(
             let accept = args.accept.as_deref().unwrap_or("any");
             let question = with_why(format!("{prompt}\n\n(accepts: {accept})"));
             let (answer, _) = ask_once(gate, &question, None, false, deadline).await?;
-            let paths = attached_paths(cwd, &answer);
+            let (paths, refused) = attached_paths(cwd, &answer);
             if paths.is_empty() {
-                return Ok("No files were attached.".to_string());
+                return Ok(if refused.is_empty() {
+                    "No files were attached.".to_string()
+                } else {
+                    format!(
+                        "No files were attached. Refused: {}. A file has to exist and be inside the project.",
+                        refused.join(", ")
+                    )
+                });
             }
             let listed: Vec<String> = paths
                 .iter()
                 .map(|p| format!("- {} ({})", p.display(), kind_of(p)))
                 .collect();
-            Ok(format!(
+            let mut said = format!(
                 "Attached {} file(s):\n{}\n\nRead one with read; an image opens with mode image.",
                 paths.len(),
                 listed.join("\n")
-            ))
+            );
+            if !refused.is_empty() {
+                said.push_str(&format!("\n\nNot attached: {}.", refused.join(", ")));
+            }
+            Ok(said)
         }
         "handoff" => {
             if goal {
@@ -769,7 +790,11 @@ mod tests {
         args.prompt = Some("Attach a screenshot".into());
         let out = run_user_interaction(cwd.path(), Some(&gate), &Arc::new(AtomicBool::new(false)), args, Duration::from_secs(1)).await.unwrap();
         assert!(out.contains("shot.png"), "{out}");
-        assert!(!out.contains(&outside.path().display().to_string()), "a path outside the project was attached: {out}");
+        // The path outside the project is not attached, and the answer says so
+        // instead of leaving the user guessing why nothing arrived.
+        let outside = outside.path().display().to_string();
+        assert!(!out.lines().any(|line| line.starts_with("- ") && line.contains(&outside)), "a path outside the project was attached: {out}");
+        assert!(out.contains("Not attached:") && out.contains(&outside), "the refusal does not name the path: {out}");
     }
 
     struct HandoffGate {

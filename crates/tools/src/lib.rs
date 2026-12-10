@@ -955,7 +955,13 @@ impl SearchToolArgs {
             }
             "files" => {
                 let pattern = self.pattern.ok_or_else(|| ToolError::Other("search mode files needs a pattern".into()))?;
-                tools.off_runtime(move |cwd| fs_tools::glob_files(cwd, &pattern)).await?
+                // A path is where the pattern is looked for, the way it is for a
+                // content search: without it, "*.rs" meant the whole tree.
+                let scoped = match self.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(path) => format!("{}/{pattern}", path.trim_end_matches('/')),
+                    None => pattern,
+                };
+                tools.off_runtime(move |cwd| fs_tools::glob_files(cwd, &scoped)).await?
             }
             "content" => {
                 let pattern = self.pattern.ok_or_else(|| ToolError::Other("search mode content needs a pattern".into()))?;

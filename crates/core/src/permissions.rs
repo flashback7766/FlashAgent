@@ -1288,6 +1288,23 @@ impl PermissionState {
             // A body sent to someone else's server is not a read, even though
             // it leaves no file here.
             Category::Write
+        } else if call.name == "github"
+            && !matches!(
+                json_field(&call.args_json, "action").as_deref().unwrap_or(""),
+                // Reading a tracker is a read: search, list, get, commits, a
+                // repository file, a commit diff. Everything else publishes.
+                // Without this arm the registry's `Category::Read` let a model
+                // file and comment on a public tracker with no card at all,
+                // Planning included, while the prompt promised that publishing
+                // asks first.
+                //
+                // `telegram` is deliberately not here: its room runs Planning
+                // by policy and still has to be able to answer, so its own
+                // gate and mutation budget are the authority there.
+                "search" | "list" | "get" | "commits" | "file" | "diff"
+            )
+        {
+            Category::Write
         } else {
             self.category(&call.name)
         };
@@ -2482,6 +2499,41 @@ mod tests {
     fn spawn_agent_is_not_an_external_tool() {
         let state = PermissionState::new(PermissionMode::Planning, Arc::new(DenyAllGate));
         assert_eq!(state.decide(&call("spawn_agent", r#"{"task":"research"}"#), || None), Verdict::Allow);
+    }
+
+    /// Publishing to a tracker or a room asks first. Both tools are declared
+    /// `Category::Read` in the registry, so without this arm a model could file
+    /// an issue on a public tracker, or say anything in a room, with no card at
+    /// all, in Planning too, while the prompt promised that publishing asks.
+    #[test]
+    fn publishing_to_a_tracker_or_a_room_asks_first() {
+        let cases = [
+            ("github", "create"),
+            ("github", "comment"),
+            ("github", "close"),
+            ("github", "edit"),
+            ("github", "attach"),
+            ("github", "reopen"),
+        ];
+        for (tool, action) in cases {
+            let args = format!(r#"{{"action":"{action}"}}"#);
+            let manual = PermissionState::new(PermissionMode::Manual, Arc::new(DenyAllGate));
+            assert!(
+                matches!(manual.decide(&call(tool, &args), || None), Verdict::NeedApproval { .. }),
+                "{tool} {action} ran without a card"
+            );
+            let planning = PermissionState::new(PermissionMode::Planning, Arc::new(DenyAllGate));
+            assert!(
+                !matches!(planning.decide(&call(tool, &args), || None), Verdict::Allow),
+                "{tool} {action} ran in Planning"
+            );
+        }
+        // Reading a tracker is still a read, in the strictest mode there is.
+        let planning = PermissionState::new(PermissionMode::Planning, Arc::new(DenyAllGate));
+        assert_eq!(planning.decide(&call("github", r#"{"action":"search"}"#), || None), Verdict::Allow);
+        // A room has to be able to answer even while it runs Planning: that is
+        // its whole job, and its own gate limits the rest.
+        assert_eq!(planning.decide(&call("telegram", r#"{"action":"reply"}"#), || None), Verdict::Allow);
     }
 
     #[test]

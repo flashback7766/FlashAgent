@@ -356,12 +356,21 @@ restore_old() {
   fi
 }
 
+# The two moves below leave a window with no binary in it. A Ctrl+C, a dropped
+# shell or a dying terminal in that window used to leave the folder with only
+# flashagent.old and nothing to run, so the way back is armed before the first
+# move rather than only on an error path.
+trap 'restore_old' EXIT HUP INT TERM
+
 if ! mv -f "${STAGED}" "${TARGET}"; then
   rm -f "${STAGED}" 2>/dev/null || true
   echo "Error: could not install ${TARGET}."
   restore_old
   exit 1
 fi
+# The new binary is in place: the way back is no longer wanted, and the trap
+# would otherwise undo a good install on a normal exit.
+trap - EXIT HUP INT TERM
 
 # macOS Gatekeeper quarantine removal
 if [ "${OS}" = "Darwin" ]; then
