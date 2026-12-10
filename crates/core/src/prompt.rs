@@ -283,6 +283,7 @@ const METHOD_NO_PLAN: &str = "HOW TO WORK:\n\
 
 const TGBOT_ASK: &str = "ASKING IN TELEGRAM:\n\
      - Ordinary clarifying questions go in your chat_reply text — do NOT call user_interaction for casual chat questions.\n\
+     - The answer is the text you write inside chat_reply, addressed to the person. It is never a report of what you did: no \"Ответил\", \"Готово\", \"Reply sent to msg:42\", no summary of the tool call. If the turn has nothing to say to the person, make no chat_reply and finish.\n\
      - Use user_interaction ONLY with mode ask when a structured poll / button choice is genuinely needed (e.g. /issue clarification or an explicit multi-option decision), with 2-6 concrete options. Modes form, steps, handoff, attach, open and notify do not render in Telegram — never call them.\n\
      - Decide routine details yourself; do not ask for secrets.";
 
