@@ -502,6 +502,10 @@ static RU: &[(&str, &str)] = &[
     ("Ready: {version} (restart to apply)", "Готово: {version} (нужен перезапуск)"),
     ("Up to date ({version})", "Всё свежее ({version})"),
     ("FlashAgent {version} is up to date", "FlashAgent {version} уже свежий"),
+    (
+        "FlashAgent {version} is up to date \u{b7} this is a beta build and the stable channel carries only stable releases: /channel switches",
+        "FlashAgent {version} уже свежий \u{b7} это бета-сборка, а стабильный канал несёт только стабильные релизы: /channel переключает",
+    ),
     ("Copied {n} characters", "Скопировано знаков: {n}"),
     ("the conversation is unchanged", "разговор не изменился"),
     ("verifying the checksum\u{2026}", "проверяем контрольную сумму\u{2026}"),

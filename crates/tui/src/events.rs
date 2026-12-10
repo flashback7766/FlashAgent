@@ -232,10 +232,8 @@ impl App {
                     s.update_check_status = Some(flashagent_tui::i18n::tr_fill("Up to date ({version})", &[("version", &version)]));
                 }
                 if std::mem::take(&mut self.update_watched) {
-                    self.say(BackgroundNotice::fading(
-                        flashagent_tui::i18n::tr_fill("FlashAgent {version} is up to date", &[("version", &version)]),
-                        6,
-                    ));
+                    let on_stable = self.config.update_channel == flashagent_core::config::UpdateChannel::Stable;
+                    self.say(BackgroundNotice::fading(Self::up_to_date_line(&version, on_stable), 6));
                 }
             }
             UpdateNotice::Failed { error } => {

@@ -515,6 +515,12 @@ pub struct AppConfig {
     /// else. No shell, no network, no subagents.
     #[serde(default)]
     pub safe_mode: bool,
+    /// The file exactly as this process read it. A save compares against it to
+    /// tell its own changes from another instance's: two windows, or an old
+    /// build still running after an update, each held a whole config in memory
+    /// and the last one to write threw the other's settings away.
+    #[serde(skip)]
+    pub loaded_text: Option<String>,
     /// Write a crash report when the app falls over. Off by default: the
     /// report holds a backtrace and the paths of the machine.
     #[serde(default)]
@@ -796,6 +802,7 @@ impl Default for AppConfig {
             setup_completed: false,
             disabled_tools: Vec::new(),
             safe_mode: false,
+            loaded_text: None,
             crash_reports: false,
             interface_language: default_interface_language(),
             trusted_directories: Vec::new(),
@@ -873,6 +880,33 @@ fn check_theme_palettes(user: &mut serde_json::Map<String, serde_json::Value>, r
         }
         palettes.insert(name, value);
     }
+}
+
+/// What this process changed, laid over the file as it is now.
+///
+/// A second window, or a build older than the one that wrote the file, changes
+/// settings while this process holds its own copy. Writing the whole struct
+/// would put every one of them back; only the keys whose value differs from
+/// what this process read are written.
+fn merge_onto_disk(mine: serde_json::Value, loaded_text: Option<&str>, path: &Path) -> serde_json::Value {
+    let Some(loaded_text) = loaded_text else { return mine };
+    let Ok(current_text) = std::fs::read_to_string(path) else { return mine };
+    if current_text == loaded_text {
+        return mine;
+    }
+    let (Ok(serde_json::Value::Object(loaded)), Ok(serde_json::Value::Object(mut disk))) = (
+        serde_json::from_str::<serde_json::Value>(loaded_text),
+        serde_json::from_str::<serde_json::Value>(&current_text),
+    ) else {
+        return mine;
+    };
+    let serde_json::Value::Object(mine) = mine else { return mine };
+    for (key, value) in &mine {
+        if loaded.get(key) != Some(value) {
+            disk.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::Value::Object(disk)
 }
 
 impl AppConfig {
@@ -1071,6 +1105,8 @@ impl AppConfig {
     fn load_file(path: &std::path::Path) -> Self {
         if let Some(content) = std::fs::read(path).ok().and_then(|bytes| decode_text(&bytes)) {
             let (cfg, rejected) = Self::from_json_str(&content);
+            let mut cfg = cfg;
+            cfg.loaded_text = Some(content.clone());
             if rejected.iter().any(|field| field == "the file (it is not valid JSON)") {
                 Self::keep_a_copy_of(path);
             }
@@ -1263,6 +1299,7 @@ impl AppConfig {
                 map.insert("api_key".into(), key.into());
             }
         }
+        value = merge_onto_disk(value, self.loaded_text.as_deref(), path);
         let json = serde_json::to_string_pretty(&value).map_err(invalid)?;
         // Written beside the file and renamed over it: a half-written config reads
         // as no config and sends the user back through the setup wizard.
@@ -1858,6 +1895,49 @@ mod tests {
         let (cfg, rejected) = AppConfig::from_json_str("this is not json at all");
         assert_eq!(cfg, AppConfig::default().normalised());
         assert_eq!(rejected.len(), 1);
+    }
+
+    #[test]
+    fn two_instances_keep_each_others_settings() {
+        // Two windows (or a stale build still running after an update) each held
+        // a whole config in memory, and the last one to save threw the other's
+        // changes away.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let base = AppConfig { temperature: 0.1, top_p: Some(0.8), ..AppConfig::default() };
+        base.save_to(&path).unwrap();
+
+        let mut first = AppConfig::load_file(&path);
+        let mut second = AppConfig::load_file(&path);
+        first.temperature = 0.9;
+        first.save_to(&path).unwrap();
+        second.top_p = Some(0.5);
+        second.save_to(&path).unwrap();
+
+        let after = AppConfig::load_file(&path);
+        assert_eq!(after.temperature, 0.9, "the first instance's setting was reverted");
+        assert_eq!(after.top_p, Some(0.5), "the second instance's setting was lost");
+    }
+
+    #[test]
+    fn a_stale_process_does_not_put_back_a_setting_someone_else_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        AppConfig { temperature: 0.1, ..AppConfig::default() }.save_to(&path).unwrap();
+
+        let mut stale = AppConfig::load_file(&path);
+        // Another instance changes one setting while this one is open.
+        let mut newer = AppConfig::load_file(&path);
+        newer.temperature = 0.95;
+        newer.save_to(&path).unwrap();
+
+        // The stale one changes a different setting and saves its whole struct.
+        stale.top_p = Some(0.42);
+        stale.save_to(&path).unwrap();
+
+        let after = AppConfig::load_file(&path);
+        assert_eq!(after.temperature, 0.95, "the stale copy put its old value back");
+        assert_eq!(after.top_p, Some(0.42), "its own change was lost");
     }
 
     #[test]

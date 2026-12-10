@@ -1,5 +1,20 @@
 # Changelog
 
+## b765 — A save stops throwing the other window's settings away
+
+- **Two instances no longer overwrite each other's config.** Every process held
+  a whole `config.json` in memory and wrote all of it back, so the last one to
+  save reverted what the other had just changed — and a build still running
+  after an update put its older copy over everything the new one wrote. A save
+  now lays only the settings this process actually changed over the file as it
+  is on disk; a file that has not changed is written as before. The two
+  regression tests drive exactly that: two instances changing different
+  settings, and a stale one changing its own.
+- **"Up to date" says why nothing came.** A beta build on the stable channel
+  finds nothing by definition, because the release it would want is a
+  pre-release, and the card used to say only "up to date" — which reads as if
+  the newer build did not exist. It now names the channel and `/channel`.
+
 ## b764 — A timing test stops timing the runner
 
 - **The clipboard test asked the runner to be fast, not the code to be.**

@@ -201,6 +201,22 @@ pub(crate) enum UpdateNotice {
 }
 
 impl App {
+    /// The line said when a check finds nothing newer. A beta build on the
+    /// stable channel finds nothing by definition, because the release it would
+    /// want is a pre-release; saying only "up to date" made that look like the
+    /// newer build did not exist.
+    pub(crate) fn up_to_date_line(version: &str, on_stable: bool) -> String {
+        let beta_build = version.trim_start_matches('v').starts_with('b');
+        if on_stable && beta_build {
+            flashagent_tui::i18n::tr_fill(
+                "FlashAgent {version} is up to date \u{b7} this is a beta build and the stable channel carries only stable releases: /channel switches",
+                &[("version", version)],
+            )
+        } else {
+            flashagent_tui::i18n::tr_fill("FlashAgent {version} is up to date", &[("version", version)])
+        }
+    }
+
     /// Under the cursor, not in the transcript: it is for the person at the
     /// keyboard, not the conversation. A suggestion in the same spot is cleared.
     pub(crate) fn notice(&mut self, text: impl Into<String>) {
