@@ -1,5 +1,16 @@
 # Changelog
 
+## b764 — A timing test stops timing the runner
+
+- **The clipboard test asked the runner to be fast, not the code to be.**
+  `within(50ms)` returned as it should, but the check also demanded the whole
+  call finish inside 400 ms, and a loaded macOS runner took longer than that
+  before the thread even started. The work it must not wait for is 1.5 s now
+  and the bound is 1.2 s: the property under test is "it does not wait for the
+  work", and that holds however slow the machine is. Nothing in the app
+  changed; b763's tests passed everywhere else and its release job failed on
+  this one assertion.
+
 ## b763 — The rules test looks at the rules
 
 - **A standing-permissions test failed on a word it never meant to read.**

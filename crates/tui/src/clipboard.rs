@@ -263,12 +263,15 @@ mod tests {
     #[test]
     fn a_backend_that_does_not_answer_cannot_hold_the_caller() {
         let started = Instant::now();
+        // The work is long enough that a loaded runner's scheduling delay cannot
+        // be mistaken for waiting on it: the check is "it returned without the
+        // work", not "it returned within 400 ms".
         let slow = within(Duration::from_millis(50), || {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(1500));
             true
         });
         assert_eq!(slow, None);
-        assert!(started.elapsed() < Duration::from_millis(400), "waited {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(1200), "waited {:?}", started.elapsed());
         assert_eq!(within(Duration::from_secs(1), || Some("text".to_string())), Some(Some("text".to_string())));
     }
 
