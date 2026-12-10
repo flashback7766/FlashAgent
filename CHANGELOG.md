@@ -1,5 +1,42 @@
 # Changelog
 
+## b751 — The holes the audit left open
+
+- **Publishing to a tracker asks again.** `github` is declared as a read tool
+  in the registry, so a model could file an issue, comment on one, close it or
+  edit its body with no approval card at all, in Planning too, while the system
+  prompt promised that publishing asks first. Every action that is not reading
+  (search, list, get, commits, a repository file, a commit diff) is a write
+  now: a card in Manual, a refusal in Planning. `telegram` is deliberately left
+  out: its room runs Planning by policy and still has to be able to answer, so
+  its own gate and mutation budget are the authority there.
+- **The first run cannot end up with no model.** The wizard advanced past the
+  model step with an empty list and an empty field, saved a provider with
+  `model: ""` and marked setup complete. The app then died in
+  `prepare_backend` on every launch and the wizard never opened again, which
+  is exactly the state of a machine whose server is not started yet. The step
+  stays put and says what is missing; a typed id still works.
+- **`search` mode `files` hears its `path` too.** A mask without a folder meant
+  the whole tree.
+- **A refused attachment says why.** A screenshot typed as `~/Desktop/...`
+  used to vanish and the answer was a bare "nothing was attached"; now the
+  refusal names the path and the reason, and a partly accepted list says what
+  was left out.
+- **Toolchains are found under the names a platform gives them.** `env_info`
+  looked for `python3`, `gcc` and `clang` only, so a Windows user with Python
+  and the MSVC toolchain was told nothing was installed. It tries `python`, `py`
+  and `cl` as well, and reports the name that answered.
+- **A very narrow terminal wraps instead of losing text.** The wrapper quietly
+  widened every request to ten columns, so under ten columns rows were drawn
+  wider than the screen and clipped.
+- **The installer cannot leave you without a binary.** The upgrade path moved
+  the old binary aside and then the new one in, with no trap: a Ctrl+C or a
+  dropped shell between the two left the folder with only `flashagent.old`.
+  The way back is armed before the first move and disarmed after the last.
+- **A release either has its AppImage or fails.** Packaging wrapped the
+  `appimagetool` step in `|| true`, so a build with no AppImage exited zero
+  while the notes still advertised the file. It fails loudly now.
+
 ## b750 — A copy that holds, a search that answers, a call you can watch
 
 - **A mouse selection reaches the clipboard and stays there.** On a Wayland
