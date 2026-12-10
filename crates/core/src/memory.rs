@@ -384,12 +384,6 @@ pub fn context(model: &str, cwd: &Path, home: &Path, max_tokens: usize) -> (Stri
     (block, docs.len())
 }
 
-/// The instruction documents without the indexes, for callers that only want
-/// to know what the user wrote.
-pub fn collect(project_dir: &Path, global_dir: &Path) -> Vec<MemoryDoc> {
-    collect_rules(project_dir, global_dir)
-}
-
 /// The type of a new fact decides its scope unless the caller said otherwise.
 pub fn default_scope(scope: Option<&str>, kind: Option<Kind>) -> Scope {
     match scope {
@@ -685,7 +679,7 @@ mod tests {
         fs::create_dir_all(&glob_rules).unwrap();
         fs::write(glob_rules.join("user_pref.md"), "# User Pref\nBrevity").unwrap();
 
-        let docs = collect(&proj, &glob);
+        let docs = collect_rules(&proj, &glob);
         assert_eq!(docs.len(), 4, "{docs:?}");
         assert!(docs[0].path.ends_with("01_rule.md"));
         assert!(docs[1].path.ends_with("AGENTS.md"));

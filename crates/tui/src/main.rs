@@ -737,7 +737,6 @@ async fn main() -> Result<()> {
         question_gate: Some(question_gate.clone()),
         is_goal_mode: None,
         web_enabled: Some(config.web_tools),
-        context_window: Some(context_capacity),
         mcp_manager: Some(mcp_manager.clone()),
         // The tools the owner has switched off, and the ones the safe mode
         // takes away: not offered, and refused.
@@ -3901,6 +3900,8 @@ mod tests {
             app.chat.start_compaction_card();
             app.record_compaction(CompactionResult {
                 saved,
+                window_before: 5_000,
+                window_after: 5_000usize.saturating_sub(saved),
                 summary: SHAPED_SUMMARY.into(),
                 input_tokens: 26_000,
                 output_tokens: 300,
@@ -3924,7 +3925,8 @@ mod tests {
             ChatMessage::system("the compacted context"), ChatMessage::user("the current task"),
         ]));
         app.record_compaction(CompactionResult {
-            saved: 9000, summary: SHAPED_SUMMARY.into(), input_tokens: 26_000, output_tokens: 300, archive: Vec::new(),
+            saved: 9000, window_before: 20_000, window_after: 11_000,
+            summary: SHAPED_SUMMARY.into(), input_tokens: 26_000, output_tokens: 300, archive: Vec::new(),
         });
         assert_eq!(app.history.len(), 2);
         assert_eq!(app.history[0].content, "the compacted context");

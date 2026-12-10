@@ -130,9 +130,6 @@ pub async fn git_status(cwd: &Path, path_filter: Option<&str>) -> Result<String,
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    if stdout.trim().is_empty() {
-        return Ok("Clean working directory (no changes)".to_string());
-    }
 
     let mut lines = stdout.lines();
     // The branch header is the first line and the only one: a file whose name

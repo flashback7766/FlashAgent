@@ -97,11 +97,12 @@ pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
             let action = text("action").unwrap_or("fetch");
             if action == "search" {
                 format!("\"{}\"", text("query").unwrap_or(""))
+            } else if action == "request" {
+                format!("{} {}", text("method").unwrap_or("GET"), text("url").unwrap_or(""))
             } else {
                 text("url").unwrap_or("").to_string()
             }
         }
-        "http_request" => format!("{} {}", text("method").unwrap_or("GET"), text("url").unwrap_or("")),
         "skill" => match text("name") {
             Some(name) => format!("{} {name}", text("action").unwrap_or("list")),
             None => text("action").unwrap_or("list").to_string(),
@@ -203,9 +204,9 @@ fn action(name: &str, parsed: &serde_json::Value, state: CallState) -> String {
         "git" => (tr("Checking git"), tr("Checked git"), tr("Failed to check git")),
         "web" => match parsed.get("action").and_then(|a| a.as_str()).unwrap_or("fetch") {
             "search" => (tr("Searching web:"), tr("Searched web:"), tr("Web search failed:")),
+            "request" => (tr("Requesting"), tr("Requested"), tr("Request failed")),
             _ => (tr("Fetching"), tr("Fetched"), tr("Failed to fetch")),
         },
-        "http_request" => (tr("Requesting"), tr("Requested"), tr("Request failed")),
         "skill" => (tr("Reading skill"), tr("Read skill"), tr("Failed to read skill")),
         "task" => (tr("Checking tasks"), tr("Checked tasks"), tr("Failed to check tasks")),
         "agent" => match parsed.get("action").and_then(|a| a.as_str()).unwrap_or("spawn") {
@@ -498,7 +499,7 @@ fn preparing_action(name: &str) -> &'static str {
         "search" | "grep" | "glob" | "list_dir" => crate::i18n::tr("Preparing search"),
         "read" | "read_file" | "outline_file" => crate::i18n::tr("Preparing read"),
         "git" | "git_status" | "git_diff" => crate::i18n::tr("Preparing git command"),
-        "web" | "web_search" | "web_fetch" | "http_request" => crate::i18n::tr("Preparing request"),
+        "web" | "web_search" | "web_fetch" => crate::i18n::tr("Preparing request"),
         "agent" | "spawn_agent" | "send_message" | "review_agent" => crate::i18n::tr("Preparing subagent call"),
         "memory" | "memory_read" => crate::i18n::tr("Preparing memory change"),
         "user_interaction" | "ask_user" => crate::i18n::tr("Preparing question"),
@@ -654,9 +655,23 @@ fn sync_line(line: &mut ChatLine) {
 
 impl ChatView {
     pub fn tool_started(&mut self, name: &str, args_json: &str, diff: Option<String>) {
+        self.tool_started_id("", name, args_json, diff)
+    }
+
+    /// The same row, stamped with the call's own id: parallel calls of one
+    /// batch each finish on their own row, not on whatever opened last.
+    pub fn tool_started_id(&mut self, id: &str, name: &str, args_json: &str, diff: Option<String>) {
         self.streaming = None;
-        // The call is whole: the card that follows is the record of it.
-        self.drafts.clear();
+        // Only the call that is starting leaves the queue. The rest of the
+        // batch is still being written or waiting its turn, and its rows are
+        // what the person reads while the first one runs: clearing the map
+        // made five prepared calls look like one.
+        match self.drafts.iter().find(|(_, draft)| draft.name == name).map(|(index, _)| *index) {
+            Some(index) => {
+                self.drafts.remove(&index);
+            }
+            None => self.drafts.clear(),
+        }
         let started = self.reasoning_start.take();
         if let Some(i) = self.streaming_reasoning.take() {
             self.lines[i].reasoning_secs.get_or_insert_with(|| crate::thought_secs(started));
@@ -666,6 +681,7 @@ impl ChatView {
             (added, deleted, Some(kept))
         });
         let call = ToolCallRecord {
+            id: id.to_string(),
             name: name.to_string(), args_json: args_json.to_string(), result: None,
             is_error: false, is_running: true, added, deleted, diff, elapsed_ms: None,
         };
@@ -689,17 +705,50 @@ impl ChatView {
         self.open_tool = Some(self.lines.len() - 1);
     }
 
+    /// The line and slot a call id still occupies, searching the newest rows
+    /// first: a batch that started together does not finish in order.
+    fn find_running(&self, id: &str) -> Option<(usize, usize)> {
+        if id.is_empty() {
+            return None;
+        }
+        self.lines.iter().enumerate().rev().find_map(|(i, line)| {
+            line.tool_calls
+                .iter()
+                .rposition(|call| call.is_running && call.id == id)
+                .map(|k| (i, k))
+        })
+    }
+
+    /// The plain form the tests drive; the app always has an id to hand.
+    #[cfg(test)]
     pub(crate) fn tool_finished(&mut self, is_error: bool, result: Option<&str>) {
+        self.tool_finished_id("", is_error, result)
+    }
+
+    /// The row this id started, wherever it is: a batch of reads finishes in
+    /// whatever order the work comes back, and each answer belongs to its own
+    /// call.
+    pub(crate) fn tool_finished_id(&mut self, id: &str, is_error: bool, result: Option<&str>) {
         self.streaming = None;
         self.streaming_reasoning = None;
-        let Some(i) = self.open_tool.take() else { return };
-        let Some(call) = self.lines[i].tool_calls.last_mut() else { return };
+        let located = self.find_running(id).or_else(|| {
+            self.open_tool.take().map(|i| (i, self.lines[i].tool_calls.len().saturating_sub(1)))
+        });
+        let Some((i, k)) = located else { return };
+        if self.open_tool == Some(i) {
+            self.open_tool = None;
+        }
+        if i >= self.lines.len() || k >= self.lines[i].tool_calls.len() {
+            return;
+        }
+        let last = k + 1 == self.lines[i].tool_calls.len();
+        let call = &mut self.lines[i].tool_calls[k];
         call.is_running = false;
         call.is_error = is_error;
         call.result = result.map(str::to_string);
         // Its state is not known when a read starts. If it fails or is
         // refused, detach it from the successful reads immediately above it.
-        if has_problem(call) && self.lines[i].tool_calls.len() > 1 {
+        if has_problem(call) && self.lines[i].tool_calls.len() > 1 && last {
             let call = self.lines[i].tool_calls.pop().expect("the finishing call");
             let mut separate = ChatLine::new(LineKind::Tool, "");
             separate.is_expanded = self.lines[i].is_expanded;

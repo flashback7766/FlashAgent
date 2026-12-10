@@ -39,10 +39,7 @@ pub use memory_store::{
     split_generated, strip_legacy_index, Entry as MemoryEntry, Kind as MemoryEntryKind,
     LegacyEntry, LegacyInventory, MemoryError, Scope as MemoryScope, Store as MemoryStore, INDEX as MEMORY_INDEX,
 };
-pub use memory::{
-    collect, collect_rules, context as memory_context, default_scope, injection_block, memory_docs,
-    outline, MemoryDoc, MemoryKind,
-};
+pub use memory::context as memory_context;
 pub use paths::{expand_home, resolve_path};
 pub use permissions::{
     is_local_host, is_local_ip, is_read_only_shell, parse_chain, path_is_inside, set_shell_dialect, url_host,

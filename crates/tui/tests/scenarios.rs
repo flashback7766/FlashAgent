@@ -2046,7 +2046,7 @@ fn the_safe_mode_leaves_the_project_and_nothing_else() {
         .map(|t| t["function"]["name"].as_str().unwrap_or_default())
         .collect();
     assert!(!names.contains(&"run_shell"), "the shell is still on: {names:?}");
-    assert!(!names.contains(&"web") && !names.contains(&"http_request"), "the web is still on: {names:?}");
+    assert!(!names.contains(&"web"), "the web is still on: {names:?}");
     assert!(!names.contains(&"agent"), "the subagents are still on: {names:?}");
     assert!(names.contains(&"read"), "reading is still on: {names:?}");
     assert!(names.contains(&"edit"), "writing is still on: {names:?}");

@@ -455,10 +455,6 @@ impl AgentLoop {
         }
     }
 
-    pub fn cancel(&self) -> Arc<AtomicBool> {
-        self.cancel.clone()
-    }
-
     /// Runs until the model stops or a guardrail trips.
     ///
     /// The conversation is a [`SharedHistory`] rather than a value passed in and
@@ -1059,7 +1055,55 @@ impl AgentLoop {
             // user message between two results breaks the same rule.
             let mut image_msgs: Vec<ChatMessage> = Vec::new();
             call_failed = false;
-            for (i, call) in calls.iter().enumerate() {
+            // `"20"` where the schema wants 20: run, shown and checked as the tool
+            // reads it. Done once for the whole batch, so the parallel pass and
+            // the serial one execute exactly the same arguments.
+            let typed_calls: Vec<ToolCall> = calls
+                .iter()
+                .map(|call| {
+                    match schemas.get(call.name.as_str()).and_then(|schema| {
+                        flashagent_llm::repair::coerced_args(&call.args_json, &call.name, schema)
+                    }) {
+                        Some(args_json) => ToolCall { args_json, ..call.clone() },
+                        None => call.clone(),
+                    }
+                })
+                .collect();
+            // Reads do not wait for each other: five files asked for in one breath
+            // are one wait, not five, and the screen shows all of them running at
+            // once. Writes stay in order: two edits to one file, an approval card
+            // and a shell command are not independent.
+            let mut prefetched: Vec<Option<ToolOutput>> = (0..calls.len()).map(|_| None).collect();
+            if calls.len() > 1 && calls.iter().all(|call| is_read_only_call(&call.name)) {
+                for call in &typed_calls {
+                    events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
+                }
+                let batch = futures::future::join_all(typed_calls.iter().map(|call| tools.execute(call)));
+                tokio::pin!(batch);
+                let done = tokio::select! {
+                    done = &mut batch => done,
+                    _ = wait_cancel(&self.cancel) => {
+                        // Reads may have done nothing yet; the honest answer is
+                        // the same one a stopped call gets.
+                        for call in &typed_calls {
+                            events(LoopEvent::ToolFinished {
+                                id: call.id.clone(), name: call.name.clone(), is_error: true,
+                                result_len: STOPPED_RESULT.chars().count(),
+                                result: Some(STOPPED_RESULT.to_string()),
+                            });
+                            history.push(ChatMessage::tool_result(call.id.clone(), STOPPED_RESULT.to_string()));
+                        }
+                        history.sync();
+                        history.append(&mut image_msgs);
+                        events(LoopEvent::Done(DoneReason::Cancelled));
+                        return Ok((history.into_shared(), DoneReason::Cancelled));
+                    }
+                };
+                for (i, out) in done.into_iter().enumerate() {
+                    prefetched[i] = Some(out);
+                }
+            }
+            for i in 0..calls.len() {
                 if self.cancel.load(Ordering::Relaxed) {
                     answer_cancelled(&mut history, &calls[i..]);
                     history.sync();
@@ -1067,21 +1111,19 @@ impl AgentLoop {
                     events(LoopEvent::Done(DoneReason::Cancelled));
                     return Ok((history.into_shared(), DoneReason::Cancelled));
                 }
-                // `"20"` where the schema wants 20: run, shown and checked as the tool reads it.
-                let typed;
-                let call = match schemas.get(call.name.as_str()).and_then(|schema| flashagent_llm::repair::coerced_args(&call.args_json, &call.name, schema)) {
-                    Some(args_json) => {
-                        typed = ToolCall { args_json, ..call.clone() };
-                        &typed
-                    }
-                    None => call,
-                };
-                events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
-                let exec = tools.execute(call);
-                tokio::pin!(exec);
-                let out = tokio::select! {
-                    out = &mut exec => out,
-                    _ = wait_cancel(&self.cancel) => {
+                let call = &typed_calls[i];
+                let prefetched_out = prefetched[i].take();
+                if prefetched_out.is_none() {
+                    events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
+                }
+                let out = match prefetched_out {
+                    Some(out) => out,
+                    None => {
+                        let exec = tools.execute(call);
+                        tokio::pin!(exec);
+                        tokio::select! {
+                            out = &mut exec => out,
+                            _ = wait_cancel(&self.cancel) => {
                         // A file change under way goes on to its end even when dropped, and the
                         // model was told it had not run; it then redid a change already made.
                         // So it is let finish (for two seconds at most, in case it still waits
@@ -1106,6 +1148,8 @@ impl AgentLoop {
                         history.append(&mut image_msgs);
                         events(LoopEvent::Done(DoneReason::Cancelled));
                         return Ok((history.into_shared(), DoneReason::Cancelled));
+                            }
+                        }
                     }
                 };
                 events(LoopEvent::ToolFinished {
@@ -1551,6 +1595,12 @@ pub fn stopped_by_user(result: &str) -> bool {
 pub const STOPPED_RESULT: &str = "stopped by the user while it ran: it may have done part of its work, so check what it changed before running it again";
 
 /// Quick local writes, let finish when the turn is stopped.
+/// Whether a call only reads. Reads may run together, in any order; a write,
+/// a shell command or a question to the person may not.
+fn is_read_only_call(tool: &str) -> bool {
+    matches!(crate::permissions::Category::from_tool(tool), crate::permissions::Category::Read)
+}
+
 fn finishes_when_stopped(tool: &str) -> bool {
     matches!(tool, "edit" | "write_file" | "edit_file" | "patch_file" | "memory")
 }
@@ -1753,13 +1803,6 @@ fn estimate_request_tokens(model: &str, messages: &[ChatMessage], tools: &[ToolS
             .saturating_add(flashagent_llm::count_tokens(model, &tool.description))
             .saturating_add(flashagent_llm::count_tokens(model, &tool.parameters_json))
     })
-}
-
-#[cfg(test)]
-fn usage_counts(prompt: Option<i64>, completion: Option<i64>) -> (i64, i64, Option<usize>) {
-    let prompt = prompt.filter(|p| *p > 0);
-    let completion = completion.unwrap_or(0).max(0);
-    (prompt.unwrap_or(0).saturating_add(completion), completion, prompt.and_then(|p| usize::try_from(p).ok()))
 }
 
 /// A call whose arguments were still arriving when the stream ended is dropped
@@ -1993,6 +2036,38 @@ mod tests {
         assert_eq!(history.len(), 4);
         assert_eq!(history[2].role, Role::Tool);
         assert_eq!(history[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn two_reads_do_not_wait_for_each_other() {
+        // Seen: five reads asked for in one breath paid five waits in a row, and
+        // the screen grew a row per wait instead of showing the batch.
+        let llm = MockLlm {
+            turns: std::sync::Mutex::new(vec![
+                MockTurn {
+                    events: vec![
+                        Ok(LlmEvent::ToolCallDelta { index: 0, id: Some("a".into()), name: Some("read".into()), args_delta: "{}".into() }),
+                        Ok(LlmEvent::ToolCallDelta { index: 1, id: Some("b".into()), name: Some("read".into()), args_delta: "{}".into() }),
+                        Ok(LlmEvent::Done(FinishReason::ToolUse)),
+                    ],
+                },
+                text_turn("ok"),
+            ]),
+        };
+        let tools = SleepyReads {
+            inner: MockTools::new(),
+            live: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            spans: std::sync::Mutex::new(Vec::new()),
+        };
+        let l = AgentLoop::new(LoopConfig::default(), Arc::new(AtomicBool::new(false)));
+        let (_history, done) = run_loop(&l, &llm, &tools, |_| {});
+        assert!(matches!(done, DoneReason::Completed));
+        assert_eq!(tools.peak.load(Ordering::SeqCst), 2, "the two reads never ran at once");
+        let spans = tools.spans.lock().unwrap();
+        assert_eq!(spans.len(), 2);
+        assert!(spans[1].0 < spans[0].1, "the second read started only after the first ended: {spans:?}");
+        assert_eq!(tools.inner.calls.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -2245,6 +2320,32 @@ mod tests {
         let (_history, done) = run_loop(&l, &llm, &tools, |_| {});
         assert!(matches!(done, DoneReason::TokenBudget), "got {done:?}");
         assert_eq!(tools.calls.lock().unwrap().len(), 3);
+    }
+
+    struct SleepyReads {
+        inner: MockTools,
+        live: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        spans: std::sync::Mutex<Vec<(Instant, Instant)>>,
+    }
+
+    #[async_trait]
+    impl ToolExec for SleepyReads {
+        async fn execute(&self, call: &ToolCall) -> ToolOutput {
+            let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            let started = Instant::now();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            self.spans.lock().unwrap().push((started, Instant::now()));
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            self.inner.execute(call).await
+        }
+        fn specs(&self) -> Vec<ToolSpec> {
+            self.inner.specs()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
     }
 
     struct SlowTools {
@@ -3695,13 +3796,6 @@ mod tests {
         let mut calls = vec![(0, ToolCall { id: "a".into(), name: "write_file".into(), args_json: r#"{"path":"#.into() })];
         drop_unfinished_calls(&mut calls, true);
         assert_eq!(calls.len(), 1);
-    }
-
-    #[test]
-    fn a_negative_prompt_count_does_not_become_a_prompt_larger_than_any_window() {
-        assert_eq!(usage_counts(Some(-1), Some(10)), (10, 10, None));
-        assert_eq!(usage_counts(Some(5000), Some(0)), (5000, 0, Some(5000)));
-        assert_eq!(usage_counts(None, Some(-5)), (0, 0, None), "a negative completion is no completion");
     }
 
     #[test]

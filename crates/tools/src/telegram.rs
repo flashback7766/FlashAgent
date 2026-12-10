@@ -249,6 +249,12 @@ impl TgBridge {
         let a: TelegramArgs = parse_args(args_json, "telegram")?;
         let action = a.action.trim().to_ascii_lowercase();
 
+        // The journal is another read of the same bridge, so it lives under the
+        // same name instead of a schema of its own.
+        if action == "journal" {
+            return self.journal(args_json).await;
+        }
+
         // Cross-room targeting is a dev-session power (A13/A14): the names are
         // from the bot's config, never raw chat ids.
         if let Some(target) = a.target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {

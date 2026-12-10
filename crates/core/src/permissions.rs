@@ -183,7 +183,7 @@ impl ApprovalGate for DenyAllGate {
 ///
 /// An unattended room with strangers in it can never show a card: what the
 /// permission mode would ask about is either a tool the room lives by
-/// (`telegram`, `github`, `tg_journal`, `memory`...) and passes silently, or
+/// (`telegram`, `github`, `memory`...) and passes silently, or
 /// it is not, and the call dies before anything moves. No third state — the
 /// third state is a five-minute wait for a button nobody will press.
 pub struct AllowlistGate {
@@ -664,14 +664,6 @@ fn named_paths(tool: &str, args_json: &str) -> Vec<String> {
                 push(&mut out, if file.is_string() { Some(file) } else { file.get("path") });
             }
         }
-        // A glob searches from the part before its first wildcard.
-        crate::registry::Touches::Glob => {
-            let pattern = args.get("pattern").and_then(|p| p.as_str()).unwrap_or("");
-            let fixed = pattern.split(['*', '?', '[', '{']).next().unwrap_or("");
-            if !fixed.is_empty() {
-                out.push(fixed.to_string());
-            }
-        }
         // `search` has three modes; only a path and a file glob name a place
         // to look. A content regex is not a path and is not judged as one.
         crate::registry::Touches::Search => {
@@ -1090,8 +1082,7 @@ impl PermissionState {
     /// redirects are refused by the tool itself.
     fn local_network_verdict(&self, call: &ToolCall) -> Option<Verdict> {
         let args = flashagent_llm::effective_args(&call.args_json, &call.name)?;
-        let network_call = call.name == "http_request"
-            || call.name == "web_fetch"
+        let network_call = call.name == "web_fetch"
             || (call.name == "web"
                 && matches!(
                     args.get("action").and_then(|a| a.as_str()).unwrap_or("").trim(),
@@ -1282,7 +1273,8 @@ impl PermissionState {
         {
             // The person edits the file, but the file still changes.
             Category::Write
-        } else if call.name == "http_request"
+        } else if call.name == "web"
+            && json_field(&call.args_json, "action").as_deref() == Some("request")
             && !matches!(json_field(&call.args_json, "method").as_deref().unwrap_or("GET"), "GET" | "HEAD")
         {
             // A body sent to someone else's server is not a read, even though
@@ -2020,7 +2012,7 @@ mod tests {
     /// There is no third state — that state is a card nobody will press.
     #[test]
     fn the_allowlist_gate_passes_the_rooms_own_tools_only() {
-        let gate = AllowlistGate::new(&["telegram", "tg_journal", "github", "memory"]);
+        let gate = AllowlistGate::new(&["telegram", "github", "memory"]);
         let allowed = |tool: &str| {
             futures::executor::block_on(gate.approve(&ApprovalRequest {
                 tool: tool.into(),

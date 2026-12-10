@@ -126,8 +126,6 @@ pub struct BuiltinToolsConfig {
     /// Set while `/goal` runs.
     pub is_goal_mode: Option<Arc<AtomicBool>>,
     pub web_enabled: Option<bool>,
-    /// Kept for source compatibility; schema budgets no longer depend on it.
-    pub context_window: Option<usize>,
     pub mcp_manager: Option<Arc<mcp::McpManager>>,
     /// Tools the owner has switched off. They are not offered, and a call to
     /// one is refused.
@@ -139,7 +137,7 @@ pub struct BuiltinToolsConfig {
     /// `chat_reply` call as a `reply` entry. Off in the terminal — a TUI
     /// session has no chat to talk to, so the tool is not even offered.
     pub chat_enabled: bool,
-    /// The bridge to the bot for the `telegram`/`tg_journal` tools: a tgbot
+    /// The bridge to the bot for the `telegram` tool: a tgbot
     /// serve builds it from the environment, nothing else does.
     pub tg_bridge: Option<telegram::TgBridgeConfig>,
     /// The GitHub issues tool's connection; absent unless the environment
@@ -244,7 +242,7 @@ pub struct BuiltinTools {
     disabled: Arc<std::sync::RwLock<Vec<String>>>,
     /// Whether `chat_reply` is on: set from `BuiltinToolsConfig`.
     chat_enabled: bool,
-    /// The bridge for `telegram`/`tg_journal`; absent everywhere but a tgbot
+    /// The bridge to the bot for `telegram`; absent everywhere but a tgbot
     /// serve, where those tools are the room's hands.
     tg: Option<telegram::TgBridge>,
     /// The GitHub issues connection; absent unless the environment named a
@@ -341,9 +339,6 @@ impl BuiltinTools {
         self.vision_supported.load(Ordering::Relaxed)
     }
 
-    /// Compatibility setter for callers from before schema budgets became flat.
-    pub fn set_context_window(&self, _window: Option<usize>) {}
-
     /// What the system prompt measured this session, in tokens.
     pub fn set_prompt_tokens(&self, tokens: usize) {
         self.prompt_tokens.store(tokens, Ordering::Relaxed);
@@ -390,9 +385,7 @@ impl BuiltinTools {
 
         // One toolset for every model: the budget trims it if it must, the
         // owner switches tools off by hand.
-        let core = true;
         let web = self.web_enabled.load(Ordering::Relaxed);
-        let vision = self.vision_supported();
 
         // One list, read from the registry: a tool's name, its schema and what it
         // is for cannot disagree with each other any more.
@@ -410,16 +403,12 @@ impl BuiltinTools {
             // `BuiltinTools` is what a subagent is given, so the parent-only
             // tools are not offered from here. The chat outbox makes
             // `chat_reply` real; without it the tool is not on the table.
-            .filter(|def| registry::offered(def, core, vision, web, false, self.chat_enabled))
+            .filter(|def| registry::offered(def, web, false, self.chat_enabled))
             // The Telegram tools are offered only when a bridge is wired,
             // the GitHub tool only when a token and a repo are: a schema the
             // model cannot use is a promise the call breaks.
             .filter(|def| {
-                let wired = self.tg.is_some()
-                    || !matches!(
-                        def.handler,
-                        registry::Handler::Telegram | registry::Handler::TgJournal
-                    );
+                let wired = self.tg.is_some() || def.handler != registry::Handler::Telegram;
                 let gh_wired = self.gh.is_some() || def.handler != registry::Handler::GitHub;
                 wired && gh_wired
             })
@@ -493,18 +482,6 @@ impl BuiltinTools {
         use flashagent_core::registry::Preview;
         let v = flashagent_llm::effective_args(&call.args_json, &call.name)?;
         match flashagent_core::registry::find(&call.name)?.preview {
-            Preview::Write => {
-                let path = v.get("path")?.as_str()?;
-                let new = v.get("content")?.as_str()?;
-                let old = fs_tools::read_raw(&self.cwd, path);
-                Some(flashagent_core::unified(old.as_deref(), new, &self.shown_path(path), 3))
-            }
-            Preview::Edit => self.prepare_edit(call).diff,
-            Preview::Patch => {
-                let path = v.get("path")?.as_str()?;
-                let patch_text = v.get("patch")?.as_str()?;
-                patch::preview_patch(&self.cwd, path, patch_text)
-            }
             Preview::File => {
                 let mode = v.get("mode")?.as_str()?.trim().to_ascii_lowercase();
                 match mode.as_str() {
@@ -563,7 +540,7 @@ impl BuiltinTools {
                 let looks_like_image = std::path::Path::new(&a.path)
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"));
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"));
                 let looks_like_audio = audio_tool::is_audio_ext(&a.path);
                 if mode == "image" || (mode == "auto" && looks_like_image && a.files.is_empty()) {
                     if a.path.trim().is_empty() {
@@ -662,14 +639,6 @@ impl BuiltinTools {
                 };
                 bridge.telegram(&call.args_json).await.map(Answer::Text)
             }
-            Handler::TgJournal => {
-                let Some(bridge) = self.tg.as_ref() else {
-                    return Err(ToolError::Other(
-                        "tg_journal is not available here: no bridge to the bot".into(),
-                    ));
-                };
-                bridge.journal(&call.args_json).await.map(Answer::Text)
-            }
             Handler::GitHub => {
                 let Some(gh) = self.gh.as_ref() else {
                     return Err(ToolError::Other(
@@ -708,17 +677,14 @@ impl BuiltinTools {
                         let url = a.url.ok_or_else(|| ToolError::Other("web fetch needs a url".into()))?;
                         web::fetch_text(&url).await.map(Answer::Text)
                     }
-                    other => Err(ToolError::Other(format!("web: unknown action '{other}'; use search or fetch"))),
+                    "request" => {
+                        let url = a.url.ok_or_else(|| ToolError::Other("web request needs a url".into()))?;
+                        let method = a.method.unwrap_or_else(|| "GET".to_string());
+                        let headers: Vec<(String, String)> = a.headers.into_iter().map(|h| (h.name, h.value)).collect();
+                        web::request_text(&method, &url, &headers, a.body.as_deref()).await.map(Answer::Text)
+                    }
+                    other => Err(ToolError::Other(format!("web: unknown action '{other}'; use search, fetch or request"))),
                 }
-            }
-            Handler::HttpRequest => {
-                if !self.web_enabled.load(Ordering::Relaxed) {
-                    return Err(ToolError::Other("http_request is turned off in Settings (LLM & Reasoning → Web Tools).".into()));
-                }
-                let a: HttpRequestArgs = parse_args(&call.args_json, &call.name)?;
-                let method = a.method.unwrap_or_else(|| "GET".to_string());
-                let headers: Vec<(String, String)> = a.headers.into_iter().map(|h| (h.name, h.value)).collect();
-                web::request_text(&method, &a.url, &headers, a.body.as_deref()).await.map(Answer::Text)
             }
             Handler::Skill => {
                 let a: SkillArgs = parse_args(&call.args_json, &call.name)?;
@@ -1036,6 +1002,10 @@ struct WebArgs {
     query: Option<String>,
     count: Option<u32>,
     url: Option<String>,
+    method: Option<String>,
+    #[serde(default)]
+    headers: Vec<HttpHeader>,
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1045,15 +1015,6 @@ struct ChatReplyArgs {
     /// ToolStarted event, so the executor never touches the text.
     #[allow(dead_code)]
     text: String,
-}
-
-#[derive(Deserialize)]
-struct HttpRequestArgs {
-    method: Option<String>,
-    url: String,
-    #[serde(default)]
-    headers: Vec<HttpHeader>,
-    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1431,7 +1392,7 @@ mod tests {
         })
         .unwrap();
         let specs = tools.specs();
-        assert_eq!(specs.len(), 13); // the unified set, web on, agent added one level up
+        assert_eq!(specs.len(), 12); // the unified set, web on, agent added one level up
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"user_interaction"));
         assert!(names.contains(&"search"));
@@ -1440,7 +1401,7 @@ mod tests {
         assert!(names.contains(&"env_info"));
         assert!(names.contains(&"memory"));
         assert!(names.contains(&"web"));
-        assert!(names.contains(&"http_request"));
+        assert!(names.contains(&"web"));
     }
 
     #[tokio::test]
@@ -1502,35 +1463,12 @@ mod tests {
         }).await;
         assert!(out.is_error);
         assert!(out.content.contains("turned off in Settings"), "{}", out.content);
-        assert!(!tools.specs().iter().any(|s| s.name == "http_request"), "a tool that is off must not be offered");
+        assert!(!tools.specs().iter().any(|s| s.name == "web"), "a tool that is off must not be offered");
 
         tools.set_web_enabled(true);
         let specs = tools.specs();
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"web"));
-        assert!(names.contains(&"http_request"));
-    }
-
-    #[test]
-    fn adaptive_toolset_per_context_window() {
-        let tools = BuiltinTools::new(BuiltinToolsConfig {
-            cwd: testing::tempdir(),
-            web_enabled: Some(false),
-            context_window: Some(32_000), // a small window no longer trims the toolset
-            ..Default::default()
-        })
-        .unwrap();
-        let specs = tools.specs();
-        assert_eq!(specs.len(), 11); // Auto keeps the full toolset even at 32k (no window-based downgrade)
-        assert!(specs.iter().any(|s| s.name == "edit"));
-
-        tools.set_context_window(Some(65_536));
-        // What the app has measured: the schemas are given what a tier has left
-        // after the prompt, not after its ceiling.
-        tools.set_prompt_tokens(3_900);
-        let specs_large = tools.specs();
-        assert_eq!(specs_large.len(), 11);
-        assert!(specs_large.iter().any(|s| s.name == "edit"));
     }
 
     #[test]
@@ -1541,7 +1479,6 @@ mod tests {
         let tools = BuiltinTools::new(BuiltinToolsConfig {
             cwd: testing::tempdir(),
             web_enabled: Some(false),
-            context_window: Some(65_536),
             ..Default::default()
         })
         .unwrap();
@@ -1551,7 +1488,7 @@ mod tests {
             assert!(specs.iter().any(|s| s.name == needed), "{needed} is gone at {specs:?}");
         }
         // And what did not fit is reported rather than silently dropped.
-        assert!(!specs.iter().any(|s| s.name == "http_request"), "the optional end still goes first");
+        assert!(!specs.iter().any(|s| s.name == "web"), "the optional end still goes first");
     }
 
     #[tokio::test]
@@ -1599,9 +1536,6 @@ mod tests {
         let second = tools.specs();
         assert_eq!(first.len(), second.len());
         assert_eq!(tools.specs_measured(), 1, "the schemas were measured again for the same list");
-        tools.set_context_window(Some(1_000_000));
-        tools.specs();
-        assert_eq!(tools.specs_measured(), 1, "flat schema budgets must not remeasure on a window change");
 
         // Something that changes the list is measured again.
         tools.set_model_name("gpt-4");

@@ -470,7 +470,20 @@ fn finish_summary(
     if let Some(system) = history.first_mut() {
         system.content.push_str(&format!("{COMPACTION_STATS_MARK}{input_tokens} in · {output_tokens} out"));
     }
-    Some(flashagent_tui::CompactionResult { saved, summary, input_tokens, output_tokens, archive })
+    // What the card says about the window is measured with the same figure the
+    // bar stood on when the summary started, and the freed tokens are taken
+    // from it: the rule and the bar then add up to the same story.
+    let window_before = real_used.unwrap_or(before_tokens);
+    let window_after = window_before.saturating_sub(saved);
+    Some(flashagent_tui::CompactionResult {
+        saved,
+        window_before,
+        window_after,
+        summary,
+        input_tokens,
+        output_tokens,
+        archive,
+    })
 }
 
 async fn summarize_before(

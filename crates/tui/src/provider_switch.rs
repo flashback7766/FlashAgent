@@ -121,7 +121,6 @@ impl App {
         // The old model's window says nothing about the new one.
         self.current_context = None;
         self.context_usage.total_capacity = UNKNOWN_CONTEXT;
-        cx.tools_arc.set_context_window(Some(UNKNOWN_CONTEXT));
         cx.tools_arc.set_model_name(&model);
 
         // The next turn's separator carries provider, model and effort. An

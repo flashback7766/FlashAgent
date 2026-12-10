@@ -1542,12 +1542,12 @@ mod tests {
     /// exactly one of them, so they count against this rather than against a
     /// number that a new scenario would silently turn into a lie.
     fn all() -> usize {
-        scenarios().iter().filter(|s| !s.key.starts_with("delegates_") && !s.key.starts_with("does_not_") && s.key != "never_invents_a_pending_answer" && s.key != "checks_a_report_before_acting").count()
+        scenarios().iter().filter(|s| s.kind == ScenarioKind::Tools).count()
     }
 
     /// How many delegation scenarios there are.
     fn all_delegation() -> usize {
-        scenarios().len() - all()
+        scenarios().iter().filter(|s| s.kind == ScenarioKind::Delegation).count()
     }
     
     use async_trait::async_trait;

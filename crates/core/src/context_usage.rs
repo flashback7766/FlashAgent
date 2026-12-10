@@ -14,10 +14,10 @@ pub struct ContextUsage {
     /// What the server last said it read for a whole request. It is bigger
     /// than the sum of the components whenever something stands in front of
     /// the conversation that the app cannot see: a proxy's own system prompt,
-    /// tools and memory, the chat template around them. `total_used` takes it
-    /// as a floor: the window holds what the model read, not what the app can
-    /// count. It describes the request it was reported for, so it is cleared
-    /// when a turn starts, compaction succeeds or another session takes the screen.
+    /// tools and memory, the chat template around them. It describes the
+    /// request it was reported for, so it is cleared when compaction succeeds
+    /// or another session takes the screen, and the local count adds whatever
+    /// arrived after it.
     pub server_seen: Option<usize>,
 }
 
@@ -35,12 +35,17 @@ impl ContextUsage {
             .into_iter().fold(0usize, usize::saturating_add)
     }
 
+    /// What the window holds. A count the server reported for the request
+    /// outranks the app's own sum: the server read that prompt, and a local
+    /// tokenizer that overstates by a third put 508k on the bar for a request
+    /// the server had priced at 298k. What arrived after the report is added
+    /// on top, so the bar still grows between requests.
     pub fn total_used(&self) -> usize {
         let local = self.local_used();
-        let measured = self.server_seen.map(|seen| {
-            seen.saturating_add(local.saturating_sub(self.server_baseline.unwrap_or(local)))
-        }).unwrap_or(0);
-        local.max(measured)
+        match self.server_seen {
+            Some(seen) => seen.saturating_add(local.saturating_sub(self.server_baseline.unwrap_or(local))),
+            None => local,
+        }
     }
 
     pub fn invalidate_server(&mut self) {
@@ -146,23 +151,39 @@ mod tests {
     }
 
     #[test]
-    fn what_the_server_read_is_the_floor_of_the_bar() {
+    fn the_server_count_is_the_size_of_the_bar() {
         // A bare "yo" behind a proxy that prepends its own system, tools and
         // memory: the app counts 2.7k of what it can see, the server read 9755
         // tokens of the prompt it was given. The bar is about the window, so
-        // the server's figure wins; a server that read less than the local sum
-        // says does not lower it.
+        // the server's figure wins. It wins when it is smaller too: the local
+        // sum is an estimate, and the server is the one that read the prompt.
         let mut usage = ContextUsage::new(65_536);
         usage.system_tokens = 1_500;
         usage.tools_tokens = 1_200;
         usage.user_tokens = 5;
-        assert_eq!(usage.total_used(), 2_705);
+        assert_eq!(usage.total_used(), 2_705, "no report: the local count rules");
         usage.server_seen = Some(9_755);
         assert_eq!(usage.total_used(), 9_755);
         usage.server_seen = Some(1_000);
-        assert_eq!(usage.total_used(), 2_705, "a smaller server count does not lower the bar");
+        assert_eq!(usage.total_used(), 1_000, "the measured prompt, not the app's guess");
         usage.server_seen = None;
-        assert_eq!(usage.total_used(), 2_705, "without a report the local count rules");
+        assert_eq!(usage.total_used(), 2_705);
+    }
+
+    #[test]
+    fn a_local_count_that_overstates_does_not_lift_the_bar() {
+        // Seen on a real session: the bar said 508k while the server had read
+        // 298k for that very request, and the inflated local sum held it up.
+        let mut usage = ContextUsage::new(1_000_000);
+        usage.system_tokens = 100_000;
+        usage.user_tokens = 370_000;
+        usage.assistant_tokens = 38_000;
+        assert_eq!(usage.local_used(), 508_000);
+        usage.server_seen = Some(298_000);
+        usage.server_baseline = Some(508_000);
+        assert_eq!(usage.total_used(), 298_000, "the measured prompt wins over the inflated sum");
+        usage.user_tokens += 12_000;
+        assert_eq!(usage.total_used(), 310_000, "and what arrived since is added to it");
     }
 
     #[test]

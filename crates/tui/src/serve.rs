@@ -65,6 +65,21 @@ struct ServeState {
 }
 
 impl ServeState {
+    /// Puts the state back to a fresh session. A new one must not inherit the
+    /// old answer, its gauge, its feed or the error it died of: the bot reads
+    /// every one of these for the room's dashboard.
+    fn begin_new_session(&mut self) {
+        self.history = None;
+        self.history_epoch = self.history_epoch.wrapping_add(1);
+        self.events.clear();
+        self.events_base = 0;
+        self.text.clear();
+        self.prompt_tokens = 0;
+        self.pending = None;
+        self.last_error = None;
+        self.turns_done = 0;
+    }
+
     /// Append one feed entry, trimming the head once the feed doubles the
     /// retention floor — amortized, not a drain on every push.
     fn push_event(&mut self, event: serde_json::Value) {
@@ -472,6 +487,18 @@ fn event_to_json(event: &flashagent_core::LoopEvent) -> serde_json::Value {
     }
 }
 
+/// Pushes a loop event's feed entry unless it has none: `ToolPreparing` is a
+/// local courtesy row and `event_to_json` says so with `Null`. A bare `null`
+/// in the array is what a polling client trips over, since every one of them
+/// reads the event's type field — a room that crashes on it stops answering
+/// for good.
+fn push_loop_event(st: &mut ServeState, event: &flashagent_core::LoopEvent) {
+    let json = event_to_json(event);
+    if !json.is_null() {
+        st.push_event(json);
+    }
+}
+
 /// What every session shares: the backend, the permission layer, the prompt.
 /// A session adds its own feed, history, approvals and cancellation on top.
 struct ServeBase {
@@ -856,7 +883,7 @@ impl ServeApp {
                     _ => {}
                 }
                 note_usage(&mut st, &event);
-                st.push_event(event_to_json(&event));
+                push_loop_event(&mut st, &event);
             };
             // The approval gate finds this session through the task-local:
             // the tools are shared by every session, the feed is not. The
@@ -924,8 +951,7 @@ impl ServeApp {
         self.session_id = crate::sessions::new_session_id();
         {
             let mut st = self.state.lock().expect("serve state");
-            st.history = None;
-            st.history_epoch = st.history_epoch.wrapping_add(1);
+            st.begin_new_session();
         }
         forget_session(&self.session_map, &self.session_map_path, &self.session_key);
         true
@@ -1625,7 +1651,6 @@ static TG_BOT_USERS: TgbotProfile = TgbotProfile {
     permission_mode: "planning",
     allowlist: &[
         "telegram",
-        "tg_journal",
         "github",
         "memory",
         "chat_reply",
@@ -1652,7 +1677,6 @@ static TG_BOT_USERS: TgbotProfile = TgbotProfile {
         "task",
         "plan",
         "edit",
-        "http_request",
         "skill",
         "agent",
         "spawn_agent",
@@ -1854,7 +1878,6 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
         question_gate: Some(questions.clone() as Arc<dyn flashagent_tools::QuestionGate>),
         is_goal_mode: None,
         web_enabled: Some(config.web_tools),
-        context_window: Some(capacity),
         mcp_manager: mcp.clone(),
         disabled_tools: Some(disabled),
         home: None,
@@ -2658,6 +2681,46 @@ mod tests {
         let delta = event_to_json(&flashagent_core::LoopEvent::TurnDelta("hi".into()));
         assert_eq!(delta["type"], "text");
         assert_eq!(delta["text"], "hi");
+    }
+
+    #[test]
+    fn a_new_session_does_not_inherit_the_old_one() {
+        let mut st = ServeState {
+            history: Some(vec![ChatMessage::user("old")]),
+            events: vec![serde_json::json!({"type": "text", "text": "old"})],
+            events_base: 5,
+            text: "old answer".into(),
+            prompt_tokens: 900,
+            pending: Some(serde_json::json!({"tool": "read"})),
+            last_error: Some("boom".into()),
+            turns_done: 3,
+            ..Default::default()
+        };
+        st.begin_new_session();
+        assert!(st.history.is_none() && st.events.is_empty() && st.events_base == 0);
+        assert!(st.text.is_empty() && st.prompt_tokens == 0 && st.pending.is_none());
+        assert!(st.last_error.is_none() && st.turns_done == 0);
+    }
+
+    #[test]
+    fn a_local_courtesy_event_never_reaches_the_feed() {
+        let mut st = ServeState::default();
+        push_loop_event(
+            &mut st,
+            &flashagent_core::LoopEvent::ToolPreparing {
+                index: 0,
+                name: "edit".into(),
+                args_delta: r#"{"path":"src/ma"}"#.into(),
+            },
+        );
+        // Nothing published, and the cursor did not move: a client that reads
+        // `total` stays in sync instead of meeting an entry it cannot parse.
+        assert_eq!(st.total_events(), 0);
+        assert!(st.events_since(0).is_empty());
+        push_loop_event(&mut st, &flashagent_core::LoopEvent::TurnDelta("hi".into()));
+        let feed = st.events_since(0);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0]["type"], "text");
     }
 
     #[test]

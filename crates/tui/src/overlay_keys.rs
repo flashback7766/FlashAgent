@@ -1004,7 +1004,6 @@ impl App {
             self.current_context = m.context_display();
             if let Some(len) = m.prompt_budget() {
                 self.context_usage.total_capacity = len;
-                cx.tools_arc.set_context_window(Some(len));
             }
             // The picked effort survives the switch only where the new model
             // has that level. Carrying `xhigh` to a model listing
@@ -1022,13 +1021,11 @@ impl App {
             // window of the model just left: 1M on an 8k model overflows.
             if m.prompt_budget().is_none() {
                 self.context_usage.total_capacity = self.config.active_profile().context_window.unwrap_or(crate::provider_switch::UNKNOWN_CONTEXT);
-                cx.tools_arc.set_context_window(Some(crate::provider_switch::UNKNOWN_CONTEXT));
             }
         } else {
             // The listing does not name it: its window is unknown, and the
             // previous model's is not this one's.
             self.context_usage.total_capacity = crate::provider_switch::UNKNOWN_CONTEXT;
-            cx.tools_arc.set_context_window(Some(crate::provider_switch::UNKNOWN_CONTEXT));
         }
         if !self.running {
             self.sync_system_prompt(OfferedTools::from_specs(&cx.perm.specs()));

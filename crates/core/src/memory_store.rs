@@ -180,10 +180,6 @@ impl Entry {
     pub fn line_count(&self) -> usize {
         self.body.lines().count()
     }
-
-    pub fn byte_len(&self) -> usize {
-        self.body.len()
-    }
 }
 
 fn one_line(text: &str) -> String {
@@ -366,6 +362,11 @@ impl Store {
             let text = self.default_index();
             write_atomic_private(&index, text.as_bytes())?;
         }
+        // A line whose file is gone is not a memory: every screen that opens
+        // the store heals it, so a delete this build could not match is gone
+        // by the next visit. The write paths hold the lock already; the file
+        // is written whole and atomically, so a concurrent reader never sees half.
+        let _ = self.prune_index();
         Ok(())
     }
 
@@ -677,8 +678,11 @@ impl Store {
         };
         let line = index_line(entry);
         let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
-        let needle = format!("]({})", entry.path());
-        if let Some(at) = lines.iter().position(|l| l.contains(&needle)) {
+        let file = entry.path();
+        // The line may name the file as `a.md` or as `memory/a.md`: which build
+        // wrote it decides, and both mean this one topic. Matching only the
+        // new shape added a second line for a fact that already had one.
+        if let Some(at) = lines.iter().position(|l| linked_file(l).as_deref() == Some(file.as_str())) {
             lines[at] = line;
         } else {
             if lines.last().is_some_and(|l| !l.trim().is_empty()) {
@@ -695,13 +699,45 @@ impl Store {
 
     fn index_remove(&self, file: &str) -> MemoryResult<()> {
         let Some(existing) = self.index_text() else { return Ok(()) };
-        let needle = format!("]({file})");
-        let lines: Vec<&str> = existing.lines().filter(|l| !l.contains(&needle)).collect();
+        // Either link shape goes: an index written by an older build links
+        // `memory/a.md` where this one links `a.md`, and matching only the
+        // new shape left a line pointing at a file that no longer existed.
+        let lines: Vec<&str> = existing
+            .lines()
+            .filter(|l| linked_file(l).as_deref() != Some(file))
+            .collect();
         let mut updated = lines.join("\n");
         updated.push('\n');
         reject_symlink(&self.index_path())?;
         write_atomic_private(&self.index_path(), updated.as_bytes())?;
         Ok(())
+    }
+
+    /// Drops index lines whose file is gone, and says how many went. A line
+    /// outlives its file when a build could not match the link shape, or when
+    /// the file was removed by hand, and it is then in every prompt while
+    /// opening to nothing.
+    pub fn prune_index(&self) -> MemoryResult<usize> {
+        let Some(existing) = self.index_text() else { return Ok(0) };
+        let mut dropped = 0usize;
+        let lines: Vec<&str> = existing
+            .lines()
+            .filter(|line| match linked_file(line) {
+                Some(file) if !self.dir.join(&file).is_file() => {
+                    dropped += 1;
+                    false
+                }
+                _ => true,
+            })
+            .collect();
+        if dropped == 0 {
+            return Ok(0);
+        }
+        let mut updated = lines.join("\n");
+        updated.push('\n');
+        reject_symlink(&self.index_path())?;
+        write_atomic_private(&self.index_path(), updated.as_bytes())?;
+        Ok(dropped)
     }
 }
 
@@ -721,16 +757,22 @@ fn index_line(entry: &Entry) -> String {
 }
 
 fn index_files(index: &str) -> Vec<String> {
-    index
-        .lines()
-        .filter_map(|line| {
-            let rest = line.trim_start().strip_prefix("- [")?;
-            let open = rest.find("](")?;
-            let after = &rest[open + 2..];
-            let close = after.find(')')?;
-            Some(after[..close].trim_start_matches("memory/").to_string())
-        })
-        .collect()
+    index.lines().filter_map(linked_file).collect()
+}
+
+/// The file an index line links to, with the old `memory/` prefix removed.
+/// `None` when the line is not an index line at all: the owner's own notes sit
+/// in the same file and must never be read as entries.
+fn linked_file(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("- [")?;
+    let open = rest.find("](")?;
+    let after = &rest[open + 2..];
+    let close = after.find(')')?;
+    let link = after[..close].trim();
+    if link.is_empty() {
+        return None;
+    }
+    Some(link.trim_start_matches("memory/").to_string())
 }
 
 fn keywords(text: &str) -> Vec<String> {
@@ -869,9 +911,7 @@ pub struct LegacyEntry {
 #[derive(Debug, Clone, Default)]
 pub struct LegacyInventory {
     pub entries: Vec<LegacyEntry>,
-    pub project_dir: Option<PathBuf>,
     pub project_index: Option<PathBuf>,
-    pub global_dir: Option<PathBuf>,
     pub global_index: Option<PathBuf>,
 }
 
@@ -1029,9 +1069,7 @@ pub fn legacy_inventory(cwd: &Path, home: &Path) -> LegacyInventory {
     let global_dir = home.join(".flashagent").join("memory");
     let global_index = home.join(".flashagent").join(INDEX);
     let mut inventory = LegacyInventory {
-        project_dir: real_dir(&project_dir).then(|| project_dir.clone()),
         project_index: real_file(&project_index).then(|| project_index.clone()),
-        global_dir: real_dir(&global_dir).then(|| global_dir.clone()),
         global_index: real_file(&global_index).then(|| global_index.clone()),
         entries: Vec::new(),
     };
@@ -1278,6 +1316,52 @@ mod tests {
         assert!(!index.contains("one.md") && index.contains("two.md"), "{index}");
         assert!(store.delete("two").unwrap());
         assert!(!store.index_text().unwrap().contains("two.md"));
+    }
+
+    #[test]
+    fn deleting_a_topic_removes_a_line_written_in_the_old_shape() {
+        // The owner's report: the file went, the line in the global index
+        // stayed, because an older build linked the file with its folder in
+        // the path and this one matched only the bare name.
+        let (store, _d) = temp_store();
+        store.create("gone", "a fact", None, None).unwrap();
+        let text = store.index_text().unwrap().replace("](gone.md)", "](memory/gone.md)");
+        fs::write(store.index_path(), text).unwrap();
+        assert!(store.delete("gone").unwrap());
+        let index = store.index_text().unwrap();
+        assert!(!index.contains("gone.md"), "{index}");
+    }
+
+    #[test]
+    fn an_old_shape_index_line_is_replaced_not_duplicated() {
+        let (store, _d) = temp_store();
+        store.create("one", "first wording", None, None).unwrap();
+        let text = store.index_text().unwrap().replace("](one.md)", "](memory/one.md)");
+        fs::write(store.index_path(), text).unwrap();
+        store
+            .write_existing(
+                "one.md",
+                "---\nname: one\ndescription: second wording\ntype: project\nrecorded: 2026-01-01\n---\n\nbody\n",
+            )
+            .unwrap();
+        let index = store.index_text().unwrap();
+        assert_eq!(index.matches("one.md").count(), 1, "one line, not two: {index}");
+        assert!(index.contains("second wording"), "{index}");
+    }
+
+    #[test]
+    fn a_line_without_a_file_is_dropped_and_the_owners_own_words_stay() {
+        let (store, _d) = temp_store();
+        store.create("kept", "still here", None, None).unwrap();
+        let mut text = store.index_text().unwrap();
+        text.push_str("- [vanished](vanished.md) — a fact whose file went\n\nmy own note\n");
+        fs::write(store.index_path(), text).unwrap();
+        assert_eq!(store.prune_index().unwrap(), 1);
+        let index = store.index_text().unwrap();
+        assert!(!index.contains("vanished"), "{index}");
+        assert!(index.contains("kept.md") && index.contains("my own note"), "{index}");
+        // Nothing left to drop, and the file is not rewritten for nothing.
+        assert_eq!(store.prune_index().unwrap(), 0);
     }
 
     #[test]

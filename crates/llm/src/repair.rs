@@ -124,7 +124,12 @@ fn aliases_for(tool: &str) -> &'static [(&'static str, &'static [&'static str])]
         ],
         "git" => &[("path", DIR_ALIASES)],
         "run_shell" => &[("command", &["cmd", "CommandLine", "command_line", "shell_command", "script"])],
-        "web" => &[("url", &["uri", "link", "href", "Url"]), ("query", &["q", "search", "search_query", "Query"])],
+        "web" => &[
+            ("url", &["uri", "link", "href", "Url"]),
+            ("query", &["q", "search", "search_query", "Query"]),
+            ("body", &["data", "payload"]),
+        ],
+        // Kept for old calls replayed from a saved session.
         "http_request" => &[("url", &["uri", "link", "href", "Url"]), ("body", &["data", "payload"])],
         // Kept for old calls replayed from a saved session.
         "read_file" | "outline_file" | "view_image" | "patch_file" | "edit_file" => &[("path", PATH_ALIASES)],

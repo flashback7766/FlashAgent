@@ -1,5 +1,48 @@
 # Changelog
 
+## b760 — The web asks for its token, and four tools become two
+
+- **A search no longer barges into the bot wall.** The free DuckDuckGo endpoint
+  answered our bare `GET` with `202` and an "anomaly" page while a `POST`
+  carrying the `vqd` token from its own search page answered `200` with ten
+  results; the tool read neither, so a search failed and the message blamed
+  the network or the speed. It now reads the token and posts it, falls back to
+  the old request when there is no token, and says plainly when the wall is
+  in front of the network instead of promising that trying again will work.
+  The live tests under `crates/tools/tests/web_live.rs` still called
+  `web_search` and `web_fetch`, names that no longer exist, so they had been
+  failing silently whenever anyone ran them; they speak to `web` now.
+- **One tool per medium: `web` makes the API call too.** `http_request` is
+  gone: `web` with `action: request` takes `method`, `headers` and `body`.
+  A request that is not a `GET` or a `HEAD` is still a write for the
+  permission layer, and the address rules are the same ones.
+- **The room's journal lives in `telegram`.** `tg_journal` is gone:
+  `telegram` with `action: journal` keeps every filter (`minutes`, `last`,
+  `user`, `query`, `threads`). Two schemas for one bridge became one.
+- **Reads in one batch do not wait for each other.** When a model sends
+  several read-only calls in one message they run together; writes stay in
+  order, because two edits to one file and a permission card are not
+  independent. Each answer binds to its own row by call id, and a batch keeps
+  its prepared rows until their turn comes.
+- **The context bar counts what the server counted.** The server's number is
+  the size of the window, so a local estimate that overstates no longer lifts
+  the bar; the modal splits `Images` and `Read by the server`, and the
+  compaction card names the window before and after (`X → Y`), with the
+  summary's own cost on its own line.
+- **The memory menu keeps its index honest.** A link is understood in both
+  forms (`note.md` and `memory/note.md`), and dangling lines are pruned when
+  the menu opens rather than when someone notices.
+- **A thought ends when a call starts being written.** The block closes on
+  `ToolPreparing` and the next thought opens a new one, instead of hanging
+  over the call it is not about.
+- **Dead weight removed.** `Availability::Core` (always `true`, so it could
+  never say no), `Availability::Vision`, `Touches::Glob`,
+  `Preview::{Write,Edit,Patch}`, `AgentLoop::cancel`, `usage_counts`,
+  `set_context_window` and its `context_window`, `ColorTheme::next`,
+  `SamplingPreset::prev`, a second `base64_encode`, an unreachable "clean
+  working directory" branch, `bmp` as an image, and a `request` spelling in
+  the permission layer that nothing could send.
+
 ## b751 — The holes the audit left open
 
 - **Publishing to a tracker asks again.** `github` is declared as a read tool

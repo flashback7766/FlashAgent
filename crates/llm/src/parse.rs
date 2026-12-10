@@ -234,19 +234,19 @@ impl ChunkParser {
         self.thought.flush(events);
     }
 
-    pub fn feed(&mut self, payload: &str) -> Vec<LlmEvent> {
+    /// The decoder's whole frame path, kept for the tests: the production
+    /// reader hands parsed values to [`Self::feed_value`] through its own
+    /// stream, and only a test starts from a raw payload.
+    #[cfg(test)]
+    pub(crate) fn feed(&mut self, payload: &str) -> Vec<LlmEvent> {
         let mut events = Vec::new();
         if payload.trim() == "[DONE]" {
             self.end(&mut events);
         } else if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            // A readable frame means the answer went on after the unreadable
-            // one, which is a gateway's stray keepalive rather than a lost end.
-            self.lost = false;
             self.feed_value(v, &mut events);
         } else {
-            // Dropped for tolerance, which is what makes this necessary: the
-            // frame that said why the answer ended is among the ones that may
-            // be lost, so the end of the stream is no longer trustworthy.
+            // A frame that will not parse may be the one that said why the
+            // answer ended, so the end of the stream stops being trustworthy.
             self.lost = true;
         }
         events

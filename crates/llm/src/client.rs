@@ -586,13 +586,20 @@ fn user_agent() -> String {
 /// `opencode.ai` itself or a subdomain: the host whose Go routes refuse a
 /// request that carries no `x-opencode-session`.
 fn is_opencode_host(url: &str) -> bool {
-    let host = url
+    let authority = url
         .trim()
         .split_once("://")
         .map_or(url.trim(), |(_, rest)| rest)
         .split('/')
         .next()
-        .unwrap_or("")
+        .unwrap_or("");
+    // A port is not part of the name: `opencode.ai:443` is the same host, and
+    // reading it whole dropped the session header on every such endpoint.
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     host == "opencode.ai" || host.ends_with(".opencode.ai")
 }
@@ -791,6 +798,14 @@ impl crate::LlmBackend for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_does_not_hide_the_opencode_host() {
+        assert!(is_opencode_host("https://opencode.ai/inference/go/v1"));
+        assert!(is_opencode_host("https://opencode.ai:443/inference/go/v1"));
+        assert!(is_opencode_host("https://api.opencode.ai/v1"));
+        assert!(!is_opencode_host("https://notopencode.ai/v1"));
+    }
 
     fn client(model: &str) -> Client {
         Client::new(Endpoint::new(ApiProtocol::OpenAi, "http://localhost:1234/v1", None), model)

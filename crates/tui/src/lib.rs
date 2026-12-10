@@ -65,7 +65,6 @@ pub use startup::{StartupAction, TrustScreen, TrustScreenMode};
 pub use tasks_view::{TasksAction, TasksModal};
 pub use tips::{split_tip_at_word_boundary, TipAnimator};
 pub use wizard::{run_wizard, run_wizard_channel, SetupWizard};
-pub use ReasoningExpansion as VerboseMode;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseEvent};
 use flashagent_llm::{ChatMessage, ServerDiscovery};
@@ -76,6 +75,11 @@ use flashagent_llm::{ChatMessage, ServerDiscovery};
 pub struct CompactionResult {
     /// Tokens the window got back, in the unit the status line uses.
     pub saved: usize,
+    /// The window as the bar showed it when the summary started, and what is
+    /// left of it once the freed tokens are gone. The card's rule speaks in
+    /// these numbers: it is read against the bar, not against the bill.
+    pub window_before: usize,
+    pub window_after: usize,
     /// The summary as it was stored, with the card's headings.
     pub summary: String,
     /// The summarising call's prompt and answer, when the server reported them;
@@ -193,6 +197,9 @@ pub mod tool_views;
 /// One retained call, alone or inside an adjacent read/search group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallRecord {
+    /// The call's own id, so a finish finds the row it belongs to while other
+    /// calls of the same batch are still running.
+    pub id: String,
     pub name: String,
     pub args_json: String,
     pub result: Option<String>,
@@ -231,6 +238,10 @@ pub struct CompactionCard {
     /// summary but not the summarising call's bill.
     pub input_tokens: Option<usize>,
     pub output_tokens: Option<usize>,
+    /// The window before and after the summary; zero when the card came from
+    /// a session file, which stores no sizes.
+    pub window_before: usize,
+    pub window_after: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,18 +506,31 @@ fn render_compaction_card(card: &CompactionCard, width: usize, now_ms: u64) -> V
     // at the bottom while it is still being written would be claiming a result.
     if card.state != CompactionState::Started {
         out.push((LineKind::Compaction, String::new()));
-        let footer = match card.state {
-            CompactionState::Failed => crate::i18n::tr("Session compaction failed").to_string(),
-            _ => match (card.input_tokens, card.output_tokens) {
-                (Some(input), Some(output)) => crate::i18n::tr_fill(
-                    "Session compacted · {input} in · {output} out",
+        // The bill belongs to the calls that wrote the summary; the rule below
+        // belongs to the window. Side by side they read as one figure, which is
+        // how "298k in" ended up beside a bar showing 50k.
+        if card.state == CompactionState::Done {
+            if let (Some(input), Some(output)) = (card.input_tokens, card.output_tokens) {
+                let cost = crate::i18n::tr_fill(
+                    "summary cost {input} in · {output} out",
                     &[
                         ("input", &ContextUsage::format_tokens(input)),
                         ("output", &ContextUsage::format_tokens(output)),
                     ],
-                ),
-                _ => crate::i18n::tr("Session compacted").to_string(),
-            },
+                );
+                out.push((LineKind::Compaction, format!("  \x1b[38;2;135;130;125m{cost}\x1b[0m")));
+            }
+        }
+        let footer = match card.state {
+            CompactionState::Failed => crate::i18n::tr("Session compaction failed").to_string(),
+            _ if card.window_before > card.window_after => crate::i18n::tr_fill(
+                "Session compacted · {before} → {after}",
+                &[
+                    ("before", &ContextUsage::format_tokens(card.window_before)),
+                    ("after", &ContextUsage::format_tokens(card.window_after)),
+                ],
+            ),
+            _ => crate::i18n::tr("Session compacted").to_string(),
         };
         out.push((LineKind::Compaction, compaction_rule(&footer, width)));
     }
@@ -993,6 +1017,8 @@ impl ChatView {
             summary: String::new(),
             input_tokens: None,
             output_tokens: None,
+            window_before: 0,
+            window_after: 0,
         });
         self.lines.push(line);
         *self.settled_cache.lock() = SettledRenderCache::default();
@@ -1031,6 +1057,8 @@ impl ChatView {
             summary: result.summary.clone(),
             input_tokens: Some(result.input_tokens),
             output_tokens: Some(result.output_tokens),
+            window_before: result.window_before,
+            window_after: result.window_after,
         };
         self.settle_compaction_card(card, &result.summary);
     }
@@ -1045,6 +1073,8 @@ impl ChatView {
             summary: summary.to_string(),
             input_tokens,
             output_tokens,
+            window_before: 0,
+            window_after: 0,
         };
         self.settle_compaction_card(card, summary);
     }
@@ -1078,6 +1108,8 @@ impl ChatView {
             summary: reason.to_string(),
             input_tokens: None,
             output_tokens: None,
+            window_before: 0,
+            window_after: 0,
         };
         let text = format!("Session compaction failed · {reason}");
         self.settle_compaction_card(card, &text);
@@ -1167,9 +1199,9 @@ impl ChatView {
                     }
                 }
             }
-            LoopEvent::ToolStarted { id: _, name, args_json } => self.tool_started(name, args_json, None),
-            LoopEvent::ToolFinished { is_error, result, .. } => {
-                self.tool_finished(*is_error, result.as_deref())
+            LoopEvent::ToolStarted { id, name, args_json } => self.tool_started_id(id, name, args_json, None),
+            LoopEvent::ToolFinished { id, is_error, result, .. } => {
+                self.tool_finished_id(id, *is_error, result.as_deref())
             }
             LoopEvent::Usage(_) => {}
             // The summary is not something the gauge counts up again.
@@ -1191,6 +1223,14 @@ impl ChatView {
             }
             // Status line only, so the transcript does not gain a line per iteration.
             LoopEvent::ToolPreparing { index, name, args_delta } => {
+                // A call being written means the thought that led to it is over:
+                // the block takes its time and stops spinning while the
+                // arguments stream. Left open, the screen said "Thinking…"
+                // while the model was already naming tools.
+                let started = self.reasoning_start.take();
+                if let Some(i) = self.streaming_reasoning.take() {
+                    self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
+                }
                 let draft = self.drafts.entry(*index).or_default();
                 if !name.is_empty() {
                     draft.name = name.clone();
@@ -1375,6 +1415,7 @@ fn render_single_tool_body(call: &ToolCallRecord, waiting: bool) -> Vec<RenderLi
 
 fn synthetic_tool_call(line: &ChatLine) -> ToolCallRecord {
     ToolCallRecord {
+        id: String::new(),
         name: line.tool_name.clone().unwrap_or_default(),
         args_json: line.details.clone().unwrap_or_default(),
         result: line.tool_result.clone(),
@@ -2110,8 +2151,6 @@ impl ChatView {
 /// Kind and text.
 pub type RenderLine = (LineKind, String);
 
-pub const SPINNER: &[&str] = anim::SPINNER;
-
 /// The bar down the side of a prompt the user typed.
 ///
 /// Not the filled `▌`: that one is the caret on a line the model is writing this
@@ -2588,6 +2627,8 @@ mod tests {
         v.finish_compaction_card(&CompactionResult {
             archive: Vec::new(),
             saved: 10,
+            window_before: 100,
+            window_after: 90,
             summary: "## Objective\nship it".into(),
             input_tokens: 20,
             output_tokens: 5,
@@ -2638,6 +2679,8 @@ mod tests {
         v.finish_compaction_card(&CompactionResult {
             archive: Vec::new(),
             saved: 10,
+            window_before: 200,
+            window_after: 190,
             summary: "## Objective\nfinal".into(),
             input_tokens: 20,
             output_tokens: 5,
@@ -2732,6 +2775,71 @@ mod tests {
         let dump: String = v.render(100).iter().map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
         assert!(dump.contains("Thought"), "{dump}");
         assert!(!dump.contains("Thinking"), "{dump}");
+    }
+
+    #[test]
+    fn a_thought_ends_when_a_call_starts_being_written() {
+        // Seen: the model was already ripping a tool call's arguments and the
+        // block above still read "Thinking", so the screen lied about what it
+        // was doing. Preparing a call is the end of that thought.
+        let mut v = ChatView::default();
+        v.push_user("do it");
+        v.on_event(&LoopEvent::ReasoningDelta("Picking the tool. Hidden detail.".into()));
+        v.on_event(&LoopEvent::ToolPreparing {
+            index: 0,
+            name: "edit".into(),
+            args_delta: "{\"pa".into(),
+        });
+        assert!(v.streaming_reasoning.is_none(), "the thought is still marked as running");
+        // The next thought is its own block, not more words in a finished one.
+        v.on_event(&LoopEvent::ReasoningDelta("Now the rest.".into()));
+        let dump: String = v.render(100).iter().map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
+        assert!(dump.contains("Thought"), "{dump}");
+    }
+
+    #[test]
+    fn a_batch_keeps_its_prepared_rows_until_their_turn_comes() {
+        // Seen: five prepared edits, and the first one starting wiped the other
+        // four rows, so the batch looked like a single call.
+        let mut chat = ChatView::default();
+        chat.push_user("five edits");
+        for index in 0..3 {
+            chat.on_event(&LoopEvent::ToolPreparing {
+                index,
+                name: "edit".into(),
+                args_delta: format!(r#"{{"path":"f{index}.rs","edits":["#),
+            });
+        }
+        assert_eq!(chat.drafts.len(), 3);
+        chat.tool_started_id("a", "edit", r#"{"path":"f0.rs"}"#, None);
+        assert_eq!(chat.drafts.len(), 2, "the calls still waiting kept their rows");
+        let dump: String = chat.render(100).iter().map(|(_, row)| strip_ansi(row)).collect::<Vec<_>>().join("\n");
+        assert!(dump.contains("Preparing"), "the queue is not on screen: {dump}");
+    }
+
+    #[test]
+    fn two_calls_of_one_batch_finish_on_their_own_rows() {
+        // Seen: five calls started together, and every answer landed on the row
+        // that had opened last, so a batch looked like one call that kept
+        // changing its name.
+        let mut chat = ChatView::default();
+        chat.push_user("look at both");
+        chat.tool_started_id("a", "read", r#"{"path":"a.rs"}"#, None);
+        chat.tool_started_id("b", "read", r#"{"path":"b.rs"}"#, None);
+        // The second read comes back first, which is what a parallel batch does.
+        chat.tool_finished_id("b", false, Some("second answer"));
+        chat.tool_finished_id("a", true, Some("first failed"));
+        let rows: Vec<&ChatLine> = chat
+            .lines
+            .iter()
+            .filter(|line| matches!(line.kind, LineKind::Tool | LineKind::ToolError))
+            .collect();
+        assert_eq!(rows.len(), 2, "a batch gets one row per call");
+        let calls: Vec<&ToolCallRecord> = rows.iter().flat_map(|line| line.tool_calls.iter()).collect();
+        let failed = calls.iter().find(|call| call.result.as_deref() == Some("first failed")).expect("the failed call keeps its own row");
+        assert!(failed.is_error && !failed.is_running);
+        let answered = calls.iter().find(|call| call.result.as_deref() == Some("second answer")).expect("the answered call keeps its own row");
+        assert!(!answered.is_error && !answered.is_running);
     }
 
     #[test]
@@ -4298,16 +4406,26 @@ hm".into()));
             summary: summary_with_card_shape().into(),
             input_tokens: Some(90_000),
             output_tokens: Some(5_100),
+            window_before: 520_000,
+            window_after: 48_000,
         };
         let rows: Vec<String> = render_compaction_card(&card, 80, 0).into_iter().map(|(_, row)| row).collect();
         let text = rows.iter().map(|row| strip_ansi(row)).collect::<Vec<_>>().join("\n");
         assert!(text.contains(crate::i18n::tr("Session compaction started")), "{text}");
+        // The rule the reader checks against the bar, and the bill named as a
+        // bill: the two figures used to sit together as if they were one.
         let footer = format!(
-            "Session compacted · {} in · {} out",
+            "Session compacted · {} → {}",
+            ContextUsage::format_tokens(520_000),
+            ContextUsage::format_tokens(48_000)
+        );
+        assert!(text.contains(&footer), "{text}");
+        let cost = format!(
+            "summary cost {} in · {} out",
             ContextUsage::format_tokens(90_000),
             ContextUsage::format_tokens(5_100)
         );
-        assert!(text.contains(&footer), "{text}");
+        assert!(text.contains(&cost), "{text}");
         assert!(text.contains("Objective") && text.contains("Next Move"), "{text}");
         assert!(!text.contains('◊') && !text.contains('▸'), "the card's headings are not list marks: {text}");
         assert_eq!(rows.iter().filter(|row| strip_ansi(row).starts_with('─')).count(), 2, "{rows:?}");
@@ -4321,6 +4439,8 @@ hm".into()));
             summary: String::new(),
             input_tokens: None,
             output_tokens: None,
+            window_before: 0,
+            window_after: 0,
         };
         let rows: Vec<String> = render_compaction_card(&card, 80, 0).into_iter().map(|(_, row)| row).collect();
         let text = rows.iter().map(|row| strip_ansi(row)).collect::<Vec<_>>().join("\n");
@@ -4337,6 +4457,8 @@ hm".into()));
             summary: String::new(),
             input_tokens: None,
             output_tokens: None,
+            window_before: 0,
+            window_after: 0,
         };
         let status = |now| render_compaction_card(&card, 80, now).into_iter()
             .map(|(_, row)| strip_ansi(&row)).find(|row| row.contains("Writing a summary")).unwrap();
@@ -4361,6 +4483,8 @@ hm".into()));
             summary: String::new(),
             input_tokens: None,
             output_tokens: None,
+            window_before: 0,
+            window_after: 0,
         };
         let mut lit_first_letter = false;
         for now_ms in (0..2200).step_by(37) {
@@ -4392,6 +4516,8 @@ hm".into()));
             summary: summary_with_card_shape().into(),
             input_tokens: None,
             output_tokens: None,
+            window_before: 0,
+            window_after: 0,
         };
         let rows: Vec<String> = render_compaction_card(&card, 80, 0).into_iter().map(|(_, row)| row).collect();
         let text = rows.iter().map(|row| strip_ansi(row)).collect::<Vec<_>>().join("\n");
@@ -4407,6 +4533,8 @@ hm".into()));
             summary: "the conversation is unchanged".into(),
             input_tokens: None,
             output_tokens: None,
+            window_before: 0,
+            window_after: 0,
         };
         let rows: Vec<String> = render_compaction_card(&card, 80, 0).into_iter().map(|(_, row)| row).collect();
         let text = rows.iter().map(|row| strip_ansi(row)).collect::<Vec<_>>().join("\n");
@@ -4478,6 +4606,7 @@ mod bench_tmp {
     #[test]
     fn where_does_the_time_go() {
         let call = ToolCallRecord {
+            id: String::new(),
             name: "read_file".into(),
             args_json: r#"{"header":"Reading the file","path":"src/main.rs"}"#.into(),
             result: Some("fn main() {}".into()),

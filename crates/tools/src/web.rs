@@ -531,42 +531,89 @@ fn urlencoding_decode(input: &str) -> String {
 const FREE_ENDPOINTS: [&str; 2] =
     ["https://html.duckduckgo.com/html/", "https://lite.duckduckgo.com/lite/"];
 
+/// The gap between two free searches. The wall is not about speed — a single
+/// query after minutes of silence is challenged too — but a request every
+/// second is what the free endpoint asks people not to do.
+const FREE_SEARCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_200);
+static FREE_SEARCH_GATE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How long a request has to wait so that two free searches never leave at
+/// once. The caller keeps the slot it reserved, so parallel searches queue up
+/// instead of all waiting out the same interval.
+pub(crate) fn search_wait(last: Option<std::time::Instant>, now: std::time::Instant) -> std::time::Duration {
+    last.map(|at| FREE_SEARCH_INTERVAL.saturating_sub(now.saturating_duration_since(at)))
+        .unwrap_or_default()
+}
+
+async fn wait_for_the_search_window() {
+    let wait = {
+        let mut gate = FREE_SEARCH_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        let wait = search_wait(*gate, now);
+        *gate = Some(now + wait);
+        wait
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// No API key. A query that matches nothing says so. A page that is not a
 /// results page (rate limit, bot check, redesign) is an error, not an empty
 /// answer: the model can act on the first, not the second.
+///
+/// The wait between requests is what makes the retry real, and a challenge is
+/// retried once after it.
 pub async fn search_free(http: &reqwest::Client, query: &str, count: u32) -> Result<String, ToolError> {
     let mut trouble = String::new();
+    // The token first: without it the html endpoint answers every request with
+    // the bot wall, which is what made search fail however slowly it was asked.
+    wait_for_the_search_window().await;
+    let vqd = vqd_token(http, query).await;
     for endpoint in FREE_ENDPOINTS {
-        let body = match fetch_results_page(http, endpoint, query).await {
-            Ok(body) => body,
-            Err(e) => {
-                trouble = e.to_string();
-                continue;
+        // Two passes on the same endpoint: the second one is the retry the
+        // challenge page asks for, now that the wait above has happened.
+        for _attempt in 0..2 {
+            wait_for_the_search_window().await;
+            let body = match fetch_results_page(http, endpoint, query, vqd.as_deref()).await {
+                Ok(body) => body,
+                Err(e) => {
+                    // A network error is not a rate limit: the other endpoint
+                    // may answer, so do not spend the retry on this one.
+                    trouble = e.to_string();
+                    break;
+                }
+            };
+            let results = parse_duckduckgo_html(&body, count as usize);
+            if !results.is_empty() {
+                let mut out = String::new();
+                for (i, r) in results.iter().enumerate() {
+                    out.push_str(&format!("{}. {}\n{}\n{}\n\n", i + 1, r.title, r.url, r.snippet));
+                }
+                return Ok(out);
             }
-        };
-        let results = parse_duckduckgo_html(&body, count as usize);
-        if !results.is_empty() {
-            let mut out = String::new();
-            for (i, r) in results.iter().enumerate() {
-                out.push_str(&format!("{}. {}\n{}\n{}\n\n", i + 1, r.title, r.url, r.snippet));
+            if says_there_is_nothing(&body) {
+                return Ok("no results".into());
             }
-            return Ok(out);
+            trouble = describe_unusable_page(&body);
+            // The common case is a bot check, and it clears after a pause: one
+            // more try on this endpoint is what the message always claimed.
         }
-        if says_there_is_nothing(&body) {
-            return Ok("no results".into());
-        }
-        trouble = describe_unusable_page(&body);
     }
     Err(ToolError::Other(format!(
-        "search: DuckDuckGo did not return results ({trouble}). Trying again in a moment usually works; \
-         set BRAVE_API_KEY in the environment to search with a key instead."
+        "search: DuckDuckGo did not return results ({trouble}). The free endpoint puts a bot wall \
+         in front of some networks; set BRAVE_API_KEY in the environment to search with a key instead."
     )))
 }
 
-async fn fetch_results_page(http: &reqwest::Client, endpoint: &str, query: &str) -> Result<String, ToolError> {
-    let resp = http
-        .get(endpoint)
-        .query(&[("q", query)])
+async fn fetch_results_page(http: &reqwest::Client, endpoint: &str, query: &str, vqd: Option<&str>) -> Result<String, ToolError> {
+    let request = match vqd {
+        // The html endpoint answers a bare GET with a 202 and a bot wall; the
+        // same query as a POST with the token from the search page is served.
+        Some(token) => http.post(endpoint).form(&[("q", query), ("vqd", token)]),
+        None => http.get(endpoint).query(&[("q", query)]),
+    };
+    let resp = request
         .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
         .header("Accept", "text/html,application/xhtml+xml")
         .header("Accept-Language", "en-US,en;q=0.9")
@@ -579,6 +626,39 @@ async fn fetch_results_page(http: &reqwest::Client, endpoint: &str, query: &str)
         return Err(ToolError::Other(format!("HTTP {status}: {}", truncate_body(&body, 500))));
     }
     Ok(body)
+}
+
+/// The token DuckDuckGo puts in its search page for the next request. Without
+/// it the html endpoint only ever answers the bot wall, which is why a search
+/// failed no matter how slowly it was asked.
+pub(crate) fn find_vqd(html: &str) -> Option<String> {
+    for marker in ["vqd=\"", "vqd=", "vqd':"] {
+        if let Some(at) = html.find(marker) {
+            let rest = &html[at + marker.len()..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if token.len() >= 5 {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+async fn vqd_token(http: &reqwest::Client, query: &str) -> Option<String> {
+    let resp = http
+        .get("https://duckduckgo.com/")
+        .query(&[("q", query), ("ia", "web")])
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    find_vqd(&resp.text().await.ok()?)
 }
 
 fn says_there_is_nothing(body: &str) -> bool {
@@ -613,6 +693,28 @@ fn describe_unusable_page(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_search_token_is_read_in_the_shapes_duckduckgo_writes_it() {
+        // Seen from a real page: a quote around the token. The bare form and
+        // the script-object form are the same value in other builds.
+        assert_eq!(find_vqd(r#"<input vqd="4-1431730018501639665165126700113421" name="vqd">"#).as_deref(), Some("4-1431730018501639665165126700113421"));
+        assert_eq!(find_vqd("href=\"/html/?q=x&vqd=4-55555&ia=web\"").as_deref(), Some("4-55555"));
+        assert_eq!(find_vqd("no token here"), None);
+        assert_eq!(find_vqd("vqd="), None, "an empty token is not a token");
+    }
+
+    #[test]
+    fn two_searches_leave_at_least_one_gap_apart() {
+        // The bug this pins: ten searches in a row left as one burst, so
+        // DuckDuckGo challenged everything after the first.
+        let now = std::time::Instant::now();
+        assert!(search_wait(None, now).is_zero(), "the first search waits for nothing");
+        let just_now = now - std::time::Duration::from_millis(200);
+        assert_eq!(search_wait(Some(just_now), now), std::time::Duration::from_millis(1_000));
+        let long_ago = now - std::time::Duration::from_secs(5);
+        assert!(search_wait(Some(long_ago), now).is_zero(), "an idle search need not wait");
+    }
 
     #[tokio::test]
     async fn the_guarded_client_bypasses_an_implicit_proxy_and_uses_the_pinned_ip() {

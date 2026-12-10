@@ -87,7 +87,6 @@ impl Project {
             BuiltinTools::new(BuiltinToolsConfig {
                 cwd: dir.clone(),
                 web_enabled: Some(true),
-                context_window: Some(200_000),
                 home: Some(home),
                 chat_enabled: true,
                 tg_bridge: tg,
@@ -173,7 +172,6 @@ fn really_invoked() -> BTreeSet<String> {
         "env_info",
         "git",
         "web",
-        "http_request",
         "skill",
         "task",
         "memory",
@@ -181,7 +179,6 @@ fn really_invoked() -> BTreeSet<String> {
         "plan",
         "chat_reply",
         "telegram",
-        "tg_journal",
         "github",
         "agent",
     ]
@@ -868,8 +865,8 @@ async fn tg_journal_reads_through_the_bridge() {
     });
     let out = project
         .call(
-            "tg_journal",
-            serde_json::json!({"last": 40, "user": "@bublik", "query": "очередь"}),
+            "telegram",
+            serde_json::json!({"action": "journal", "last": 40, "user": "@bublik", "query": "очередь"}),
         )
         .await;
     assert!(out.contains("id:5 @bublik"), "{out}");
@@ -1221,12 +1218,11 @@ async fn a_tool_turned_off_in_settings_says_so_rather_than_running() {
     let tools = BuiltinTools::new(BuiltinToolsConfig {
         cwd: project.dir.clone(),
         web_enabled: Some(false),
-        context_window: Some(200_000),
         ..Default::default()
     })
     .unwrap();
 
-    for (name, args) in [("web", serde_json::json!({ "action": "fetch", "url": "https://example.com" })), ("http_request", serde_json::json!({ "url": "https://example.com" }))] {
+    for (name, args) in [("web", serde_json::json!({ "action": "fetch", "url": "https://example.com" })), ("web", serde_json::json!({ "action": "request", "url": "https://example.com" }))] {
         let out = tools
             .execute(&ToolCall {
                 id: "t".into(),
@@ -1427,8 +1423,9 @@ async fn an_http_request_reaches_a_named_local_address_with_headers_and_a_body()
     let project = Project::new();
     let out = project
         .call(
-            "http_request",
+            "web",
             serde_json::json!({
+                "action": "request",
                 "method": "POST",
                 "url": format!("http://{addr}/api"),
                 "headers": [{ "name": "X-FlashAgent-Test", "value": "yes" }],

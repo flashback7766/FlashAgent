@@ -410,20 +410,6 @@ impl SamplingPreset {
         }
     }
 
-    pub fn prev(self) -> Self {
-        match self {
-            Self::Coding => Self::Custom,
-            Self::MtpCoding => Self::Coding,
-            Self::Mtp => Self::MtpCoding,
-            Self::Chatting => Self::Mtp,
-            Self::MtpChatting => Self::Chatting,
-            Self::Precise => Self::MtpChatting,
-            Self::Gemma => Self::Precise,
-            Self::Custom => Self::Gemma,
-        }
-    }
-
-    /// (temp, top_p, top_k, repeat_penalty, presence_penalty, min_p)
     pub fn values(self) -> (f32, f32, u32, f32, f32, f32) {
         match self {
             Self::Coding => (0.60, 0.95, 20, 1.00, 0.00, 0.00),
@@ -700,11 +686,6 @@ impl ColorTheme {
         }
     }
 
-    pub fn next(self) -> Self {
-        let all = Self::all();
-        let i = all.iter().position(|t| *t == self).unwrap_or(0);
-        all[(i + 1) % all.len()]
-    }
 }
 
 /// A terminal-independent colour; config files use only `#RRGGBB` strings.
@@ -918,15 +899,6 @@ impl AppConfig {
         self.color_theme = palette.base;
         self.active_theme_palette = Some(name.clone());
         true
-    }
-
-    /// Settings cycles built-ins first, then the saved palettes in name order.
-    pub fn next_theme(&mut self) {
-        let names = ColorTheme::all().iter().map(|theme| theme.id())
-            .chain(self.theme_palettes.keys().map(String::as_str));
-        let next = names.skip_while(|name| *name != self.theme_name())
-            .nth(1).unwrap_or(ColorTheme::Dark.id()).to_string();
-        self.select_theme(&next);
     }
 
     /// The provider turns go to: the one `--url` gave this run, else the
@@ -2341,36 +2313,6 @@ mod tests {
             assert!(!cfg.select_theme(unknown));
             assert_eq!(cfg, before);
         }
-    }
-
-    #[test]
-    fn next_theme_cycles_builtins_then_custom_palettes_in_btree_order() {
-        let mut cfg = custom_theme_config();
-        for _ in 0..2 {
-            for name in ["dark", "midnight", "high_contrast", "monochrome", "ansi16", "light", "Zoo", "amber_2"] {
-                assert_eq!(cfg.theme_name(), name);
-                if let Some(palette) = cfg.active_palette() {
-                    assert_eq!(cfg.color_theme, palette.base);
-                } else {
-                    assert_eq!(cfg.active_theme_palette, None);
-                }
-                cfg.next_theme();
-            }
-        }
-        assert_eq!(cfg.theme_name(), "dark");
-        let mut builtin_only = AppConfig::default();
-        for &theme in ColorTheme::all() {
-            assert_eq!(builtin_only.color_theme, theme);
-            builtin_only.next_theme();
-            assert_eq!(builtin_only.color_theme, theme.next());
-            assert_eq!(builtin_only.active_theme_palette, None);
-        }
-        cfg.active_theme_palette = Some("removed".into());
-        cfg.color_theme = ColorTheme::Ansi16;
-        assert_eq!(cfg.theme_name(), "ansi16");
-        cfg.next_theme();
-        assert_eq!(cfg.theme_name(), "light");
-        assert_eq!(cfg.active_theme_palette, None);
     }
 
     #[test]

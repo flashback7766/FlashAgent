@@ -134,7 +134,7 @@ impl DiscoveredModel {
     /// the gauge and the compaction are about what a request may carry.
     pub fn context_display(&self) -> Option<String> {
         let len = self.prompt_budget()?;
-        Some(format!("{} ctx", token_count_label(len).replace('K', "k")))
+        Some(format!("{} ctx", token_count_label(len)))
     }
 
     /// E.g. `Gemini 3 Flash · 128k ctx · tools · thinking: on [off,on]`.

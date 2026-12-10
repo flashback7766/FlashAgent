@@ -65,7 +65,7 @@ impl ContextModal {
         lines.push((LineKind::System, pad_row("")));
         lines.push((LineKind::System, pad_row(&format!("\x1b[1;38;2;232;227;218m{}\x1b[0m", crate::i18n::tr("By component")))));
 
-        let items = [
+        let mut items = vec![
             (crate::i18n::tr("System prompt"), self.usage.system_tokens),
             (crate::i18n::tr("Memory and project"), self.usage.memory_tokens),
             (crate::i18n::tr("Tool definitions"), self.usage.tools_tokens),
@@ -74,6 +74,16 @@ impl ContextModal {
             (crate::i18n::tr("Reasoning content"), self.usage.reasoning_tokens),
             (crate::i18n::tr("Tool outputs"), self.usage.tool_output_tokens),
         ];
+        if self.usage.image_tokens > 0 {
+            items.push((crate::i18n::tr("Images"), self.usage.image_tokens));
+        }
+        // The parts have to add up to the total above them: what the server
+        // read beyond anything the app can count (a proxy's own prompt, the
+        // chat template) used to make the column silently short.
+        let unseen = used.saturating_sub(self.usage.local_used());
+        if unseen > 0 {
+            items.push((crate::i18n::tr("Read by the server"), unseen));
+        }
 
         // Label, count and share take 45 columns; the bar gets what is left, up to 16.
         let bar_w = inner_w.saturating_sub(2 + 45).min(16);
@@ -121,6 +131,32 @@ mod tests {
         assert!(joined.contains("Total window:"));
         assert!(joined.contains("System prompt"));
         assert!(crate::strip_ansi(&joined).contains("Esc close"));
+    }
+
+    #[test]
+    fn the_components_add_up_to_the_total_the_box_names() {
+        // The column used to be short by whatever the server read and the app
+        // could not see, and pictures were missing from it entirely.
+        let mut usage = ContextUsage::new(1_000_000);
+        usage.system_tokens = 1_000;
+        usage.user_tokens = 4_952;
+        usage.image_tokens = 2_048;
+        usage.server_seen = Some(300_000);
+        usage.server_baseline = Some(8_000);
+        let modal = ContextModal::new(usage.clone());
+        let text = modal.render(80).iter().map(|l| crate::strip_ansi(&l.1)).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Images"), "{text}");
+        assert!(text.contains("Read by the server"), "{text}");
+        assert_eq!(usage.total_used(), 300_000, "the server's count is the floor");
+        assert!(text.contains("292000"), "the unseen share is named with its size: {text}");
+
+        // A purely local count leaves no share to explain.
+        let mut local = ContextUsage::new(1_000_000);
+        local.system_tokens = 1_000;
+        local.user_tokens = 4_000;
+        let text = ContextModal::new(local).render(80).iter()
+            .map(|l| crate::strip_ansi(&l.1)).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains("Read by the server"), "{text}");
     }
 
     #[test]

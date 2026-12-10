@@ -1248,16 +1248,14 @@ impl App {
     pub(crate) fn tools_command(&mut self, cx: &LoopCtx<'_>) {
         use flashagent_tui::tools_view::{ToolRow, ToolsView};
         let off = cx.perm.disabled_tools();
-        let core = true;
         let web = self.config.web_tools;
-        let vision = cx.tools_arc.vision_supported();
         let rows: Vec<ToolRow> = flashagent_core::registry::TOOLS
             .iter()
             .map(|def| ToolRow {
                 name: def.name.to_string(),
                 description: first_sentence(def.description),
                 on: !off.iter().any(|n| n == def.name),
-                available: flashagent_core::registry::offered(def, core, vision, web, true, false),
+                available: flashagent_core::registry::offered(def, web, true, false),
             })
             .collect();
         self.open_overlay(Overlay::Tools(ToolsView::new(rows)));

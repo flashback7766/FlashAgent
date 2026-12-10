@@ -72,7 +72,12 @@ fn host_of(url: &str) -> String {
 
 fn origin_of(url: &str) -> String {
     let scheme = url.split_once("://").map_or("https", |(scheme, _)| scheme);
-    format!("{scheme}://{}", host_of(url))
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // The port stays and the credentials go: a gateway on :3000 answers on
+    // :3000, and `user:pw@` is not part of its address.
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("{scheme}://{host_port}")
 }
 
 fn is_local(host: &str) -> bool {
@@ -278,6 +283,13 @@ fn limits_day(at: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gateway_is_asked_on_its_own_port_and_without_credentials() {
+        assert_eq!(origin_of("http://gw:3000/v1"), "http://gw:3000");
+        assert_eq!(origin_of("https://api.example.com/v1"), "https://api.example.com");
+        assert_eq!(origin_of("https://user:pw@API.Example.com:8443/v1"), "https://API.Example.com:8443");
+    }
 
     #[test]
     fn a_balance_is_read_the_way_deepseek_writes_it() {

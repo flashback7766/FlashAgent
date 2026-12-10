@@ -8,6 +8,8 @@
 
 use serde::Deserialize;
 
+use flashagent_core::base64_encode;
+
 use super::{de_opt_i64, parse_args, ToolError};
 
 /// The connection a serve is built with when the environment names a repo.
@@ -797,20 +799,6 @@ impl GitHub {
         let text = resp.text().await.unwrap_or_default();
         Ok(text.chars().take(6000).collect::<String>())
     }
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
-    }
-    out
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, ToolError> {

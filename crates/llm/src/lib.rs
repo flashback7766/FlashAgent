@@ -23,14 +23,13 @@ mod text_tools;
 pub use client::{Client, EventStream};
 pub use encoding::base64_encode;
 pub use protocol::{ApiProtocol, Endpoint};
-pub use parse::{is_complete_json, ChunkParser, SseDecoder, TextToolScanner, ScannerEvent};
+pub use parse::{is_complete_json, TextToolScanner, ScannerEvent};
 pub use repair::{effective_args, repair_json};
-pub use thinking::{DiscoveredModel, ModelLimits, ServerDiscovery, TaskComplexity, ThinkingProfile, ThinkingProtocol};
+pub use thinking::{DiscoveredModel, ModelLimits, ServerDiscovery, ThinkingProfile, ThinkingProtocol};
 pub use tokenizer::{
-    count_tokens, load_measurements, measurement_of, measurements, measurements_path, note_measured, save_measurements,
-    set_measurement, Measurement,
+    count_tokens, load_measurements, measurement_of, measurements_path, note_measured, save_measurements,
 };
-pub use types::{ChatMessage, CompletionMeasurement, FinishReason, LlmError, LlmEvent, MtpStats, Role, ThinkingEffort, ToolCall, ToolSpec, TurnOptions, Usage, estimate_tokens};
+pub use types::{ChatMessage, CompletionMeasurement, FinishReason, LlmError, LlmEvent, MtpStats, Role, ThinkingEffort, ToolCall, ToolSpec, TurnOptions, Usage};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;

@@ -376,10 +376,18 @@ impl App {
     ) {
         // The compaction task outlives the screen it was started from: a result
         // for a session that is no longer open is not this conversation's.
+        let window_after = card.as_ref().map(|card| card.window_after).filter(|after| *after > 0);
         if !self.apply_compaction_result(session, cx.session_id, history, card, cx.cwd_display) {
             return;
         }
         update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
+        // The card named the window it left behind, and the bar stands on that
+        // number until the server reports again: the rule under the summary and
+        // the gauge then say the same thing instead of almost the same thing.
+        if let Some(after) = window_after {
+            self.context_usage.server_seen = Some(after);
+            self.context_usage.server_baseline = Some(self.context_usage.local_used());
+        }
         // Whatever was typed while compaction ran goes out now (whether the
         // summary was saved or not) as steering if a turn is under way, or a
         // fresh turn otherwise.
@@ -487,7 +495,6 @@ impl App {
                 self.current_context = new_ctx_disp;
                 self.context_usage.total_capacity = new_ctx_len;
                 cx.tools_arc.set_prompt_tokens(self.prompt_tokens);
-                cx.tools_arc.set_context_window(Some(new_ctx_len));
                 cx.source.set_model(&self.current_model);
                 // The schemas are counted for this model, not for whatever was
                 // in use when the window was first read.
@@ -599,10 +606,10 @@ impl App {
         // The real diff is taken now, while the file still is what the call
         // expects: once the edit lands, its old_string is gone and the change
         // cannot be worked out from the files afterwards.
-        if let LoopEvent::ToolStarted { name, args_json, .. } = e {
+        if let LoopEvent::ToolStarted { id, name, args_json, .. } = e {
             let call = flashagent_llm::ToolCall { id: String::new(), name: name.clone(), args_json: args_json.clone() };
             let diff = flashagent_core::WritePreview::write_preview(cx.tools_arc.as_ref(), &call);
-            self.chat.tool_started(name, args_json, diff);
+            self.chat.tool_started_id(id, name, args_json, diff);
         } else {
             self.chat.on_event(e);
         }
@@ -1432,7 +1439,8 @@ mod tests {
                 original
             }));
             app.mid_turn_report = Some(Arc::new(std::sync::Mutex::new(kept.then(|| CompactionResult {
-                saved: 0, summary: "kept summary".into(), input_tokens: 26_000, output_tokens: 300,
+                saved: 0, window_before: 0, window_after: 0,
+                summary: "kept summary".into(), input_tokens: 26_000, output_tokens: 300,
                 archive: vec![ChatMessage::assistant("answer")],
             }))));
 

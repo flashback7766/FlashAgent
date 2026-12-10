@@ -285,7 +285,7 @@ mod tg_costs {
             .collect();
         let (kept, dropped) = fit_builtin(measured.into_iter(), allowance);
         println!("kept {} dropped {}", kept.len(), dropped.len());
-        for hand in ["telegram", "tg_journal", "github"] {
+        for hand in ["telegram", "github"] {
             assert!(kept.contains(&hand), "{hand} was dropped by the budget");
         }
     }
