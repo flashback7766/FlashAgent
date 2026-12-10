@@ -1,5 +1,14 @@
 # Changelog
 
+## b763 — The rules test looks at the rules
+
+- **A standing-permissions test failed on a word it never meant to read.**
+  After removing the `read` rule it asserted that the whole screen did not
+  contain `read`, and the rotating tip under the panel can say "keeps what it
+  already did" — `already` contains it. The check looks at the panel's own
+  rows now. Nothing in the app changed; b762's build failed on this test on
+  Windows, and its release job could not get a macOS runner at all.
+
 ## b762 — The build with its files
 
 - **b761 could not build anywhere but the machine it was cut on.** Its feature

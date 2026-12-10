@@ -4260,7 +4260,17 @@ fn the_standing_permissions_are_listed_and_can_be_taken_back() {
     term.send("d");
     std::thread::sleep(Duration::from_millis(300));
     let screen = term.screen();
-    assert!(!screen.contains("read"), "the rule is still in the list:\n{screen}");
+    // The panel's own rows, not the whole screen: the rotating tip under it can
+    // carry "already", and a bare `contains("read")` failed on that word alone.
+    let panel: Vec<&str> = screen
+        .lines()
+        .skip_while(|line| !line.contains("Standing permissions"))
+        .take_while(|line| !line.contains("Esc close"))
+        .collect();
+    assert!(
+        !panel.iter().any(|line| line.split_whitespace().last() == Some("read")),
+        "the rule is still in the list:\n{screen}"
+    );
     assert!(screen.contains("npm test"), "and the other rules went with it:\n{screen}");
 
     // And it is gone from the config as well, so the next run does not have
