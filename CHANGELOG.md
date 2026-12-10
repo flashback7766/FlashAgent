@@ -1,5 +1,19 @@
 # Changelog
 
+## b768 — The chat answer is the text, not a report about it
+
+- **`chat_reply`'s own result is not an answer.** A small model that had
+  nothing to say wrote "Ответил." as the reply text, and the room read a bot
+  reporting on itself. The Telegram prompt now says that the answer is the text
+  written inside `chat_reply`, addressed to the person, and that a turn with
+  nothing to say makes no call and ends. The bot has the matching guard: the
+  final text is checked for these stubs before it reaches a slot, the same way
+  a `chat_reply` already was.
+- **macOS clippy is advisory.** Its runners are not handed out often enough to
+  hold a release; the same strict check runs in its own workflow, and the job
+  cancelled for lack of a runner no longer fails CI (a cancelled job is not
+  something `continue-on-error` forgives).
+
 ## b767 — The session lock builds where there is no /proc
 
 - **b766 did not build off Linux.** The lock's liveness check bound the pid on
