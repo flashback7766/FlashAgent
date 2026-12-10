@@ -1,0 +1,32 @@
+name: macOS Clippy (advisory)
+
+# The same check CI runs on Linux and Windows, on the platform whose runners are
+# the ones that go missing. It is advisory on purpose: a job cancelled for lack
+# of a runner is not a finding about the code, and it used to hold every release
+# for fifteen minutes before failing it on the queue.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  clippy-macos:
+    name: Clippy (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Strict Clippy verification
+        run: cargo clippy --workspace --all-targets -- -D warnings
