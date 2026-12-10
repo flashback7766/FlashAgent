@@ -1,5 +1,15 @@
 # Changelog
 
+## b762 — The build with its files
+
+- **b761 could not build anywhere but the machine it was cut on.** Its feature
+  commit added `crates/tools/src/builtin_skills.rs` and the skill files under
+  `crates/tools/assets/skills/`, and the commit was made with `git add -u`,
+  which stages only files git already knows. The module declaration went in,
+  the module did not, and every CI job stopped at `file not found for module
+  builtin_skills`. This build is that release with the files committed; nothing
+  behaves differently from what b761 promised.
+
 ## b761 — Skills that ship in the binary, and a prefill line that knows when the answer began
 
 - **`/grill-me` works on a fresh install.** The skill and the `grilling` one
