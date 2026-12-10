@@ -15,7 +15,7 @@
 
 </div>
 
-> **Status:** Stable v1.0.0 · Beta b764. Small changes roll out on the beta first and ride into the next stable release.
+> **Status:** Stable v1.0.0 · Beta b765. Small changes roll out on the beta first and ride into the next stable release.
 
 ## Quick start
 
