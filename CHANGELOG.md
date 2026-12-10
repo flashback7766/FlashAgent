@@ -1,5 +1,62 @@
 # Changelog
 
+## b750 — A copy that holds, a search that answers, a call you can watch
+
+- **A mouse selection reaches the clipboard and stays there.** On a Wayland
+  session the app wrote the X11 selection through XWayland: the selection
+  belongs to the connection that set it, and the one-shot `Clipboard` object
+  was dropped the moment it reported success, which took the data with it. The
+  screen said "Copied N characters" and the next paste found nothing. `wl-copy`,
+  `xclip` and `xsel` come first now (they fork a server that keeps serving),
+  arboard's object is kept for the life of the process, and OSC 52 stays the
+  last try. The helper also stops inheriting this process's stdout: a wl-copy
+  daemon holding it hung whatever read the output.
+- **`search` answers instead of walking a whole home directory.** The walk
+  collected every file in the tree before reading the first one, so a search
+  started in `~` (1.35 million files, 452 GB) pegged every core and looked
+  like a hang. It streams now, one chunk of sixteen files at a time, stops at
+  the hit cap, and has an eight-second budget that says so in the answer.
+  A vendored `.venv` and the usual caches are walked past. Measured here: a
+  common pattern answers in 2.5 s over that whole home directory.
+- **`search` hears the `path` it is given.** Content mode parsed the path and
+  then searched the entire tree, so a search asked for inside a folder could
+  answer from files the model never meant. The subtree is the search root now,
+  and the schema says so.
+- **A written prompt survives the command typed over it.** `Ctrl+G` parks the
+  prompt in one slot and brings it back, which is what `/compact` needs: the
+  text waits while the command runs, and the same key swaps the two.
+- **A finished subagent no longer paints over the answer.** Its card was
+  written in the middle of the streamed answer: the card closed the stream, the
+  rest of the answer continued below it, and a second row repeated the card's
+  own words. The card now waits for the next quiet moment, exactly where a
+  background task's line waits, and the repeated row is gone. The same rule
+  covers a message between children and a review line.
+- **A message between agents can be read.** Its card was built with the text
+  and the preview and then drawn as a bare header, because the renderer knew
+  two card kinds and not this one: the body was unreachable by any click.
+- **What the model is writing is on screen.** A tool call's arguments stream in
+  piece by piece, and a long edit takes seconds. The transcript now keeps a
+  live row until the call is whole: "Preparing edit · crates/tui/src/main.rs",
+  "Preparing command · cargo test", with the path, command or pattern read out
+  of the half-written JSON as it arrives. A child's row says the same.
+- **The prompt cache is warmed with the tools the turn will send.** The turn
+  sorts its tool list by name for a stable prefix; the warm-up sent registry
+  order, warmed a prefix the turn never sends, and the cache missed every time.
+  One order for both.
+- **Releases can be published again.** CI ran a pytest job against `bot/`,
+  which lives on one machine and is not in the repository, so every release
+  run failed its gate and published no binaries at all. That job is gone.
+- **The last text field shortcut is the documented one.** In a free-text
+  answer `Ctrl+K` silently deleted to the end of the line, while the command
+  palette also claimed the key and `/help` advertised `Alt+K` for the job.
+  `Ctrl+K` belongs to the palette now, and `Alt+K` cuts the line.
+- **Smaller, found by the same audit.** Prompt history is created private
+  (0600) instead of world-readable. `effort.json` is written whole or not at
+  all. A `handoff` or `steps` question honours `timeout_secs` instead of
+  waiting for ever in a room with nobody at the keyboard. A poisoned lock can
+  no longer switch a disabled tool back on. The audio helpers get a deadline,
+  are killed when the turn is cancelled, and stop writing into the terminal.
+
 ## b735 — The tracker and the code behind it (tgbot phase 4)
 
 - **The github tool is whole (D1/D13).** Beyond search/read/file/comment it
