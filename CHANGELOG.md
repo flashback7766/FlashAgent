@@ -1,5 +1,17 @@
 # Changelog
 
+## b766 — One window per session file
+
+- **Two windows on one session no longer eat each other's turns.** `--continue`
+  in a second terminal resumed the same session id, so both wrote
+  `sessions/<id>.json` and the later save took the other window's turns away —
+  and the file could look deleted when the two were open at once. Resuming now
+  claims the session with a lock beside the file (the process id in it); a
+  second window finds the claim held by a live process and continues as a new
+  session, saying so. A lock left by a process that is gone is taken over
+  rather than shutting the session out forever, and a name that is not a
+  session id is never claimed.
+
 ## b765 — A save stops throwing the other window's settings away
 
 - **Two instances no longer overwrite each other's config.** Every process held

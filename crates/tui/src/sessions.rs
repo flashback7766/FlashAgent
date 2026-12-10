@@ -202,6 +202,72 @@ pub(crate) fn session_path(session_id: &str) -> Option<std::path::PathBuf> {
     Some(sessions_dir()?.join(format!("{session_id}.json")))
 }
 
+/// One window per session file.
+///
+/// Two windows resuming the same session used to write their own copies over
+/// each other's, so one of them lost the turn it had just taken. The second
+/// window is given a fresh id instead of sharing the file.
+pub(crate) struct SessionClaim {
+    path: std::path::PathBuf,
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// `None` when another live process holds the session.
+pub(crate) fn claim_session(session_id: &str) -> Option<SessionClaim> {
+    claim_session_in(&sessions_dir()?, session_id)
+}
+
+fn claim_session_in(dir: &std::path::Path, session_id: &str) -> Option<SessionClaim> {
+    if !is_session_id(session_id) {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("{session_id}.lock"));
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", std::process::id());
+                return Some(SessionClaim { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if holder_is_alive(&path) {
+                    return None;
+                }
+                // A lock left by a process that is gone: the next window takes
+                // the session rather than being shut out of it forever.
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn holder_is_alive(path: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let Ok(pid) = text.trim().parse::<u32>() else { return false };
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // No /proc to ask: a lock we cannot check is honoured for a day, which
+        // outlives any session, and then treated as stale.
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(86_400))
+    }
+}
+
 
 /// `turn_in_flight` says the history ends in the middle of a turn, which is
 /// recorded in the file so a reader can tell a finished answer from half of one.
@@ -1435,6 +1501,33 @@ mod session_tests {
         assert_eq!(history[1].images.len(), 1);
         let rendered = chat.render(100);
         assert!(rendered.iter().any(|(kind, text)| *kind == LineKind::User && text.contains("[image]")));
+    }
+
+    #[test]
+    fn a_session_held_by_a_live_process_cannot_be_claimed_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = super::claim_session_in(dir.path(), "s_two_windows").expect("the first window takes it");
+        assert!(super::claim_session_in(dir.path(), "s_two_windows").is_none(), "the second window shared the file");
+        drop(first);
+        assert!(
+            super::claim_session_in(dir.path(), "s_two_windows").is_some(),
+            "the session stayed locked after the window closed"
+        );
+    }
+
+    #[test]
+    fn a_lock_left_by_a_dead_process_does_not_shut_the_session_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s_dead.lock");
+        // A pid that cannot be running: no such process on any machine.
+        std::fs::write(&path, "4294967295\n").unwrap();
+        assert!(super::claim_session_in(dir.path(), "s_dead").is_some(), "a dead lock outlived its process");
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_session_id_is_never_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::claim_session_in(dir.path(), "../escape").is_none());
     }
 }
 

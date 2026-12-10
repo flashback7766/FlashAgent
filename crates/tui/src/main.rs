@@ -2116,10 +2116,24 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     }
     // The unreadable file keeps its name: saving over it would destroy what may
     // still be recoverable by hand.
+    let mut _session_claim = None;
     if let Some(id) = resume_session_id.as_deref() {
         let memory_block = app.memory_block.clone();
         if app.resume_at_start(id, &memory_block, w.perm) {
             app.tell_of_lost_tasks(&w.tools_arc.shells().tasks());
+            // A second window on the same file would take the first one's
+            // turns away from it: this one continues as a new session.
+            match claim_session(id) {
+                Some(claim) => _session_claim = Some(claim),
+                None => {
+                    session_id = new_session_id();
+                    w.source.set_session_id(&session_id);
+                    open_snapshots(w.perm, &session_id, &w.cwd);
+                    app.notice(tr(
+                        "This session is open in another window \u{b7} this one continues as a new session",
+                    ));
+                }
+            }
         } else {
             session_id = new_session_id();
             w.source.set_session_id(&session_id);

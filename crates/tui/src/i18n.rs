@@ -506,6 +506,10 @@ static RU: &[(&str, &str)] = &[
         "FlashAgent {version} is up to date \u{b7} this is a beta build and the stable channel carries only stable releases: /channel switches",
         "FlashAgent {version} уже свежий \u{b7} это бета-сборка, а стабильный канал несёт только стабильные релизы: /channel переключает",
     ),
+    (
+        "This session is open in another window \u{b7} this one continues as a new session",
+        "Эта сессия открыта в другом окне \u{b7} эта продолжается как новая",
+    ),
     ("Copied {n} characters", "Скопировано знаков: {n}"),
     ("the conversation is unchanged", "разговор не изменился"),
     ("verifying the checksum\u{2026}", "проверяем контрольную сумму\u{2026}"),
