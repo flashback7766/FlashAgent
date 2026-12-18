@@ -1,5 +1,32 @@
 # Changelog
 
+## b780 — Dual-model orchestrator, parallel tools, plan tool fixes, and Omarchy/ARM64 packaging
+
+- **Virtual dual-model orchestrator.** Configure presets pairing a stronger
+  Planner model with a faster Executor model (`isolated` or `inline` context
+  modes with 75% window guards, automatic escalation on errors/refusals/vision
+  turns/mid-turn steering, per-role compaction, `/goal` handoff caps, and
+  honest outage handling). Manage presets in Settings, switch via
+  `/orchestrator`, `/provider`, `/model`, or CLI (`--orchestrator`,
+  `--model orchestrator:<name>`, `-p`), inspect both context windows in
+  `/context`, and track costs by role and model in `/usage`. Sessions persist
+  orchestrator state, with full Russian localization.
+- **Custom subagent profiles.** Customize built-in subagents or create new ones
+  with per-profile model routing (inherit, planner, executor, or a specific
+  provider/model) in Settings and at runtime.
+- **Parallel tool execution.** Read-only calls and disjoint write operations now
+  run concurrently in bounded waves (up to 8 in flight) with out-of-order
+  completion tracking while preserving approval and Safe Mode boundaries.
+- **`plan` tool fixes.** Fixed schema and argument parsing, added
+  case-insensitive, `#N`, and unambiguous substring step matching, and tightened
+  stateful step validation.
+- **Omarchy / Arch & ARM64 AppImage.** Fixed `.pkg.tar.zst` archives with
+  normalized permissions, `root:root` ownership via `bsdtar`, `.MTREE`
+  metadata, `conflicts = flashagent`, and `aarch64` in `PKGBUILD`. `install.sh`
+  now writes `PATH` to `~/.config/uwsm/env` for Omarchy/Hyprland graphical
+  sessions and warns if another `flashagent` binary shadows the installed one.
+  CI now builds `FlashAgent-<ver>-aarch64.AppImage` alongside `x86_64`.
+
 ## b771 — Fix Windows and macOS Clippy checks for the ARM64 beta release
 
 - **Cross-platform builds.** Fixed an `unused_mut` warning on Windows in the
