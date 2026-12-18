@@ -420,14 +420,42 @@ fi
 
 echo "✔ Successfully installed ${INSTALLED_VERSION} to ${TARGET}"
 
-# 5. PATH. Nothing to do when the folder is already on it; otherwise every
-# detected shell gets a line.
+EXISTING_CMD="$(command -v flashagent 2>/dev/null || true)"
+if [ -n "${EXISTING_CMD}" ] && [ "${EXISTING_CMD}" != "${TARGET}" ]; then
+  echo "Warning: '${EXISTING_CMD}' appears before '${TARGET}' on PATH and will take precedence."
+fi
+
+# 5. PATH. Ensure UWSM graphical environments (Omarchy / Hyprland) see INSTALL_DIR
+# when ~/.config/uwsm exists, and update shell startup files when not on PATH.
+LINE_TO_ADD="export PATH=\"${INSTALL_DIR}:\$PATH\""
+UWSM_ADDED=0
+if [ -d "${HOME}/.config/uwsm" ]; then
+  UWSM_ENV="${HOME}/.config/uwsm/env"
+  UWSM_HAS_DIR=0
+  if [ -f "${UWSM_ENV}" ]; then
+    if grep -qF "${INSTALL_DIR}" "${UWSM_ENV}" || { [ "${INSTALL_DIR}" = "${HOME}/.local/bin" ] && grep -qE '(\$HOME|\$\{HOME\}|~)/\.local/bin' "${UWSM_ENV}"; }; then
+      UWSM_HAS_DIR=1
+    fi
+  fi
+  if [ "${UWSM_HAS_DIR}" -eq 0 ]; then
+    if [ -f "${UWSM_ENV}" ]; then
+      printf "\n# FlashAgent\n%s\n" "${LINE_TO_ADD}" >> "${UWSM_ENV}"
+    else
+      printf "# FlashAgent\n%s\n" "${LINE_TO_ADD}" > "${UWSM_ENV}"
+    fi
+    UWSM_ADDED=1
+  fi
+fi
+
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ON_PATH=1 ;;
   *) ON_PATH=0 ;;
 esac
 
 if [ "${ON_PATH}" -eq 1 ]; then
+  if [ "${UWSM_ADDED}" -eq 1 ]; then
+    echo "✔ Added ${INSTALL_DIR} to PATH in: uwsm/env (for graphical sessions)"
+  fi
   echo "✔ ${INSTALL_DIR} is already on your PATH."
   echo ""
   echo "Run 'flashagent' to launch!"
@@ -435,6 +463,9 @@ if [ "${ON_PATH}" -eq 1 ]; then
 fi
 
 UPDATED_SHELLS=""
+if [ "${UWSM_ADDED}" -eq 1 ]; then
+  UPDATED_SHELLS="${UPDATED_SHELLS} uwsm/env"
+fi
 
 # 1. Fish shell support
 if command -v fish >/dev/null 2>&1; then
@@ -453,7 +484,6 @@ if command -v fish >/dev/null 2>&1; then
 fi
 
 # 2. POSIX / Bash / Zsh shells
-LINE_TO_ADD="export PATH=\"${INSTALL_DIR}:\$PATH\""
 for RC_FILE in "${HOME}/.bashrc" "${HOME}/.bash_profile" "${HOME}/.zshrc" "${HOME}/.zprofile" "${HOME}/.profile"; do
   if [ -f "${RC_FILE}" ]; then
     if ! grep -qF "${INSTALL_DIR}" "${RC_FILE}"; then

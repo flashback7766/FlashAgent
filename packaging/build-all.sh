@@ -53,7 +53,7 @@ if command -v makepkg >/dev/null 2>&1; then
     mv "${ROOT_DIR}/packaging/arch/"*.pkg.tar.zst "${DIST_DIR}/"
     rm -rf "${ROOT_DIR}/packaging/arch/pkg" "${ROOT_DIR}/packaging/arch/src"
 else
-    # Built with tar and zstd: the CI runner is Ubuntu, without makepkg
+    # Built with bsdtar/tar and zstd: the CI runner is Ubuntu, without makepkg
     ARCH_DIR="/tmp/flashagent-arch-build"
     rm -rf "${ARCH_DIR}"
     mkdir -p "${ARCH_DIR}/usr/bin" "${ARCH_DIR}/usr/share/applications" "${ARCH_DIR}/usr/share/icons/hicolor/256x256/apps" "${ARCH_DIR}/usr/share/licenses/flashagent-bin"
@@ -61,8 +61,10 @@ else
     cp "${ROOT_DIR}/packaging/desktop/flashagent.desktop" "${ARCH_DIR}/usr/share/applications/"
     cp "${ROOT_DIR}/packaging/desktop/flashagent.png" "${ARCH_DIR}/usr/share/icons/hicolor/256x256/apps/"
     cp "${ROOT_DIR}/LICENSE" "${ARCH_DIR}/usr/share/licenses/flashagent-bin/LICENSE"
-    
-    FILE_SIZE=$(stat -c%s "${BINARY}")
+    chmod -R u=rwX,go=rX "${ARCH_DIR}"
+    chmod 755 "${ARCH_DIR}/usr/bin/flashagent"
+
+    INSTALLED_SIZE=$(du -sb "${ARCH_DIR}/usr" | awk '{print $1}')
     cat << EOF > "${ARCH_DIR}/.PKGINFO"
 pkgname = flashagent-bin
 pkgbase = flashagent-bin
@@ -71,14 +73,29 @@ pkgdesc = Fast, local-first autonomous AI coding agent in pure Rust
 url = https://github.com/flashback7766/FlashAgent
 builddate = $(date +%s)
 packager = FlashAgent CI <https://github.com/flashback7766/FlashAgent>
-size = ${FILE_SIZE}
+size = ${INSTALLED_SIZE}
 arch = x86_64
 license = MIT
 provides = flashagent
+conflicts = flashagent
 depend = gcc-libs
 depend = glibc
 EOF
-    tar --zstd -cf "${DIST_DIR}/flashagent-bin-${ARCH_VER}-1-x86_64.pkg.tar.zst" -C "${ARCH_DIR}" .PKGINFO usr
+    chmod 644 "${ARCH_DIR}/.PKGINFO"
+    if command -v bsdtar >/dev/null 2>&1; then
+        LANG=C bsdtar -czf "${ARCH_DIR}/.MTREE" \
+            --format=mtree \
+            --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+            --uid 0 --gid 0 --uname root --gname root \
+            -C "${ARCH_DIR}" .PKGINFO usr
+        bsdtar -cf - --uid 0 --gid 0 --uname root --gname root \
+            -C "${ARCH_DIR}" .PKGINFO .MTREE usr \
+            | zstd -q -T0 -o "${DIST_DIR}/flashagent-bin-${ARCH_VER}-1-x86_64.pkg.tar.zst"
+    else
+        tar --owner=0 --group=0 --numeric-owner --zstd \
+            -cf "${DIST_DIR}/flashagent-bin-${ARCH_VER}-1-x86_64.pkg.tar.zst" \
+            -C "${ARCH_DIR}" .PKGINFO usr
+    fi
     rm -rf "${ARCH_DIR}"
 fi
 

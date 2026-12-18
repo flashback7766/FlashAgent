@@ -36,7 +36,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y librsvg2-bin zstd libfuse2
+          sudo apt-get install -y librsvg2-bin zstd libfuse2 libarchive-tools
 
       - name: Download appimagetool
         run: |
@@ -135,7 +135,7 @@ jobs:
           retention-days: 3
 
   build-linux-arm64:
-    name: Build Linux ARM64 (Static musl — proot-distro, chroot, SBC)
+    name: Build Linux ARM64 (Static musl, Arch/Omarchy, AppImage)
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
@@ -149,10 +149,15 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install musl C toolchain
+      - name: Install musl C toolchain and packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools zstd
+          sudo apt-get install -y musl-tools zstd libfuse2 libarchive-tools
+
+      - name: Download appimagetool (aarch64)
+        run: |
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-aarch64.AppImage -O /tmp/appimagetool
+          chmod +x /tmp/appimagetool
 
       - name: Build static Linux ARM64 binary
         env:
@@ -168,7 +173,7 @@ jobs:
           BIN="target/aarch64-unknown-linux-musl/release/flashagent"
           strip "${BIN}" || true
           file "${BIN}"
-          # Static musl binary runs across glibc and musl distros (proot-distro, Alpine, Debian, Arch).
+          # Static musl binary runs across glibc and musl distros (Omarchy, proot-distro, Alpine, Debian, Arch).
           if ldd "${BIN}" 2>&1 | grep -q '=>'; then
             echo "::error::${BIN} unexpectedly links shared libraries"
             ldd "${BIN}"
@@ -178,7 +183,8 @@ jobs:
           mkdir -p dist
           tar -czf "dist/flashagent-${TAG}-linux-aarch64.tar.gz" -C target/aarch64-unknown-linux-musl/release flashagent
           cp "dist/flashagent-${TAG}-linux-aarch64.tar.gz" "dist/flashagent-${TAG}-aarch64-unknown-linux-musl.tar.gz"
-          # Arch Linux ARM (.pkg.tar.zst)
+
+          # Arch Linux / Omarchy ARM (.pkg.tar.zst)
           RAW_VER="${TAG#v}"
           ARCH_VER="${RAW_VER//[-+]/_}"
           ARCH_DIR="/tmp/flashagent-arch-arm64"
@@ -188,7 +194,9 @@ jobs:
           cp packaging/desktop/flashagent.desktop "${ARCH_DIR}/usr/share/applications/"
           cp packaging/desktop/flashagent.png "${ARCH_DIR}/usr/share/icons/hicolor/256x256/apps/"
           cp LICENSE "${ARCH_DIR}/usr/share/licenses/flashagent-bin/LICENSE"
-          FILE_SIZE=$(stat -c%s "${BIN}")
+          chmod -R u=rwX,go=rX "${ARCH_DIR}"
+          chmod 755 "${ARCH_DIR}/usr/bin/flashagent"
+          INSTALLED_SIZE=$(du -sb "${ARCH_DIR}/usr" | awk '{print $1}')
           cat << EOF > "${ARCH_DIR}/.PKGINFO"
           pkgname = flashagent-bin
           pkgbase = flashagent-bin
@@ -197,13 +205,41 @@ jobs:
           url = https://github.com/flashback7766/FlashAgent
           builddate = $(date +%s)
           packager = FlashAgent CI <https://github.com/flashback7766/FlashAgent>
-          size = ${FILE_SIZE}
+          size = ${INSTALLED_SIZE}
           arch = aarch64
           license = MIT
           provides = flashagent
+          conflicts = flashagent
           EOF
-          tar --zstd -cf "dist/flashagent-bin-${ARCH_VER}-1-aarch64.pkg.tar.zst" -C "${ARCH_DIR}" .PKGINFO usr
+          chmod 644 "${ARCH_DIR}/.PKGINFO"
+          LANG=C bsdtar -czf "${ARCH_DIR}/.MTREE" \
+            --format=mtree \
+            --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+            --uid 0 --gid 0 --uname root --gname root \
+            -C "${ARCH_DIR}" .PKGINFO usr
+          bsdtar -cf - --uid 0 --gid 0 --uname root --gname root \
+            -C "${ARCH_DIR}" .PKGINFO .MTREE usr \
+            | zstd -q -T0 -o "dist/flashagent-bin-${ARCH_VER}-1-aarch64.pkg.tar.zst"
           rm -rf "${ARCH_DIR}"
+
+          # Linux ARM64 AppImage
+          APPDIR="/tmp/flashagent-arm64.AppDir"
+          rm -rf "${APPDIR}"
+          mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/applications" "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
+          cp packaging/appimage/AppRun "${APPDIR}/AppRun"
+          chmod +x "${APPDIR}/AppRun"
+          cp "${BIN}" "${APPDIR}/usr/bin/flashagent"
+          chmod 755 "${APPDIR}/usr/bin/flashagent"
+          cp packaging/desktop/flashagent.desktop "${APPDIR}/"
+          cp packaging/desktop/flashagent.png "${APPDIR}/"
+          cp packaging/desktop/flashagent.png "${APPDIR}/.DirIcon"
+          (ARCH=aarch64 /tmp/appimagetool --appimage-extract-and-run "${APPDIR}" "dist/FlashAgent-${TAG}-aarch64.AppImage" || ARCH=aarch64 /tmp/appimagetool "${APPDIR}" "dist/FlashAgent-${TAG}-aarch64.AppImage")
+          chmod +x "dist/FlashAgent-${TAG}-aarch64.AppImage"
+          if [ ! -f "dist/FlashAgent-${TAG}-aarch64.AppImage" ]; then
+            echo "::error::appimagetool ran but dist/FlashAgent-${TAG}-aarch64.AppImage does not exist."
+            exit 1
+          fi
+          rm -rf "${APPDIR}"
 
       - name: Upload Linux ARM64 Artifacts
         uses: actions/upload-artifact@v7
@@ -329,9 +365,9 @@ jobs:
           - **Already installed**: \`flashagent --update\` (downloads are verified against \`SHA256SUMS\`)
 
           ### Packages
-          - Arch Linux: \`flashagent-bin-${VERSION}-1-x86_64.pkg.tar.zst\` · ARM64: \`flashagent-bin-${VERSION}-1-aarch64.pkg.tar.zst\`
+          - Arch Linux / Omarchy: \`flashagent-bin-${VERSION}-1-x86_64.pkg.tar.zst\` · ARM64: \`flashagent-bin-${VERSION}-1-aarch64.pkg.tar.zst\`
           - Debian / Ubuntu: \`flashagent_${VERSION}-1_amd64.deb\`
-          - AppImage: \`FlashAgent-${VERSION}-x86_64.AppImage\`
+          - AppImage: \`FlashAgent-${VERSION}-x86_64.AppImage\` · ARM64: \`FlashAgent-${VERSION}-aarch64.AppImage\`
           - Void Linux: \`flashagent-${VERSION}-void-linux-x86_64.tar.gz\`
           - Generic Linux (x86_64): \`flashagent-${VERSION}-linux-x86_64.tar.gz\`
           - Linux ARM64 (static musl — Arch ARM, proot-distro, chroot, SBC): \`flashagent-${VERSION}-linux-aarch64.tar.gz\`
