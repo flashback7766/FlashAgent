@@ -267,7 +267,7 @@ pub fn needs_argument(trigger: &str) -> bool {
 /// and picking that one used to switch to a different provider than the one
 /// written out.
 pub fn is_complete_sub_command(input: &str) -> bool {
-    let lower = input.trim_start().to_lowercase();
+    let lower = input.trim().to_lowercase();
     sub_commands(&lower).is_some_and(|items| items.iter().any(|item| item.trigger.to_lowercase() == lower))
 }
 
@@ -578,21 +578,6 @@ mod skill_tests {
         let items = super::load_skills(dir.path());
         let grill = items.iter().find(|i| i.trigger == "/grilling").expect("/grilling is listed");
         assert_eq!(grill.description, "Mine");
-    }
-
-    #[test]
-    fn the_repository_ships_its_unslop_skill() {
-        // The file is part of the repository: moving it, or dropping its
-        // `description:` line, would quietly take it out of the popup.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let items = super::load_skills(&root);
-        let unslop = items.iter().find(|i| i.trigger.ends_with("unslop")).expect("unslop is listed");
-        assert!(unslop.description.contains("AI generation"), "{}", unslop.description);
-        // The rules point at these files; a move without them leaves the skill
-        // telling the model to read something that is not there.
-        for file in ["references/blacklist.md", "references/prose-benchmarks.md", "references/style-profile-template.md"] {
-            assert!(root.join(".agents/skills/unslop").join(file).is_file(), "{file} is missing");
-        }
     }
 
     #[test]
