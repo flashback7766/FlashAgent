@@ -552,7 +552,7 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
         };
         let w2: usize = card_w.saturating_sub(w1 + 3);
 
-        let ver_shown = fit_version(&ver_disp, w1.saturating_sub(16));
+        let ver_shown = fit_version(&ver_disp, w1.saturating_sub(17));
         let t_left_vis = format!(">_ FlashAgent {ver_shown}");
         let d1 = w1.saturating_sub(t_left_vis.chars().count() + 3);
         let t_left_colored = format!("{M3_PRI_B}>_ FlashAgent{RESET} {M3_LGT}{ver_shown}{RESET}");
@@ -679,7 +679,7 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
     } else {
         // Narrow or short screens (< 56 cols or < 18 rows).
         let inner_w = width.saturating_sub(2).min(74);
-        let ver_shown = fit_version(&ver_disp, inner_w.saturating_sub(16));
+        let ver_shown = fit_version(&ver_disp, inner_w.saturating_sub(17));
         let t_left_vis = format!(">_ FlashAgent {ver_shown}");
         let d1 = inner_w.saturating_sub(t_left_vis.chars().count() + 3);
         let t_left_colored = format!("{M3_PRI_B}>_ FlashAgent{RESET} {M3_LGT}{ver_shown}{RESET}");
@@ -722,7 +722,8 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
         lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{}{M3_BRD}│{RESET}", center_cell(&cwd_meta, inner_w))));
 
         if shape.quick_commands {
-            let div_cmd = format!("{M3_BRD}├─{RESET} {M3_LGT_B}{}{RESET} {M3_BRD}{}┤{RESET}", crate::i18n::tr("Quick Commands"), "─".repeat(inner_w.saturating_sub(17)));
+            let q_title = crate::i18n::tr("Quick Commands");
+    let div_cmd = format!("{M3_BRD}├─{RESET} {M3_LGT_B}{q_title}{RESET} {M3_BRD}{}┤{RESET}", "─".repeat(inner_w.saturating_sub(visible_width(q_title) + 3)));
             lines.push((LineKind::System, div_cmd));
             let goal_row = lines.len();
             let goal_cell = pad_cell(&format!(" {M3_PRI_B}/goal <task>{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("for autonomy")), inner_w);

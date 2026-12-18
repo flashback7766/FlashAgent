@@ -35,19 +35,20 @@ pub async fn fetch(endpoint: &Endpoint) -> LimitsOutcome {
     if is_local(&host) {
         return LimitsOutcome::Unsupported("this server runs on your machine; there is no account to ask");
     }
+    let is_domain = |domain: &str| host == domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'));
     let task = async {
-        if host.ends_with("deepseek.com") {
+        if is_domain("deepseek.com") {
             return deepseek(endpoint).await;
         }
-        if host.ends_with("openrouter.ai") {
+        if is_domain("openrouter.ai") {
             return openrouter(endpoint).await;
         }
-        if host.ends_with("opencode.ai") {
+        if is_domain("opencode.ai") {
             return LimitsOutcome::Unsupported(
                 "the plan counts a per-turn allowance, not an account balance: it is shown in Session",
             );
         }
-        if host.ends_with("openai.com") || host.ends_with("anthropic.com") || host.ends_with("googleapis.com") {
+        if is_domain("openai.com") || is_domain("anthropic.com") || is_domain("googleapis.com") {
             return LimitsOutcome::Unsupported("this API does not expose an account balance to a normal key");
         }
         // A gateway may be a new-api/one-api deployment: those publish the

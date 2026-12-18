@@ -324,8 +324,15 @@ fn find_actual_string(text: &str, needle: &str) -> Option<(String, Vec<String>)>
 /// silently changes what the code means, worse than refusing the edit.
 fn match_lines(text: &str, needle: &str, loose: bool) -> Option<(String, Vec<String>)> {
     let line_of = |s: &str| if loose { normalize_line_loose(s) } else { normalize_line(s) };
-    let indent_of = |s: &str| s.len() - s.trim_start().len();
-    let indents_of = |s: &str| s[..indent_of(s)].to_string();
+    let indents_of = |s: &str| {
+        let body = s.trim_end_matches(['\r', '\n']);
+        if body.trim().is_empty() {
+            None
+        } else {
+            let n = body.len() - body.trim_start().len();
+            Some(body[..n].to_string())
+        }
+    };
 
     let needle_lines: Vec<String> = needle.lines().map(line_of).collect();
     if needle_lines.is_empty() {
@@ -365,7 +372,7 @@ fn match_lines(text: &str, needle: &str, loose: bool) -> Option<(String, Vec<Str
                 span_str
             };
             let indents = if loose {
-                (0..k).map(|j| text_line_spans[i + j].3.clone()).collect()
+                (0..k).filter_map(|j| text_line_spans[i + j].3.clone()).collect()
             } else {
                 Vec::new()
             };
@@ -1021,7 +1028,7 @@ pub(crate) fn glob_files(cwd: &Path, pattern: &str) -> Result<String, ToolError>
     let full = if absolute {
         pattern.to_string()
     } else {
-        format!("{}/{pattern}", cwd.display())
+        format!("{}/{pattern}", glob::Pattern::escape(&cwd.display().to_string()))
     };
     let paths = glob::glob(&full).map_err(|e| ToolError::Other(format!("bad pattern: {e}")))?;
     let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
@@ -1091,13 +1098,22 @@ struct Walk {
 
 impl Walk {
     fn new(root: &Path) -> Self {
+        if std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_file()) {
+            return Walk { levels: vec![(vec![(root.to_path_buf(), false)], 0)], stopped: false };
+        }
         Walk { levels: vec![(Self::entries(root), 0)], stopped: false }
     }
 
     fn entries(dir: &Path) -> Vec<(PathBuf, bool)> {
         let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
-        let mut entries: Vec<(PathBuf, bool)> =
-            read.flatten().filter_map(|entry| Some((entry.path(), entry.file_type().ok()?.is_dir()))).collect();
+        let mut entries: Vec<(PathBuf, bool)> = read
+            .flatten()
+            .filter_map(|entry| {
+                // Only regular files and real dirs: symlinks, FIFOs and sockets are skipped.
+                let ft = entry.file_type().ok()?;
+                (ft.is_dir() || ft.is_file()).then(|| (entry.path(), ft.is_dir()))
+            })
+            .collect();
         entries.sort();
         entries
     }

@@ -5,6 +5,14 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_tmp_path(parent: &Path, name: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()))
+}
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -51,12 +59,18 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = {
         use std::os::unix::fs::OpenOptionsExt;
         let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true).mode(0o600);
+        o.write(true).create(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
         o
     };
     #[cfg(not(unix))]
     let mut options = std::fs::OpenOptions::new();
     let mut f = options.write(true).create(true).truncate(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `mode(0o600)` only applies on creation; tighten existing files too.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     f.write_all(bytes)?;
     f.sync_all()
 }
@@ -65,29 +79,47 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// place, so a crash or a full disk leaves the previous file instead of half
 /// of the new one. An existing file keeps its mode.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    let wrote = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
+    let tmp = next_tmp_path(parent, name);
+    write_atomic_via(path, parent, &tmp, bytes, false)
+}
+
+fn write_atomic_via(path: &Path, parent: &Path, tmp: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if private {
+            options.mode(0o600);
+        }
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let wrote = options
+        .open(tmp)
         .and_then(|mut f| {
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
             f.write_all(bytes)?;
             f.sync_all()
         })
         .and_then(|()| {
-            // A rename makes a new file; without this an executable bit or a
-            // deliberately private note would be lost on every save.
-            if let Ok(meta) = std::fs::metadata(path) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            if !private {
+                // A rename makes a new file; without this an executable bit or a
+                // deliberately private note would be lost on every save.
+                if let Ok(meta) = std::fs::metadata(path) {
+                    let _ = std::fs::set_permissions(tmp, meta.permissions());
+                }
             }
-            std::fs::rename(&tmp, path)
+            std::fs::rename(tmp, path)
         });
     if let Err(e) = wrote {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
         return Err(e);
     }
     sync_dir(parent);
@@ -109,42 +141,10 @@ fn sync_dir(_dir: &Path) {}
 /// hold what the user told the model about themselves; it is not for every
 /// account on the machine to read.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    #[cfg(unix)]
-    let mut options = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true).mode(0o600);
-        o
-    };
-    #[cfg(not(unix))]
-    let mut options = std::fs::OpenOptions::new();
-    let wrote = options
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_all()
-        })
-        .and_then(|()| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            std::fs::rename(&tmp, path)
-        });
-    if let Err(e) = wrote {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    sync_dir(parent);
-    Ok(())
+    let tmp = next_tmp_path(parent, name);
+    write_atomic_via(path, parent, &tmp, bytes, true)
 }
 
 #[cfg(test)]
@@ -191,10 +191,10 @@ mod tests {
         std::fs::write(&path, "the text that was already there").unwrap();
         // A directory where the temporary file would go makes the write fail,
         // as a full disk or a read-only folder would.
-        let blocker = dir.path().join(format!(".MEMORY.md.{}.tmp", std::process::id()));
+        let blocker = dir.path().join(".MEMORY.md.blocker.tmp");
         std::fs::create_dir(&blocker).unwrap();
 
-        assert!(write_atomic(&path, b"the new text").is_err());
+        assert!(write_atomic_via(&path, dir.path(), &blocker, b"the new text", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the text that was already there");
     }
 

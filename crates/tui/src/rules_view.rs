@@ -159,6 +159,9 @@ impl RulesView {
         // Title, what the list is, a blank, then the rows.
         const FIRST_ROW_LINE: usize = 3;
         let Some(in_window) = line.checked_sub(FIRST_ROW_LINE) else { return false };
+        if in_window >= self.height.max(1) {
+            return false;
+        }
         let idx = in_window + self.scroll;
         if idx >= self.rows.len() || idx == self.selected {
             return false;

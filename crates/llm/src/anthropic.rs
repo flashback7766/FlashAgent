@@ -326,9 +326,8 @@ fn auth(key: Option<&str>, bearer: bool) -> HeaderMap {
     headers
 }
 
-pub(crate) fn headers(client: &Client) -> HeaderMap {
-    let mark = key_mark(client.api_key().as_deref());
-    let mut headers = auth(client.api_key().as_deref(), learned(&client.base_url(), mark));
+fn headers_with(client: &Client, bearer: bool) -> HeaderMap {
+    let mut headers = auth(client.api_key().as_deref(), bearer);
     if let Some(session) = client.opencode_session_header() {
         headers.insert("x-opencode-session", session);
     }
@@ -336,6 +335,11 @@ pub(crate) fn headers(client: &Client) -> HeaderMap {
         headers.insert(reqwest::header::USER_AGENT, ua);
     }
     headers
+}
+
+pub(crate) fn headers(client: &Client) -> HeaderMap {
+    let mark = key_mark(client.api_key().as_deref());
+    headers_with(client, learned(&client.base_url(), mark))
 }
 
 pub(crate) async fn stream(
@@ -1106,7 +1110,7 @@ async fn models_page(client: &Client, base: &str, url: &str) -> Option<Value> {
     if is_official(base) || learned(base, key_mark(client.api_key().as_deref())) {
         return None;
     }
-    let page = client.get_json(url, &auth(client.api_key().as_deref(), true), timeout).await?;
+    let page = client.get_json(url, &headers_with(client, true), timeout).await?;
     BEARER.lock().insert((base.to_string(), key_mark(client.api_key().as_deref())));
     Some(page)
 }

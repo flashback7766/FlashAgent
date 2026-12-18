@@ -1184,7 +1184,7 @@ fn append_approval_card(tail: &mut Vec<RenderLine>, gate: &TuiGate, st: &FrameSt
         "write_file" if new_file => tr("Create this file?").to_string(),
         "edit" | "edit_file" | "patch_file" | "write_file" if several_files => tr("Change these files?").to_string(),
         "edit" | "edit_file" | "patch_file" | "write_file" => tr("Change this file?").to_string(),
-        tool => tr_fill("Allow {tool}?", &[("tool", tool)]),
+        tool => tr_fill("Allow {tool}?", &[("tool", &card_safe(tool))]),
     };
     let title = format!(" \x1b[1;38;2;225;175;95m{question}\x1b[0m ");
     let dash_w = inner_w.saturating_sub(visible_width(&title) + 1);
@@ -1219,7 +1219,7 @@ fn append_approval_card(tail: &mut Vec<RenderLine>, gate: &TuiGate, st: &FrameSt
             } else {
                 String::new()
             };
-            (flashagent_tui::i18n::tr("target:"), format!("{}{extra}", flashagent_tui::relative_to_cwd(first_path)))
+            (flashagent_tui::i18n::tr("target:"), format!("{}{extra}", flashagent_tui::relative_to_cwd(&card_safe(first_path))))
         } else if args.as_object().is_some_and(|o| !o.is_empty()) {
             (flashagent_tui::i18n::tr("args:"), card_safe(&args.to_string()))
         } else {
@@ -1893,11 +1893,13 @@ impl Renderer {
     // target first.
     if matches!(card_key, CardKey::Approval | CardKey::Question | CardKey::Channel) {
         const HEAD: usize = 2;
-        const END: usize = 6;
-        let card_rows = tail.len() - paint_start;
-        if card_rows > height && card_rows > HEAD + END {
+        const CARD_END: usize = 3;
+        let card_len = card_lines.len();
+        let card_end = paint_start + card_len;
+        let bottom_rows = tail.len() - paint_start;
+        if bottom_rows > height && card_len > HEAD + CARD_END {
             let from = paint_start + HEAD;
-            let to = (from + card_rows - height + 1).min(tail.len() - END);
+            let to = (from + bottom_rows - height + 1).min(card_end - CARD_END);
             if to > from + 1 {
                 let hidden = to - from;
                 let note = format!(

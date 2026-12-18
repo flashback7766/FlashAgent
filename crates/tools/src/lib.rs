@@ -781,7 +781,7 @@ impl WritePreview for BuiltinTools {
     }
 
     fn prepare(&self, call: &ToolCall) -> Option<Box<dyn flashagent_core::loop_::PreparedWrite>> {
-        if call.name != "edit" {
+        if call.name != "edit" || self.tool_disabled("edit") {
             return None;
         }
         let args: EditToolArgs = parse_args(&call.args_json, &call.name).ok()?;
@@ -813,7 +813,7 @@ impl WritePreview for BuiltinTools {
 #[async_trait]
 impl ToolExec for BuiltinTools {
     async fn execute(&self, call: &ToolCall) -> ToolOutput {
-        if self.tool_disabled(&call.name) {
+        if self.tool_disabled(flashagent_core::registry::canonical_name(&call.name)) {
             return ToolOutput {
                 content: format!(
                     "the tool '{}' is switched off in this session · the user turned it off, so do not call it",
@@ -925,7 +925,7 @@ impl SearchToolArgs {
                 // A path is where the pattern is looked for, the way it is for a
                 // content search: without it, "*.rs" meant the whole tree.
                 let scoped = match self.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-                    Some(path) => format!("{}/{pattern}", path.trim_end_matches('/')),
+                    Some(path) => format!("{}/{pattern}", glob::Pattern::escape(path.trim_end_matches('/'))),
                     None => pattern,
                 };
                 tools.off_runtime(move |cwd| fs_tools::glob_files(cwd, &scoped)).await?

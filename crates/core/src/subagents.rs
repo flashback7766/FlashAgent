@@ -561,8 +561,15 @@ impl SubagentHost {
 
     /// Refused, with the reason, once `max_live` children are running.
     pub fn spawn(&self, spec: SubagentSpec) -> Result<SubagentHandle, SpawnRefused> {
-        if self.live() >= self.max_live {
-            return Err(SpawnRefused { running: self.live(), max_live: self.max_live });
+        let mut cur = self.live.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_live {
+                return Err(SpawnRefused { running: cur, max_live: self.max_live });
+            }
+            match self.live.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
         Ok(self.spawn_now(spec))
     }
@@ -578,7 +585,6 @@ impl SubagentHost {
         // test run. A child that has no wall clock of its own gets the default,
         // so "500 steps" cannot mean 500 arbitrarily long steps.
         let timeout = child_timeout(timeout);
-        live.fetch_add(1, Ordering::Relaxed);
 
         let events = self.events.clone();
         let event_id = id.clone();
@@ -593,6 +599,9 @@ impl SubagentHost {
 
         let guard_id = handle_id.clone();
         let guard_handles = handles.clone();
+        // Hold the handles lock across spawn+insert so a fast-exiting child
+        // cannot drop its HandleGuard before its AbortHandle is inserted.
+        let map = handles.lock().ok();
         let task = tokio::spawn(async move {
             let _handle = HandleGuard { id: guard_id, handles: guard_handles };
             // Decrements even when the task is aborted mid-run, and takes the
@@ -719,7 +728,7 @@ impl SubagentHost {
             SubagentResult { answer, done }
         });
 
-        if let Ok(mut map) = handles.lock() {
+        if let Some(mut map) = map {
             map.insert(handle_id.clone(), task.abort_handle());
         }
         SubagentHandle { id: handle_id, task }

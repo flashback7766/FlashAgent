@@ -430,15 +430,22 @@ impl ChunkParser {
                 // A reply that was not streamed has a message instead of a delta.
                 let key = if choice.get("delta").is_some() { "delta" } else { "message" };
                 if let Some(delta) = choice.get_mut(key) {
+                    let prev_len = self.raw_text.len();
                     if let Some(text) = delta.get("content").and_then(Value::as_str) {
                         self.raw_text.push_str(text);
                     }
-                    if delta.get("tool_calls").is_some_and(|calls| !calls.is_null())
-                        || delta.get("function_call").is_some_and(|call| !call.is_null())
-                        || ["reasoning", "reasoning_content", "reasoning_details"].iter().any(|key| delta.get(*key).is_some_and(|v| !v.is_null()))
-                        || self.raw_text.contains(THOUGHT_OPEN)
-                    {
-                        self.unsafe_measurement = true;
+                    if !self.unsafe_measurement {
+                        let mut scan_from = prev_len.saturating_sub(THOUGHT_OPEN.len().saturating_sub(1));
+                        while scan_from > 0 && !self.raw_text.is_char_boundary(scan_from) {
+                            scan_from -= 1;
+                        }
+                        if delta.get("tool_calls").is_some_and(|calls| !calls.is_null())
+                            || delta.get("function_call").is_some_and(|call| !call.is_null())
+                            || ["reasoning", "reasoning_content", "reasoning_details"].iter().any(|key| delta.get(*key).is_some_and(|v| !v.is_null()))
+                            || self.raw_text[scan_from..].contains(THOUGHT_OPEN)
+                        {
+                            self.unsafe_measurement = true;
+                        }
                     }
                     self.delta(delta, events);
                 }
@@ -556,8 +563,10 @@ impl ChunkParser {
                 None => 0,
                 Some(last) => {
                     let same_id = fresh_id.is_some() && self.tool_ids[last] == fresh_id;
+                    let distinct_id = fresh_id.is_some()
+                        && self.tool_ids[last].as_deref().is_some_and(|prev| !prev.is_empty() && Some(prev) != fresh_id.as_deref());
                     let settled = if self.tool_args[last].trim().is_empty() {
-                        fresh_name.as_deref() != self.tool_names[last].as_deref()
+                        distinct_id || fresh_name.as_deref() != self.tool_names[last].as_deref()
                     } else {
                         is_whole_json(&self.tool_args[last])
                     };
@@ -906,10 +915,12 @@ impl TextToolScanner {
             let trimmed = rest.trim_start_matches([' ', '\t']);
             let at = start + (rest.len() - trimmed.len());
             if (trimmed.strip_prefix('{').is_some_and(is_tool_call_start)
-                || trimmed.strip_prefix('[').is_some_and(is_tool_call_start))
+                || trimmed.strip_prefix('[').is_some_and(|after| {
+                    is_tool_call_start(after) || after.trim_start().strip_prefix('{').is_some_and(is_tool_call_start)
+                }))
                 && !self.in_fence_at(at)
             {
-                return Some(at);
+                return Some(start);
             }
         }
         None
@@ -961,10 +972,10 @@ impl TextToolScanner {
             .filter(|_| !self.mid_line)
             .chain(self.buf.match_indices('\n').map(|(p, _)| p + 1));
         for start in line_starts {
-            if start >= self.buf.len() || self.in_fence_at(start) {
+            if start >= self.buf.len() {
                 continue;
             }
-            if could_become_call(&self.buf[start..]) {
+            if could_become_call(&self.buf[start..]) && !self.in_fence_at(start) {
                 hold = hold.max(self.buf.len() - start);
                 break;
             }
@@ -1077,6 +1088,9 @@ fn balanced_len(text: &str) -> Option<usize> {
             '{' | '[' => depth += 1,
             '}' | ']' => {
                 depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
                 if depth == 0 {
                     return Some(i + c.len_utf8());
                 }

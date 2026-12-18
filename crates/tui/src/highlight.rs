@@ -167,7 +167,17 @@ pub(crate) fn highlight_line(lang_name: &str, line: &str, carry: &mut Carry) -> 
         }
         let c = chars[i];
         if has_block_comments(lang) && starts_with(i, "/*") {
-            carry.in_block_comment = true;
+            let start = i;
+            i += 2;
+            while i < chars.len() && !starts_with(i, "*/") {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 2;
+            } else {
+                carry.in_block_comment = true;
+            }
+            push(COMMENT, &chars[start..i].iter().collect::<String>());
             continue;
         }
         // A `#` inside a word (`C#`, `a#b`) or after `$` in a shell is not a comment.
@@ -299,5 +309,16 @@ mod tests {
         let line = highlight_line("rust", "fn f<'a>(x: &'a str) -> char { 'z' }", &mut carry);
         assert!(!line.contains(&format!("{STRING}'a")), "{line:?}");
         assert!(line.contains(&format!("{STRING}'z'")), "{line:?}");
+    }
+
+    #[test]
+    fn slash_star_slash_does_not_close_a_block_comment() {
+        let mut carry = Carry::default();
+        let first = highlight_line("c", "/*/ int x;", &mut carry);
+        assert!(carry.in_block_comment, "/*/ opens a block comment without closing it");
+        assert!(!first.contains(&format!("{KEYWORD}int")), "{first:?}");
+        let second = highlight_line("c", "end */ int y;", &mut carry);
+        assert!(!carry.in_block_comment);
+        assert!(second.contains(&format!("{KEYWORD}int")), "{second:?}");
     }
 }

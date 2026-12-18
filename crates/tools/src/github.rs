@@ -236,9 +236,21 @@ impl GitHub {
     }
 
     async fn search(&self, query: &str) -> Result<String, ToolError> {
-        // The repository qualifier is added here, so a model cannot widen
-        // the search to someone else's issues.
-        let full = format!("{query} repo:{}", self.cfg.repo);
+        // Strip scope-widening qualifiers so a model cannot search outside self.cfg.repo.
+        let safe_query: String = query
+            .split_whitespace()
+            .filter(|tok| {
+                let lower = tok.to_ascii_lowercase();
+                let stripped = lower.strip_prefix('-').unwrap_or(&lower);
+                lower != "or"
+                    && !stripped.starts_with("repo:")
+                    && !stripped.starts_with("org:")
+                    && !stripped.starts_with("user:")
+                    && !stripped.starts_with("owner:")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let full = format!("{safe_query} repo:{}", self.cfg.repo);
         let value = self
             .call(
                 reqwest::Method::GET,
@@ -445,7 +457,7 @@ impl GitHub {
                     "err: картинка '{path}' — прикладывать можно только скрины из shots/"
                 )));
             }
-            let full = self.cfg.cwd.join(local);
+            let full = self.resolve_shot_image(path, local)?;
             let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
             if size == 0 {
                 return Err(ToolError::Other(format!(
@@ -498,7 +510,7 @@ impl GitHub {
                     "err: картинка '{path}' — прикладывать можно только скрины из shots/"
                 )));
             }
-            let full = self.cfg.cwd.join(local);
+            let full = self.resolve_shot_image(path, local)?;
             let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
             if size == 0 {
                 return Err(ToolError::Other(format!("err: картинка '{path}' не читается")));
@@ -510,6 +522,26 @@ impl GitHub {
             }
         }
         Ok(())
+    }
+
+    /// Confines image uploads strictly to real regular files inside `<cwd>/shots/`,
+    /// rejecting symlinks that point to secrets outside shots/.
+    fn resolve_shot_image(&self, raw: &str, local: &str) -> Result<std::path::PathBuf, ToolError> {
+        let full = self.cfg.cwd.join(local);
+        let deny = || ToolError::Other(format!(
+            "err: картинка '{raw}' — прикладывать можно только скрины из shots/"
+        ));
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|_| ToolError::Other(format!("err: картинка '{raw}' не читается")))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(deny());
+        }
+        let shots_root = self.cfg.cwd.join("shots").canonicalize().map_err(|_| deny())?;
+        let canonical = full.canonicalize().map_err(|_| deny())?;
+        if !canonical.starts_with(&shots_root) {
+            return Err(deny());
+        }
+        Ok(canonical)
     }
 
     /// The attachments repo, created on first use: `{bot}/rx-playa-attachments`,

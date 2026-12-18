@@ -26,7 +26,7 @@ pub fn repair_json(input: &str) -> Option<String> {
         }
     }
 
-    if let Some(extracted) = extract_embedded_json(&s) {
+    if let Some(extracted) = extract_embedded_json(&normalize_smart_quotes(unfenced)) {
         let mut sub = normalize_smart_quotes(&extracted);
         sub = normalize_python_dict_and_literals(&sub);
         sub = strip_trailing_commas(&sub);
@@ -277,12 +277,34 @@ pub fn coerced_args(args_json: &str, tool: &str, schema: &serde_json::Value) -> 
 /// value that starts like a drive path is touched, and only when it holds one
 /// of those controls: prose with real tabs in it does not begin `C:`.
 fn fix_windows_paths(value: &mut serde_json::Value) {
+    fix_windows_paths_keyed(value, None);
+}
+
+fn fix_windows_paths_keyed(value: &mut serde_json::Value, key: Option<&str>) {
     match value {
         serde_json::Value::String(s) => {
-            let looks_like_drive = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                && s.chars().nth(1) == Some(':')
-                && s.chars().count() > 2;
+            if matches!(
+                key,
+                Some("content" | "old_string" | "new_string" | "old" | "new" | "patch" | "command" | "query" | "pattern" | "body" | "text")
+            ) {
+                return;
+            }
+            let mut chars = s.chars();
+            let first = chars.next();
+            let second = chars.next();
+            let third = chars.next();
+            // Real Windows drive paths have a separator or a swallowed `\b/\f/\n/\r/\t` right after `X:`.
+            let looks_like_drive = first.is_some_and(|c| c.is_ascii_alphabetic())
+                && second == Some(':')
+                && matches!(third, Some('\\' | '/' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t'));
             if looks_like_drive && s.contains(['\u{08}', '\u{0c}', '\n', '\r', '\t']) {
+                // Reject YAML-like `a:\n  b: 1` where `\n` ends the string or precedes whitespace.
+                let yaml_newline = s
+                    .match_indices(['\n', '\r'])
+                    .any(|(at, ch)| s[at + ch.len()..].chars().next().is_none_or(|n| n.is_whitespace()));
+                if yaml_newline {
+                    return;
+                }
                 let mut fixed = String::with_capacity(s.len() + 4);
                 for c in s.chars() {
                     match c {
@@ -297,8 +319,16 @@ fn fix_windows_paths(value: &mut serde_json::Value) {
                 *s = fixed;
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(fix_windows_paths),
-        serde_json::Value::Object(map) => map.values_mut().for_each(fix_windows_paths),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                fix_windows_paths_keyed(item, key);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                fix_windows_paths_keyed(v, Some(k.as_str()));
+            }
+        }
         _ => {}
     }
 }

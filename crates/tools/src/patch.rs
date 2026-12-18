@@ -151,20 +151,18 @@ fn apply_hunks(orig: &str, hunks: &[Hunk], rel_path: &str) -> Result<String, Too
     let mut drift: isize = 0;
     for (idx, hunk) in hunks.iter().enumerate() {
         let expected_len = hunk.old_lines.len();
-        let anchored = hunk.old_start.saturating_sub(1).checked_add_signed(drift)
-            .ok_or_else(|| ToolError::Other(format!("hunk #{} has an invalid line position", idx + 1)))?;
-
         let pos = if expected_len == 0 {
             // Pure insertion (`@@ -N,0 +M,K @@`): the old start is the line it follows.
             hunk.old_start.checked_add_signed(drift).filter(|at| *at <= file_lines.len())
                 .ok_or_else(|| ToolError::Other(format!("hunk #{} inserts outside '{rel_path}'", idx + 1)))?
         } else {
+            let anchored = hunk.old_start.saturating_sub(1).checked_add_signed(drift);
             let matches_at = |i: usize| i.checked_add(expected_len).and_then(|end| file_lines.get(i..end)).is_some_and(|lines| {
                 lines.iter().zip(&hunk.old_lines).all(|(l, old)| l.text == old)
                     && (!hunk.old_no_eol || (i + expected_len == file_lines.len() && lines[expected_len - 1].eol.is_empty()))
             });
-            if matches_at(anchored) {
-                anchored
+            if let Some(a) = anchored.filter(|&a| matches_at(a)) {
+                a
             } else {
                 let mut matches = (0..=file_lines.len().saturating_sub(expected_len)).filter(|&i| matches_at(i));
                 let pos = matches.next().ok_or_else(|| {

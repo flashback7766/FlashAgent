@@ -63,7 +63,11 @@ impl Overlay {
             Overlay::Providers(view) => view.wheel(dir),
             Overlay::Sampling(view) => view.wheel(dir),
             Overlay::Memory(modal) => modal.wheel(dir),
-            Overlay::Agents(view) => { view.scroll_by(dir as isize * 3); true }
+            Overlay::Agents(view) => {
+                let before = view.scroll;
+                view.scroll_by(-(dir as isize) * 3);
+                view.scroll != before
+            }
             Overlay::Mcp(modal) => modal.wheel(dir),
             Overlay::Tasks(modal) => modal.wheel(dir),
             Overlay::Tools(view) => view.wheel(dir),
@@ -187,13 +191,10 @@ impl App {
                 self.overlay = Some(Overlay::Tasks(modal));
                 true
             }
-            Some(Overlay::Rewind(mut card)) => {
+            Some(Overlay::Rewind(card)) => {
                 match card.click(line, width) {
                     Some(true) => self.commit_rewind(cx, card.target),
-                    Some(false) => {
-                        card.confirm = false;
-                        self.overlay = Some(Overlay::Rewind(card));
-                    }
+                    Some(false) => {}
                     None => self.overlay = Some(Overlay::Rewind(card)),
                 }
                 true

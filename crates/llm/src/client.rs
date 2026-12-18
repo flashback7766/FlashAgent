@@ -509,9 +509,15 @@ impl Client {
                     if wait > Duration::from_secs(30) {
                         return Ok(resp);
                     }
+                    struct RateWaitGuard<'a>(&'a RwLock<Option<Instant>>);
+                    impl Drop for RateWaitGuard<'_> {
+                        fn drop(&mut self) {
+                            *self.0.write() = None;
+                        }
+                    }
                     *self.rate_limit_wait.write() = Some(Instant::now() + wait);
+                    let _guard = RateWaitGuard(&self.rate_limit_wait);
                     tokio::time::sleep(wait).await;
-                    *self.rate_limit_wait.write() = None;
                 }
                 Ok(resp) => return Ok(resp),
                 // Connect errors only: after connecting, the server may already be generating.

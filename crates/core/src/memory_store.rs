@@ -354,6 +354,11 @@ impl Store {
     /// Creates the directory and a readable index. Called before a write; a
     /// read of a store that does not exist simply finds nothing.
     pub fn ensure(&self) -> MemoryResult<()> {
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_locked()
+    }
+
+    fn ensure_locked(&self) -> MemoryResult<()> {
         ensure_private_dir(&self.dir)?;
         tighten_private_files(&self.dir);
         let index = self.index_path();
@@ -362,11 +367,7 @@ impl Store {
             let text = self.default_index();
             write_atomic_private(&index, text.as_bytes())?;
         }
-        // A line whose file is gone is not a memory: every screen that opens
-        // the store heals it, so a delete this build could not match is gone
-        // by the next visit. The write paths hold the lock already; the file
-        // is written whole and atomically, so a concurrent reader never sees half.
-        let _ = self.prune_index();
+        let _ = self.prune_index_locked();
         Ok(())
     }
 
@@ -548,8 +549,8 @@ impl Store {
     }
 
     fn write_topic(&self, entry: &Entry) -> MemoryResult<()> {
-        self.ensure()?;
         let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.ensure_locked()?;
         let path = self.file_path(&entry.path());
         reject_symlink(&path)?;
         write_atomic_private(&path, entry.to_markdown().as_bytes())?;
@@ -669,7 +670,7 @@ impl Store {
     }
 
     fn index_upsert(&self, entry: &Entry) -> MemoryResult<()> {
-        self.ensure()?;
+        self.ensure_locked()?;
         let path = self.index_path();
         let existing = match read_nofollow(&path) {
             Ok(text) => text,
@@ -718,6 +719,11 @@ impl Store {
     /// the file was removed by hand, and it is then in every prompt while
     /// opening to nothing.
     pub fn prune_index(&self) -> MemoryResult<usize> {
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        self.prune_index_locked()
+    }
+
+    fn prune_index_locked(&self) -> MemoryResult<usize> {
         let Some(existing) = self.index_text() else { return Ok(0) };
         let mut dropped = 0usize;
         let lines: Vec<&str> = existing
@@ -772,7 +778,12 @@ fn linked_file(line: &str) -> Option<String> {
     if link.is_empty() {
         return None;
     }
-    Some(link.trim_start_matches("memory/").to_string())
+    let clean = link.trim_start_matches("memory/");
+    // Only match real local topic `.md` files; user notes with URLs or relative paths stay untouched.
+    if !clean.ends_with(".md") || clean.eq_ignore_ascii_case(INDEX) || file_name(clean).is_err() {
+        return None;
+    }
+    Some(clean.to_string())
 }
 
 fn keywords(text: &str) -> Vec<String> {

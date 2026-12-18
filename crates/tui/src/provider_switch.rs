@@ -191,6 +191,7 @@ impl App {
                     // A changed User-Agent is a changed client: the gateway
                     // reads it before the key.
                     || b.user_agent != profile.user_agent
+                    || b.context_window != profile.context_window
             });
         if reconnect && self.running {
             view.refused(providers::busy());

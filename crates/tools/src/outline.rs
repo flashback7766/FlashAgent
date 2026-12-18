@@ -4,16 +4,32 @@
 use std::path::Path;
 use crate::ToolError;
 
+const MAX_OUTLINE_BYTES: u64 = 10 * 1024 * 1024;
+
 pub fn outline_file(cwd: &Path, rel_path: &str) -> Result<String, ToolError> {
+    use std::io::Read;
     let full = flashagent_core::resolve_path(cwd, rel_path);
-    if !full.exists() {
-        return Err(ToolError::Other(format!("file not found: {rel_path}")));
-    }
-    if full.is_dir() {
+    let meta = std::fs::metadata(&full).map_err(|_| ToolError::Other(format!("file not found: {rel_path}")))?;
+    if meta.is_dir() {
         return Err(ToolError::Other(format!("path is a directory, not a file: {rel_path}")));
     }
+    if !meta.is_file() {
+        return Err(ToolError::Other(format!("path is not a regular file: {rel_path}")));
+    }
+    if meta.len() > MAX_OUTLINE_BYTES {
+        return Err(ToolError::Other(format!("file '{rel_path}' exceeds the 10 MiB outline limit")));
+    }
 
-    let content = std::fs::read_to_string(&full)
+    let file = std::fs::File::open(&full)
+        .map_err(|e| ToolError::Other(format!("failed to read file '{rel_path}': {e}")))?;
+    let mut raw = Vec::new();
+    file.take(MAX_OUTLINE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| ToolError::Other(format!("failed to read file '{rel_path}': {e}")))?;
+    if raw.len() as u64 > MAX_OUTLINE_BYTES {
+        return Err(ToolError::Other(format!("file '{rel_path}' exceeds the 10 MiB outline limit")));
+    }
+    let content = String::from_utf8(raw)
         .map_err(|e| ToolError::Other(format!("failed to read file '{rel_path}': {e}")))?;
 
     let mut lines_out = Vec::new();
@@ -36,7 +52,7 @@ pub fn outline_file(cwd: &Path, rel_path: &str) -> Result<String, ToolError> {
                 // the outline while it still said "N symbols found".
                 let mut bare = trimmed;
                 bare = strip_visibility(bare);
-                for modifier in ["unsafe ", "async ", "const ", "default ", "extern "] {
+                for modifier in ["default ", "const ", "async ", "unsafe ", "extern "] {
                     if let Some(rest) = bare.strip_prefix(modifier) {
                         // `extern "C" fn` keeps a string in the middle.
                         let rest = rest.trim_start();

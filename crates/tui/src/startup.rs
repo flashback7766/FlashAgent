@@ -274,15 +274,19 @@ impl McpTrustScreen {
             }
             // Yes, and remember.
             KeyCode::Char('1') | KeyCode::Enter => {
-                self.allowed.push(self.servers[self.current].name.clone());
-                self.advance();
+                if let Some(server) = self.servers.get(self.current) {
+                    self.allowed.push(server.name.clone());
+                    self.advance();
+                }
             }
             // Yes, but only this time: the server starts now, and the question
             // is asked again next time. It used to advance without running,
             // which made it indistinguishable from "No".
             KeyCode::Char('2') => {
-                self.once.push(self.servers[self.current].name.clone());
-                self.advance();
+                if let Some(server) = self.servers.get(self.current) {
+                    self.once.push(server.name.clone());
+                    self.advance();
+                }
             }
             // No.
             KeyCode::Char('3') => {
@@ -317,9 +321,9 @@ impl McpTrustScreen {
         lines.push(String::new());
         lines.push(format!("  {text_bright}{}{reset}", crate::i18n::tr("This project wants to start an MCP server:")));
         lines.push(String::new());
-        lines.push(format!("  {text_bright}{}{reset}", server.name));
+        lines.push(format!("  {text_bright}{}{reset}", crate::text::shown_controls(&server.name)));
         // The command is the whole point of the question: it is what runs.
-        for l in wrap_words(&server.command, width.saturating_sub(4).max(20)) {
+        for l in wrap_words(&crate::text::shown_controls(&server.command), width.saturating_sub(4).max(20)) {
             lines.push(format!("  {text_dim}{l}{reset}"));
         }
         lines.push(String::new());
@@ -341,7 +345,7 @@ impl McpTrustScreen {
         if self.servers.len() > 1 {
             lines.push(format!(
                 "  {text_dim}{}{reset}",
-                crate::i18n::tr_fill("{current} of {total} servers", &[("current", &self.current.to_string()), ("total", &self.servers.len().to_string())])
+                crate::i18n::tr_fill("{current} of {total} servers", &[("current", &(self.current + 1).to_string()), ("total", &self.servers.len().to_string())])
             ));
             lines.push(String::new());
         }

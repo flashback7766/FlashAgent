@@ -358,8 +358,8 @@ async fn run_turn_with(llm: &dyn LlmSource, messages: &[ChatMessage], tools: &[T
         while let Some(ev) = stream.next().await {
             match ev.map_err(|e| e.to_string())? {
             LlmEvent::Usage(u) => {
-                if let Some(n) = u.completion {
-                    tokens = tokens.max(n as u32);
+                if let Some(n) = u.completion.and_then(|v| u32::try_from(v).ok()) {
+                    tokens = tokens.max(n);
                 }
             }
             LlmEvent::ToolCallDelta { index, name, args_delta, .. } => {
@@ -473,8 +473,11 @@ impl CheckReport {
             let names: Vec<&str> = runs[0].results.iter().map(|(key, _)| key.as_str()).collect();
             let mut always = Vec::new();
             let mut sometimes = Vec::new();
-            for (i, name) in names.iter().enumerate() {
-                let failures = runs.iter().filter(|run| !run.results[i].1.is_pass()).count();
+            for name in &names {
+                let failures = runs
+                    .iter()
+                    .filter(|run| run.results.iter().find(|(k, _)| k == name).is_none_or(|(_, o)| !o.is_pass()))
+                    .count();
                 if failures == runs.len() {
                     always.push((*name).to_string());
                 } else if failures > 0 {
@@ -519,7 +522,7 @@ impl CheckReport {
     /// check costs, and it is the number that separates two models that both
     /// pass from a model that is cheaper to run than the other.
     pub fn total_tokens(&self) -> u32 {
-        self.results.iter().map(|(_, o)| o.tokens()).sum()
+        self.results.iter().fold(0u32, |acc, (_, o)| acc.saturating_add(o.tokens()))
     }
 
     pub fn verdict(&self) -> &'static str {
@@ -528,10 +531,11 @@ impl CheckReport {
             return "incomplete: the server failed some requests, so this is not the model's score";
         }
         match (passed, total) {
+            (0, 0) => "no scenarios run",
+            (0, _) => "cannot drive tools",
             (p, t) if p == t => "drives tools reliably",
             (p, t) if p + 1 == t => "usable, with one rough edge",
             (p, t) if p * 2 >= t => "unreliable: expect to babysit it",
-            (0, _) => "cannot drive tools",
             _ => "mostly fails to drive tools",
         }
     }

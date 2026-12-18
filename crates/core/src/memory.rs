@@ -84,6 +84,14 @@ fn rule_files(dir: &Path, root: &Path, kind: MemoryKind, docs: &mut Vec<MemoryDo
 /// block. Only that prose is an instruction; the block is history now.
 fn old_index_own_text(dir: &Path) -> Option<MemoryDoc> {
     let path = dir.join(memory_store::INDEX);
+    // Reject symlinks so a repo cannot point MEMORY.md at secrets outside the project.
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if !crate::permissions::path_is_inside(dir, &path.to_string_lossy()) {
+        return None;
+    }
     let content = std::fs::read_to_string(&path).ok()?;
     let (own, _) = memory_store::split_generated(&content);
     if own.trim().is_empty() {
@@ -247,9 +255,9 @@ fn memory_docs_with(
 /// The documents a turn is given: instructions first, then the two indexes,
 /// then the old index if there is nothing new yet.
 pub fn memory_docs(cwd: &Path, home: &Path) -> Vec<MemoryDoc> {
-    let project = Store::for_scope(Scope::Project, cwd);
-    let global = Store::for_scope(Scope::Global, cwd);
-    memory_docs_with(cwd, home, project.as_ref(), global.as_ref())
+    let project = Store::for_scope_at(home, Scope::Project, cwd);
+    let global = Store::for_scope_at(home, Scope::Global, cwd);
+    memory_docs_with(cwd, home, Some(&project), Some(&global))
 }
 
 fn doc_block(model: &str, doc: &MemoryDoc, whole: bool) -> String {

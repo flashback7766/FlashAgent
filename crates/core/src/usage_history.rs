@@ -8,7 +8,6 @@
 //! still says how much work happened.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cost::UsageTotals;
@@ -124,30 +123,16 @@ pub fn load(path: &Path) -> UsageHistory {
 /// Written beside the final name and renamed, so a crash mid-write leaves the
 /// previous file whole. Mode 0600: it names the owner's providers and models.
 pub fn save(path: &Path, history: &UsageHistory) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
-    let tmp = parent.join(format!("usage.json.{}.tmp", std::process::id()));
-    let text = serde_json::to_string_pretty(history).map_err(std::io::Error::other)?;
-    let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
     }
-    result
+    let text = serde_json::to_string_pretty(history).map_err(std::io::Error::other)?;
+    crate::paths::write_atomic_private(path, text.as_bytes())
 }
 
 #[cfg(test)]

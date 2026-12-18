@@ -550,6 +550,7 @@ impl AgentLoop {
                              {APP_NOTICE_CLOSING}"
                         )));
                         transient.clear();
+                        continuing = false;
                         events(LoopEvent::SteeringInjected(WRAP_UP_NOTE.to_string()));
                     } else {
                         held_answer_back(&mut transient, &mut history);
@@ -620,6 +621,7 @@ impl AgentLoop {
                             report_nudges = 0;
                         }
                         transient.clear();
+                        continuing = false;
                         compact_not_before = step + 1;
                     }
                     // Said, not just retried: the window this was for keeps
@@ -969,6 +971,7 @@ impl AgentLoop {
                     };
                     if let Some(draft) = extract_draft_from_steps(fallback_source) {
                         events(LoopEvent::TurnDelta(draft.clone()));
+                        assistant_text = draft.clone();
                         if let Some(mut last) = history.last().cloned() {
                             last.content = draft;
                             history.replace_last(last);
@@ -1105,6 +1108,16 @@ impl AgentLoop {
             }
             for i in 0..calls.len() {
                 if self.cancel.load(Ordering::Relaxed) {
+                    for j in i..calls.len() {
+                        if prefetched[j].is_some() {
+                            let call = &typed_calls[j];
+                            events(LoopEvent::ToolFinished {
+                                id: call.id.clone(), name: call.name.clone(), is_error: true,
+                                result_len: CANCELLED_RESULT.chars().count(),
+                                result: Some(CANCELLED_RESULT.to_string()),
+                            });
+                        }
+                    }
                     answer_cancelled(&mut history, &calls[i..]);
                     history.sync();
                     history.append(&mut image_msgs);
@@ -1360,7 +1373,7 @@ fn turn_has_telegram_react(history: &[ChatMessage]) -> bool {
         m.role == Role::Tool
             && !m.content.trim_start().starts_with("err:")
             && (m.tool_call_id.as_deref().is_some_and(|id| reacted_ids.contains(id))
-                || reacted_ids.len() == 1)
+                || (m.tool_call_id.is_none() && reacted_ids.len() == 1))
     })
 }
 
@@ -1594,11 +1607,15 @@ pub fn stopped_by_user(result: &str) -> bool {
 /// A call Esc stopped while it ran: whatever it was doing may be half done.
 pub const STOPPED_RESULT: &str = "stopped by the user while it ran: it may have done part of its work, so check what it changed before running it again";
 
-/// Quick local writes, let finish when the turn is stopped.
 /// Whether a call only reads. Reads may run together, in any order; a write,
-/// a shell command or a question to the person may not.
+/// a shell command, an interactive prompt or a mutating tool may not.
 fn is_read_only_call(tool: &str) -> bool {
-    matches!(crate::permissions::Category::from_tool(tool), crate::permissions::Category::Read)
+    matches!(
+        tool,
+        "read" | "search" | "git" | "env_info" | "skill"
+            | "read_file" | "outline_file" | "view_image" | "list_dir"
+            | "glob" | "grep" | "git_status" | "git_diff"
+    )
 }
 
 fn finishes_when_stopped(tool: &str) -> bool {

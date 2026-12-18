@@ -165,6 +165,7 @@ impl McpManager {
             if existing.is_alive().await {
                 return Ok(existing);
             }
+            self.clients.write().remove(name);
         }
 
         let cfg = {
@@ -200,7 +201,19 @@ impl McpManager {
         }
 
         self.start_errors.write().clear();
+        let old_configs = self.configs.read().clone();
         let (configs, paths, from_project) = load_mcp_configs_with_origin(&self.cwd);
+        // Revoke trust for any project server whose command, args or env changed on disk.
+        {
+            let mut allowed = self.allowed.write();
+            for name in &from_project {
+                if let (Some(prev), Some(next)) = (old_configs.get(name), configs.get(name)) {
+                    if prev.command != next.command || prev.args != next.args || prev.env != next.env {
+                        allowed.remove(name);
+                    }
+                }
+            }
+        }
         *self.configs.write() = configs;
         *self.loaded_paths.write() = paths;
         *self.from_project.write() = from_project;

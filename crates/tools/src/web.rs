@@ -541,7 +541,7 @@ static FREE_SEARCH_GATE: std::sync::Mutex<Option<std::time::Instant>> = std::syn
 /// once. The caller keeps the slot it reserved, so parallel searches queue up
 /// instead of all waiting out the same interval.
 pub(crate) fn search_wait(last: Option<std::time::Instant>, now: std::time::Instant) -> std::time::Duration {
-    last.map(|at| FREE_SEARCH_INTERVAL.saturating_sub(now.saturating_duration_since(at)))
+    last.map(|at| (at + FREE_SEARCH_INTERVAL).saturating_duration_since(now))
         .unwrap_or_default()
 }
 

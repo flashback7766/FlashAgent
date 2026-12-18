@@ -257,7 +257,7 @@ pub async fn git_show(cwd: &Path, rev: Option<&str>, path_filter: Option<&str>) 
 pub async fn git_blame(cwd: &Path, rev: Option<&str>, path_filter: Option<&str>) -> Result<String, ToolError> {
     let path = path_filter.ok_or_else(|| ToolError::Other("git blame needs a path".into()))?;
     let rev = checked_rev(rev)?;
-    let out = run_with_timeout("git", &["blame", "--date=short", "--no-color", rev, "--", path], cwd, GIT_TIMEOUT).await?;
+    let out = run_with_timeout("git", &["-c", "color.ui=never", "blame", "--date=short", rev, "--", path], cwd, GIT_TIMEOUT).await?;
     if !out.status.success() {
         return Ok(format!("git error: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }

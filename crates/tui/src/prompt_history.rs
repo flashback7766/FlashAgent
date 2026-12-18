@@ -23,12 +23,9 @@ fn load_from(path: &std::path::Path) -> Vec<String> {
     let mut entries: Vec<String> = content.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     if entries.len() > KEEP {
         entries.drain(..entries.len() - KEEP);
-        // Written back shorter, so the file does not grow forever.
+        // Written back shorter and privately, keeping 0600 permissions intact.
         let body: String = entries.iter().filter_map(|e| serde_json::to_string(e).ok()).map(|l| l + "\n").collect();
-        let tmp = path.with_extension("jsonl.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        let _ = flashagent_core::paths::write_atomic_private(path, body.as_bytes());
     }
     entries
 }

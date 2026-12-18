@@ -341,10 +341,25 @@ impl ThinkingProfile {
                     .iter()
                     .find(|p| p.eq_ignore_ascii_case("medium") || p.eq_ignore_ascii_case("standard"))
                     .map(String::as_str)
-                    .or_else(|| self.presets.get(self.presets.len() / 2).map(String::as_str))
+                    .or_else(|| {
+                        let idx = if self.is_descending() {
+                            self.presets.len().saturating_sub(1) / 2
+                        } else {
+                            self.presets.len() / 2
+                        };
+                        self.presets.get(idx).map(String::as_str)
+                    })
             }
             crate::types::ThinkingEffort::High => self.max_effort(),
         }
+    }
+
+    /// True when the server listed presets strongest-first (e.g. `["max", ..., "low"]`
+    /// or `["on", "off"]`), so moving up the ladder decreases the index.
+    fn is_descending(&self) -> bool {
+        let min_pos = self.min_effort().and_then(|m| self.presets.iter().position(|p| p == m));
+        let max_pos = self.max_effort().and_then(|m| self.presets.iter().position(|p| p == m));
+        matches!((min_pos, max_pos), (Some(min), Some(max)) if min > max)
     }
 
     /// `bias` -1 thinks one preset less, +1 one more.
@@ -356,15 +371,10 @@ impl ThinkingProfile {
         if !self.supported || self.presets.is_empty() {
             return None;
         }
-        // The ladder is the model's own list, in the order the server gave it.
-        // The four complexity bands only say where on that ladder to sit, so a
-        // model offering seven levels gets all seven reachable and a model
-        // offering two is never handed a middle it does not have.
         let last = self.presets.len() as i32 - 1;
         let at = self.ladder_index(Self::analyze_turn_complexity(messages)) as i32;
-        // Never more than one step: switching presets between steps costs the
-        // backend its prefix cache, and the cache is worth more than the step.
-        let moved = (at + i32::from(bias).clamp(-1, 1)).clamp(0, last) as usize;
+        let delta = i32::from(bias).clamp(-1, 1) * if self.is_descending() { -1 } else { 1 };
+        let moved = (at + delta).clamp(0, last) as usize;
         self.presets.get(moved).map(String::as_str)
     }
 
@@ -381,32 +391,38 @@ impl ThinkingProfile {
         }
         let last = self.presets.len() as i32 - 1;
         let at = self.ladder_index(Self::analyze_tgbot_complexity(messages)) as i32;
-        let moved = (at + i32::from(bias).clamp(-1, 1)).clamp(0, last) as usize;
+        let delta = i32::from(bias).clamp(-1, 1) * if self.is_descending() { -1 } else { 1 };
+        let moved = (at + delta).clamp(0, last) as usize;
         self.presets.get(moved).map(String::as_str)
     }
 
     /// Where a complexity band sits on the ladder this model actually has.
     fn ladder_index(&self, complexity: TaskComplexity) -> usize {
         let last = self.presets.len().saturating_sub(1);
+        let desc = self.is_descending();
         let named = |names: &[&str]| {
             names
                 .iter()
                 .find_map(|want| self.presets.iter().position(|p| p.eq_ignore_ascii_case(want)))
         };
         match complexity {
-            TaskComplexity::Minimal => 0,
+            TaskComplexity::Minimal => if desc { last } else { 0 },
             TaskComplexity::Low => {
                 named(&["low", "minimal", "min", "fast", "on"])
-                    .unwrap_or(last / 3)
+                    .unwrap_or(if desc { last - last / 3 } else { last / 3 })
             }
             TaskComplexity::Medium => {
                 // Never weaker than Low: a binary on/off model has no middle,
                 // and "medium" landing on "off" would turn thinking off for
                 // every ordinary request.
                 let floor = self.ladder_index(TaskComplexity::Low);
-                named(&["medium", "standard"]).unwrap_or(floor.max(last / 2))
+                named(&["medium", "standard"]).unwrap_or(if desc {
+                    floor.min(last - last / 2)
+                } else {
+                    floor.max(last / 2)
+                })
             }
-            TaskComplexity::High => last,
+            TaskComplexity::High => if desc { 0 } else { last },
         }
     }
 
@@ -879,7 +895,7 @@ pub fn analyze_tgbot_complexity(messages: &[crate::types::ChatMessage]) -> TaskC
             let words: Vec<String> =
                 inside.split(',').map(|s| s.trim().trim_matches('\'').trim_matches('"').trim().to_string()).collect();
             let plain = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            words.iter().all(plain).then_some(words)
+            (words.len() >= 2 && words.iter().all(plain)).then_some(words)
         });
         if let Some(presets) = bracketed {
             let protocol = if err.contains("supported settings") || (presets.contains(&"off".to_string()) && presets.contains(&"on".to_string())) {
@@ -2406,6 +2422,24 @@ mod tests {
             ChatMessage::tool_result("c1", "err: у Telegram нет сообщения 999"),
         ];
         assert_eq!(deepseek.resolve_tgbot_biased(&failed_tool, 0), Some("max"));
+    }
+
+    #[test]
+    fn descending_preset_lists_keep_low_and_high_oriented() {
+        use crate::ThinkingEffort;
+        let profile = ThinkingProfile {
+            supported: true,
+            presets: vec!["max".into(), "xhigh".into(), "high".into(), "medium".into(), "low".into()],
+            protocol: ThinkingProtocol::ReasoningEffort,
+            default_preset: Some("max".into()),
+        };
+        assert_eq!(profile.resolve_effort(ThinkingEffort::Low), Some("low"));
+        assert_eq!(profile.resolve_effort(ThinkingEffort::Medium), Some("medium"));
+        assert_eq!(profile.resolve_effort(ThinkingEffort::High), Some("max"));
+        let hi = vec![ChatMessage::user("hi")];
+        assert_eq!(profile.resolve_dynamic_biased(&hi, 0), Some("low"));
+        let deep = vec![ChatMessage::user("think deeply about why the cache misses")];
+        assert_eq!(profile.resolve_dynamic_biased(&deep, 0), Some("max"));
     }
 }
 

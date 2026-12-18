@@ -97,6 +97,9 @@ impl ToolsView {
         // The title and the separator under it belong to the box.
         const FIRST_ROW_LINE: usize = 2;
         let Some(in_window) = line.checked_sub(FIRST_ROW_LINE) else { return ToolsAction::None };
+        if in_window >= self.height.max(1) {
+            return ToolsAction::None;
+        }
         let idx = in_window + self.scroll;
         if idx >= self.rows.len() {
             return ToolsAction::None;

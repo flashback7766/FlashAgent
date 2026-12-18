@@ -493,16 +493,18 @@ impl MemoryModal {
         if self.note.is_some() || self.filter.is_some() || self.tab == MemoryTab::Summary {
             return MemoryAction::None;
         }
-        let zones = self.zones.borrow().clone();
-        for (from, to, key) in zones.iter() {
-            if column >= *from && column < *to {
-                return match *key {
-                    '\x1b' => self.handle_key(KeyCode::Esc, KeyModifiers::NONE),
-                    other => self.handle_key(KeyCode::Char(other), KeyModifiers::NONE),
-                };
+        let layout = self.layout.get();
+        if line == layout.hint_line {
+            let zones = self.zones.borrow().clone();
+            for (from, to, key) in zones.iter() {
+                if column >= *from && column < *to {
+                    return match *key {
+                        '\x1b' => self.handle_key(KeyCode::Esc, KeyModifiers::NONE),
+                        other => self.handle_key(KeyCode::Char(other), KeyModifiers::NONE),
+                    };
+                }
             }
         }
-        let layout = self.layout.get();
         if layout.list_len > 0 && line >= layout.list_at && line < layout.list_at + layout.list_len {
             let at = layout.list_from + (line - layout.list_at);
             if self.visible_rows().get(at).is_some() {

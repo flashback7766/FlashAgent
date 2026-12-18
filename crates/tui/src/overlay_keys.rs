@@ -790,9 +790,6 @@ impl App {
             ToolsAction::Close => return,
             ToolsAction::Toggle(name, on) => {
                 self.set_tool_switched(cx, &name, on);
-                // The list says what is off, so it is read from the view.
-                let off = view.disabled();
-                self.save_disabled_tools(cx, off);
             }
             ToolsAction::None => {}
         }
@@ -834,27 +831,12 @@ impl App {
     /// One tool was turned on or off: the schemas the model reads and the
     /// calls it may make both follow at once.
     pub(crate) fn set_tool_switched(&mut self, cx: &LoopCtx<'_>, name: &str, on: bool) {
-        let mut off = cx.perm.disabled_tools();
-        off.retain(|n| n != name);
+        self.config.disabled_tools.retain(|n| n != name);
         if !on {
-            off.push(name.to_string());
+            self.config.disabled_tools.push(name.to_string());
         }
-        self.save_disabled_tools(cx, off);
-    }
-
-    /// The tools that are off, in the two places that keep them: the built-in
-    /// ones (which a subagent gets too) and the permission layer (which holds
-    /// the three only the top has). The config keeps them for the next run.
-    ///
-    /// The prompt goes with them: it describes the tools that are on offer, so
-    /// a tool the owner has just switched off must not be described as
-    /// something to call.
-    pub(crate) fn save_disabled_tools(&mut self, cx: &LoopCtx<'_>, off: Vec<String>) {
-        cx.tools_arc.set_disabled_tools(off.clone());
-        cx.perm.set_disabled_tools(off.clone());
-        self.config.disabled_tools = off;
         self.save_config();
-        self.sync_system_prompt(OfferedTools::from_specs(&cx.perm.specs()));
+        self.apply_disabled_tools(cx);
     }
 
     /// The tools that are off right now: the ones the owner switched off, and

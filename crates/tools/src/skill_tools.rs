@@ -31,13 +31,36 @@ fn description(text: &str) -> Option<String> {
     None
 }
 
+const MAX_SKILL_BYTES: u64 = 1024 * 1024;
+
+fn confined_skill_path(dir: &Path, path: &Path) -> bool {
+    let Ok(dir_canon) = dir.canonicalize() else { return false };
+    let Ok(path_canon) = path.canonicalize() else { return false };
+    path_canon.starts_with(&dir_canon) && path_canon.is_file()
+}
+
+fn read_skill_bounded(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_SKILL_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_SKILL_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "skill file exceeds 1 MiB limit"));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn find(cwd: &Path, home: Option<&Path>, name: &str) -> Option<PathBuf> {
     let name = name.trim();
     if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
         return None;
     }
     let file = format!("{name}.md");
-    skill_dirs(cwd, home).into_iter().map(|dir| dir.join(&file)).find(|path| path.is_file())
+    skill_dirs(cwd, home)
+        .into_iter()
+        .map(|dir| (dir.clone(), dir.join(&file)))
+        .find(|(dir, path)| confined_skill_path(dir, path))
+        .map(|(_, path)| path)
 }
 
 pub fn skill(cwd: &Path, home: Option<&Path>, action: &str, name: Option<&str>) -> Result<String, ToolError> {
@@ -48,14 +71,14 @@ pub fn skill(cwd: &Path, home: Option<&Path>, action: &str, name: Option<&str>) 
                 let Ok(entries) = std::fs::read_dir(&dir) else { continue };
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    if path.extension().and_then(|e| e.to_str()) != Some("md") || !confined_skill_path(&dir, &path) {
                         continue;
                     }
                     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
                     if rows.iter().any(|(known, _)| known == stem) {
                         continue;
                     }
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let text = read_skill_bounded(&path).unwrap_or_default();
                     rows.push((stem.to_string(), description(&text).unwrap_or_default()));
                 }
             }
@@ -79,7 +102,7 @@ pub fn skill(cwd: &Path, home: Option<&Path>, action: &str, name: Option<&str>) 
                 ToolError::Other("skill run needs a name; `skill` with action list shows them".into())
             })?;
             let text = match find(cwd, home, name) {
-                Some(path) => std::fs::read_to_string(&path)
+                Some(path) => read_skill_bounded(&path)
                     .map_err(|e| ToolError::Other(format!("skill {name}: {e}")))?,
                 None => crate::builtin_skills::builtin_skill(name)
                     .map(str::to_string)

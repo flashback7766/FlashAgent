@@ -1016,8 +1016,12 @@ impl AppConfig {
     pub fn save_provider(&mut self, mut profile: ProviderProfile) -> String {
         let name = match self.providers.iter_mut().find(|p| p.same_server(&profile)) {
             Some(existing) => {
+                existing.protocol = profile.protocol;
+                existing.url = profile.url;
                 existing.api_key = profile.api_key;
                 existing.model = profile.model;
+                existing.context_window = profile.context_window;
+                existing.user_agent = profile.user_agent;
                 existing.name.clone()
             }
             None => {
@@ -1128,7 +1132,9 @@ impl AppConfig {
     /// The file as it was, beside itself. Best effort: a copy that cannot be
     /// written must not stop the app from starting.
     fn keep_a_copy_of(path: &std::path::Path) {
-        let _ = std::fs::copy(path, path.with_extension("json.broken"));
+        if let Ok(bytes) = std::fs::read(path) {
+            let _ = crate::paths::write_atomic_private(&path.with_extension("json.broken"), &bytes);
+        }
     }
 
     /// One bad field must not cost the other thirty: failing fields fall back to
@@ -1287,7 +1293,7 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let invalid = |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);

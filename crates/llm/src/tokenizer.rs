@@ -131,6 +131,7 @@ fn classes(text: &str) -> (usize, usize, usize) {
             }
         } else if c.is_whitespace() {
             space += 1;
+            word_is_ascii = None;
         } else {
             punct += space + 1;
             space = 0;

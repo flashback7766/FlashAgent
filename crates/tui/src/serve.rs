@@ -1015,16 +1015,20 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Result<HttpRequest,
             headers.push((name.trim().to_string(), value.trim().to_string()));
         }
     }
+    const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
     let length = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
+    if length > MAX_BODY_BYTES {
+        return Err("request body too large".into());
+    }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < length {
         let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
         if n == 0 {
-            break;
+            return Err("closed before full body".into());
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -1138,8 +1142,11 @@ fn turn_path(state: &SharedState, text: &str, images: Vec<String>) -> TurnPath {
     if st.running {
         return match st.steer_tx.as_ref() {
             Some(tx) => {
-                let _ = tx.send(flashagent_core::Steer { text: text.to_string(), images });
-                TurnPath::Steered
+                if tx.send(flashagent_core::Steer { text: text.to_string(), images }).is_ok() {
+                    TurnPath::Steered
+                } else {
+                    TurnPath::BusyWithoutChannel
+                }
             }
             None => TurnPath::BusyWithoutChannel,
         };
@@ -1221,7 +1228,12 @@ async fn handle(
     // only then writes: a MutexGuard across an await would make the whole
     // connection future non-Send.
     let (status, body) = {
-        if !authorized(token, &req.headers) && req.path != "/health" {
+        if req.method == "GET" && req.path == "/health" {
+            (
+                200u16,
+                serde_json::json!({"ok": true, "version": flashagent_svc::updater::current_version()}),
+            )
+        } else if !authorized(token, &req.headers) {
             (401u16, serde_json::json!({"error": "unauthorized"}))
         } else {
             let body_value = serde_json::from_slice::<serde_json::Value>(&req.body)
@@ -1239,10 +1251,6 @@ async fn handle(
             }
             let session = session_for(sessions, base, &key);
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/health") => (
-                    200u16,
-                    serde_json::json!({"ok": true, "version": flashagent_svc::updater::current_version()}),
-                ),
                 ("GET", "/status") => {
                     let (session_id, model) = {
                         let app = session.app.lock().expect("serve app");
@@ -1790,9 +1798,10 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
         source.0.adopt_discovery(disc);
     }
         source.0.set_model(&model);
-    // Whether this model can see a screenshot: a picture sent into a request
-    // the model cannot read is a provider 400, not an answer.
-    let vision = crate::attachments::model_sees_images(&source, &model);
+    // Whether this model can see a screenshot: honour explicit --vision / profile flags too.
+    let vision = opts.vision
+        || profile.is_some_and(|p| p.vision)
+        || crate::attachments::model_sees_images(&source, &model);
     let effort = opts
         .effort
         .clone()
@@ -2117,9 +2126,10 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
                 let base = server_base.clone();
                 let token = token.clone();
                 tokio::spawn(async move {
-                    match read_request(&mut stream).await {
-                        Ok(req) => handle(&mut stream, req, &sessions, &base, &token).await,
-                        Err(_) => respond(&mut stream, 400, &serde_json::json!({"error": "bad request"})).await,
+                    match tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream)).await {
+                        Ok(Ok(req)) => handle(&mut stream, req, &sessions, &base, &token).await,
+                        Ok(Err(_)) => respond(&mut stream, 400, &serde_json::json!({"error": "bad request"})).await,
+                        Err(_) => respond(&mut stream, 408, &serde_json::json!({"error": "request timeout"})).await,
                     }
                 });
             }

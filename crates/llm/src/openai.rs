@@ -231,7 +231,12 @@ pub(crate) async fn stream(
         // here cannot repeat a streamed tool call. Never infer this from a
         // model name, a 5xx, or an answer that was already accepted.
         if matches!(status, 400 | 404 | 405 | 422) && crate::responses::required_by(&body_text) {
-            client.learned.write().responses = true;
+            {
+                let mut current = client.learned.write();
+                if current.generation == learned.generation {
+                    current.responses = true;
+                }
+            }
             drop(busy);
             return crate::responses::stream(client, messages, tools, options).await;
         }
@@ -343,7 +348,8 @@ impl WireDecoder for Decoder {
 
     fn finish(&mut self) -> Vec<Result<LlmEvent, LlmError>> {
         let payloads = if self.whole_reply == Some(true) {
-            let reply = String::from_utf8_lossy(&self.reply).into_owned();
+            let raw = self.reply.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&self.reply);
+            let reply = String::from_utf8_lossy(raw).into_owned();
             // One reply, or one chunk per line from a server that streams without SSE.
             if serde_json::from_str::<serde::de::IgnoredAny>(&reply).is_ok() {
                 vec![reply]
@@ -597,7 +603,13 @@ async fn discover_gemini(client: &Client, generation: u64) -> Option<ServerDisco
 /// A server on this machine or network answers at once; a cloud API's list
 /// (OpenRouter's is 750 KB) needs seconds.
 fn listing_timeout(base: &str) -> Duration {
-    let host = base.split("://").nth(1).unwrap_or(base).split(['/', ':']).next().unwrap_or("");
+    let rest = base.split_once("://").map_or(base, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
+    };
     let near = host == "localhost"
         || host.ends_with(".local")
         || host.ends_with(".localhost")

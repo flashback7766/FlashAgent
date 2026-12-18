@@ -134,6 +134,9 @@ impl NoticeLog {
     pub fn click_select(&mut self, line: usize) -> bool {
         const FIRST_ROW_LINE: usize = 2;
         let Some(in_window) = line.checked_sub(FIRST_ROW_LINE) else { return false };
+        if in_window >= self.height.max(1) {
+            return false;
+        }
         let idx = in_window + self.scroll;
         if idx >= self.entries.len() || idx == self.selected {
             return false;

@@ -219,7 +219,7 @@ fn parse_context(text: &str) -> Option<usize> {
             None => (text.as_str(), 1),
         },
     };
-    digits.trim().parse::<usize>().ok().map(|n| n * scale).filter(|&n| n > 0)
+    digits.trim().parse::<usize>().ok().and_then(|n| n.checked_mul(scale)).filter(|&n| n > 0)
 }
 
 #[derive(Debug, Clone)]

@@ -575,7 +575,7 @@ fn blacklisted_shell_reason(cmd: &str) -> Option<&'static str> {
 pub fn url_host(url: &str) -> Option<String> {
     let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = match host_port.strip_prefix('[') {
         Some(inner) => inner.split(']').next()?,
@@ -668,7 +668,7 @@ fn named_paths(tool: &str, args_json: &str) -> Vec<String> {
         // to look. A content regex is not a path and is not judged as one.
         crate::registry::Touches::Search => {
             push(&mut out, args.get("path"));
-            if args.get("mode").and_then(|m| m.as_str()) == Some("files") {
+            if args.get("mode").and_then(|m| m.as_str()).is_some_and(|m| m.trim().eq_ignore_ascii_case("files")) {
                 let pattern = args.get("pattern").and_then(|p| p.as_str()).unwrap_or("");
                 let fixed = pattern.split(['*', '?', '[', '{']).next().unwrap_or("");
                 if !fixed.is_empty() {
@@ -686,7 +686,11 @@ fn named_paths(tool: &str, args_json: &str) -> Vec<String> {
 /// folder; unresolved symlinks are never treated as project files.
 pub fn path_is_inside(root: &std::path::Path, raw: &str) -> bool {
     use std::path::{Component, PathBuf};
-    let joined = crate::paths::resolve_path(root, raw);
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let root = canonicalise_best_effort(root);
+    let joined = crate::paths::resolve_path(&root, raw);
     let mut normal = PathBuf::new();
     for component in joined.components() {
         match component {
@@ -704,7 +708,6 @@ pub fn path_is_inside(root: &std::path::Path, raw: &str) -> bool {
             }
         }
     }
-    let root = canonicalise_best_effort(root);
     normal.starts_with(&root)
 }
 
@@ -845,7 +848,7 @@ fn read_only_segment(root: &std::path::Path, segment: &str) -> bool {
         // `--compress-program` runs one.
         "sort" => !args.iter().any(|a| long_option_prefix_of(a, &["output", "compress-program"]) || short_cluster_has(a, 'o')),
         "tree" => !args.iter().any(|a| long_option_prefix_of(a, &["output"]) || short_cluster_has(a, 'o')),
-        "file" => !has(&["-C", "--compile"]),
+        "file" => !args.iter().any(|a| long_option_prefix_of(a, &["compile"]) || short_cluster_has(a, 'C')),
         "find" => !has(&["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]),
         "git" => read_only_git(args),
         _ => false,
@@ -884,13 +887,13 @@ fn read_only_git(args: &[String]) -> bool {
 
 /// `memory view` reads; every other command can write. A malformed call is
 /// treated as a write (fail closed), and the handler will refuse it anyway.
-fn json_field(args_json: &str, key: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(args_json).ok()?;
-    value.get(key)?.as_str().map(str::to_string)
+fn json_field(args_json: &str, tool: &str, key: &str) -> Option<String> {
+    let value = flashagent_llm::effective_args(args_json, tool)?;
+    value.get(key)?.as_str().map(|s| s.trim().to_ascii_lowercase())
 }
 
 fn memory_view(args_json: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(args_json) else { return false };
+    let Some(value) = flashagent_llm::effective_args(args_json, "memory") else { return false };
     value
         .get("command")
         .and_then(|c| c.as_str())
@@ -898,31 +901,48 @@ fn memory_view(args_json: &str) -> bool {
 }
 
 fn blacklisted_segment(segment: &str) -> Option<&'static str> {
-    // As the shell will run it: `r''m` and `\rm` are rm.
-    let words: Vec<String> = segment.split_whitespace().map(shell_word).collect();
+    // As the shell will run it: `r''m` and `\rm` are rm. Strip leading group
+    // delimiters `(`, `{` so `(rm -rf /)` and `{ rm -rf /; }` cannot hide the verb.
+    let words: Vec<String> = segment
+        .split_whitespace()
+        .map(shell_word)
+        .map(|w| w.trim_start_matches(['(', '{']).trim_end_matches([')', '}', ';']).to_string())
+        .filter(|w| !w.is_empty() && w != "!")
+        .collect();
     let mut rest: &[String] = &words;
     // Through what only runs the command after it: `VAR=x rm`, `command rm`,
     // `env A=b rm`, `nice -n 5 rm`, `xargs rm`. An interpreter told to run a
     // string (`sh -c '...'`, `eval '...'`) runs whatever is in it, so it is
     // dangerous on its own. A bare `sh script.sh` / `source script.sh` is not.
     loop {
-        match rest.first().map(String::as_str) {
-            Some(w) if w.contains('=') && !w.starts_with('-') => rest = &rest[1..],
+        let head = rest.first().map(|w| w.rsplit('/').next().unwrap_or(w.as_str()));
+        match head {
+            Some(w) if rest[0].contains('=') && !w.starts_with('-') => rest = &rest[1..],
             Some("command" | "builtin" | "exec" | "env" | "nice" | "nohup" | "time" | "timeout" | "xargs" | "stdbuf") => {
                 rest = &rest[1..];
                 while rest.first().is_some_and(|w| w.starts_with('-') || w.parse::<f64>().is_ok()) {
                     rest = &rest[1..];
                 }
             }
-            // `sh -c` / `bash -c` / ... run an arbitrary string, not a file.
-            Some("sh" | "bash" | "dash" | "zsh")
-                if rest.len() >= 2 && matches!(rest[1].as_str(), "-c" | "-e" | "--command") =>
-            {
-                return Some("an interpreter with -c runs an arbitrary string");
+            // `sh -c` / `bash -lc` / `/bin/sh --norc -c` run an arbitrary string, not a file.
+            Some("sh" | "bash" | "dash" | "zsh") => {
+                rest = &rest[1..];
+                while let Some(flag) = rest.first().filter(|w| w.starts_with('-')) {
+                    if flag == "--command" || short_cluster_has(flag, 'c') || short_cluster_has(flag, 'e') {
+                        return Some("an interpreter with -c runs an arbitrary string");
+                    }
+                    rest = &rest[1..];
+                    if flag == "--" {
+                        break;
+                    }
+                }
+                while rest.first().is_some_and(|w| w.parse::<f64>().is_ok()) {
+                    rest = &rest[1..];
+                }
             }
             // `eval` runs its argument as code.
             Some("eval") if rest.len() >= 2 => return Some("eval runs an arbitrary string"),
-            Some("sh" | "bash" | "dash" | "zsh" | "source" | ".") => {
+            Some("source" | ".") => {
                 rest = &rest[1..];
                 while rest.first().is_some_and(|w| w.starts_with('-') || w.parse::<f64>().is_ok()) {
                     rest = &rest[1..];
@@ -1085,11 +1105,11 @@ impl PermissionState {
         let network_call = call.name == "web_fetch"
             || (call.name == "web"
                 && matches!(
-                    args.get("action").and_then(|a| a.as_str()).unwrap_or("").trim(),
+                    args.get("action").and_then(|a| a.as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str(),
                     "fetch" | "request"
                 ));
         let interaction_open = call.name == "user_interaction"
-            && args.get("mode").and_then(|m| m.as_str()) == Some("open");
+            && args.get("mode").and_then(|m| m.as_str()).is_some_and(|m| m.trim().eq_ignore_ascii_case("open"));
         if !network_call && !interaction_open {
             return None;
         }
@@ -1097,8 +1117,10 @@ impl PermissionState {
             args.get("target").and_then(|t| t.as_str())?
         } else {
             args.get("url")?.as_str()?
-        };
-        if interaction_open && !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+        }
+        .trim();
+        let lower_url = raw_url.to_ascii_lowercase();
+        if interaction_open && !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
             return None;
         }
         let host = url_host(raw_url)?;
@@ -1264,25 +1286,25 @@ impl PermissionState {
         // the tool Read so a view is not put behind an approval card.
         let category = if call.name == "memory" && !memory_view(&call.args_json) {
             Category::Write
-        } else if call.name == "task" && json_field(&call.args_json, "action").as_deref() == Some("stop") {
+        } else if call.name == "task" && json_field(&call.args_json, &call.name, "action").as_deref() == Some("stop") {
             // Stopping a process changes the world; listing or reading one
             // does not.
             Category::Write
         } else if call.name == "user_interaction"
-            && json_field(&call.args_json, "mode").as_deref() == Some("handoff")
+            && json_field(&call.args_json, &call.name, "mode").as_deref() == Some("handoff")
         {
             // The person edits the file, but the file still changes.
             Category::Write
         } else if call.name == "web"
-            && json_field(&call.args_json, "action").as_deref() == Some("request")
-            && !matches!(json_field(&call.args_json, "method").as_deref().unwrap_or("GET"), "GET" | "HEAD")
+            && json_field(&call.args_json, &call.name, "action").as_deref() == Some("request")
+            && !matches!(json_field(&call.args_json, &call.name, "method").as_deref().unwrap_or("get"), "get" | "head")
         {
             // A body sent to someone else's server is not a read, even though
             // it leaves no file here.
             Category::Write
         } else if call.name == "github"
             && !matches!(
-                json_field(&call.args_json, "action").as_deref().unwrap_or(""),
+                json_field(&call.args_json, &call.name, "action").as_deref().unwrap_or(""),
                 // Reading a tracker is a read: search, list, get, commits, a
                 // repository file, a commit diff. Everything else publishes.
                 // Without this arm the registry's `Category::Read` let a model
@@ -1346,8 +1368,9 @@ impl PermissionState {
                     PermissionMode::Yolo | PermissionMode::Bypass => Verdict::Allow,
                     PermissionMode::Manual | PermissionMode::AcceptEdits if always => Verdict::Allow,
                     PermissionMode::Planning if cmd.as_deref().is_some_and(|c| {
-                        let root = self.project_root.lock().expect("root lock").clone();
-                        is_read_only_shell_under(root.as_deref().unwrap_or(std::path::Path::new("")), c)
+                        let root = self.project_root.lock().expect("root lock").clone()
+                            .or_else(|| std::env::current_dir().ok());
+                        root.as_deref().is_some_and(|r| is_read_only_shell_under(r, c))
                     }) =>
                     {
                         Verdict::Allow
@@ -2866,6 +2889,30 @@ mod tests {
         // `>` writes to a file: that's a side effect on its own, even without
         // an interpreter at the end of the pipe.
         assert!(smuggles_side_effects(&format!("echo {blob} | base64 -d > out.txt"), &[ShellDialect::Posix]));
+    }
+
+    #[test]
+    fn wrappers_subshells_and_casing_do_not_bypass_permissions() {
+        for cmd in [
+            "(rm -rf /)",
+            "{ rm -rf /; }",
+            "! rm -rf /",
+            "bash -lc 'rm -rf /'",
+            "/bin/sh --norc -c 'rm -rf /'",
+            "/usr/bin/sudo ls",
+        ] {
+            assert!(blacklisted_shell_reason(cmd).is_some(), "should be caught: {cmd}");
+        }
+        assert!(!is_read_only_shell_in(&here(), "file -bC magic", &[ShellDialect::Posix]));
+
+        let state = PermissionState::new(PermissionMode::Manual, Arc::new(DenyAllGate));
+        let ssrf = call("web", r#"{"action":"FETCH","url":"http://127.0.0.1/admin"}"#);
+        assert!(matches!(state.decide(&ssrf, || None), Verdict::NeedApproval { .. }), "uppercase FETCH must not bypass local-network guard");
+        let backslash_ssrf = call("web", r#"{"action":"fetch","url":"http://127.0.0.1\\@example.com"}"#);
+        assert!(matches!(state.decide(&backslash_ssrf, || None), Verdict::NeedApproval { .. }), "backslash URL must not bypass host extraction");
+        let planning = PermissionState::new(PermissionMode::Planning, Arc::new(DenyAllGate));
+        let wrapped_write = call("edit", r#"{"arguments":{"path":"src/main.rs","content":"x"}}"#);
+        assert!(matches!(planning.decide(&wrapped_write, || None), Verdict::Deny(_)));
     }
 
 }

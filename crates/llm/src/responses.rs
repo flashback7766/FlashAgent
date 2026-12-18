@@ -158,18 +158,21 @@ fn body(client: &Client, messages: &[ChatMessage], tools: &[ToolSpec], options: 
         })).collect());
     }
     if let Some(max) = options.max_tokens { body["max_output_tokens"] = json!(max); }
-    // A profile without an off rung must not promote an explicit disable.
-    let disabled = match options.custom_effort.as_deref() {
-        Some(effort) => effort.eq_ignore_ascii_case("off") || effort.eq_ignore_ascii_case("none"),
-        None => options.thinking == ThinkingEffort::Off,
-    };
-    let effort = if disabled { Some("none".to_string()) } else { client.resolve_effort(messages, options) };
-    if effort.is_some() || client.profile().is_some_and(|p| p.supported) {
-        // A provider-chosen effort still needs a readable summary; requesting
-        // one must not select an effort or turn an explicit `none` back on.
-        body["reasoning"] = json!({"summary": "auto"});
-        if let Some(effort) = effort {
-            body["reasoning"]["effort"] = json!(if effort == "off" { "none" } else { &effort });
+    let non_reasoning = client.profile().is_some_and(|p| !p.supported && !p.is_unreported());
+    if !non_reasoning {
+        // A profile without an off rung must not promote an explicit disable.
+        let disabled = match options.custom_effort.as_deref() {
+            Some(effort) => effort.eq_ignore_ascii_case("off") || effort.eq_ignore_ascii_case("none"),
+            None => options.thinking == ThinkingEffort::Off,
+        };
+        let effort = if disabled { Some("none".to_string()) } else { client.resolve_effort(messages, options) };
+        if effort.is_some() || client.profile().is_some_and(|p| p.supported) {
+            // A provider-chosen effort still needs a readable summary; requesting
+            // one must not select an effort or turn an explicit `none` back on.
+            body["reasoning"] = json!({"summary": "auto"});
+            if let Some(effort) = effort {
+                body["reasoning"]["effort"] = json!(if effort == "off" { "none" } else { &effort });
+            }
         }
     }
     // Local-model sampling presets are not GPT's tuned defaults. A Custom

@@ -448,7 +448,7 @@ fn wrap_line(line: &str, width: usize) -> Vec<(usize, &str)> {
     let mut last_space: Option<usize> = None;
     for (i, g) in line.grapheme_indices(true) {
         let w = g.width();
-        if cells + w > width && i > row_start {
+        while cells + w > width && i > row_start {
             let cut = last_space.filter(|&s| s > row_start).unwrap_or(i);
             rows.push((row_start, &line[row_start..cut]));
             row_start = cut;

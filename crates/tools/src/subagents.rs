@@ -181,16 +181,24 @@ impl ToolExec for UnifiedAgentTool {
 /// Other names are hidden from specs and refused before reaching `inner`.
 pub struct ToolSubset {
     inner: Arc<dyn ToolExec>,
-    allowed: Vec<String>,
+    /// `None` means unrestricted; `Some(list)` is a strict allowlist (empty = deny all).
+    allowed: Option<Vec<String>>,
 }
 
 impl ToolSubset {
     pub fn new(inner: Arc<dyn ToolExec>, allowed: &[String]) -> Self {
-        Self { inner, allowed: allowed.to_vec() }
+        Self { inner, allowed: (!allowed.is_empty()).then(|| allowed.to_vec()) }
+    }
+
+    pub fn strict(inner: Arc<dyn ToolExec>, allowed: Vec<String>) -> Self {
+        Self { inner, allowed: Some(allowed) }
     }
 
     fn allows(&self, name: &str) -> bool {
-        self.allowed.is_empty() || self.allowed.iter().any(|a| a == name)
+        match &self.allowed {
+            None => true,
+            Some(list) => list.iter().any(|a| a == name),
+        }
     }
 }
 
@@ -263,7 +271,12 @@ impl SubagentToolFactory for BuiltinSubagentFactory {
         } else {
             tools.iter().filter(|n| n.as_str() != "user_interaction").cloned().collect()
         };
-        let subset = ToolSubset::new(self.tools.clone(), &allowed);
+        let subset = ToolSubset::strict(self.tools.clone(), allowed);
+        // Only hand WritePreview to roles that are actually allowed to call `edit`:
+        // otherwise PermissionedTools::run_allowed executes PreparedEdit directly
+        // and bypasses ToolSubset.
+        let preview: Option<Arc<dyn flashagent_core::WritePreview>> =
+            if subset.allows("edit") { Some(self.tools.clone()) } else { None };
         // A child can only be given the tool to write to the others when it was
         // built with their mailbox; without one it works alone, which is still
         // a valid way to run a task.
@@ -275,7 +288,7 @@ impl SubagentToolFactory for BuiltinSubagentFactory {
         // task: a sibling that found something, or the parent.
         Arc::new(PermissionedTools::new(
             Arc::new(CompositeTools::new(executors)),
-            Some(self.tools.clone()),
+            preview,
             self.state.clone(),
         ))
     }

@@ -660,6 +660,10 @@ async fn watch(shared: Arc<Shared>, id: u32, child: Child, stop: oneshot::Receiv
         None => return,
     };
     guard.0 = None;
+    // Clear the reaped pid before drain_pumps so stop_all() cannot signal a reused pid.
+    if let Some(task) = shared.tasks.lock().get_mut(&id) {
+        task.pid = None;
+    }
     let [mut p1, mut p2] = pumps;
     drain_pumps(&mut p1, &mut p2).await;
     let notice = {
@@ -863,15 +867,23 @@ impl ShellRegistry {
     pub fn stop_all(&self) -> usize {
         let mut tasks = self.shared.tasks.lock();
         let mut stopped = 0;
-        for task in tasks.values_mut().filter(|t| t.state == TaskState::Running && !t.kill_requested) {
+        for task in tasks.values_mut().filter(|t| t.state == TaskState::Running) {
+            let pid = task.pid.take();
+            let stop = task.stop.take();
+            if pid.is_none() && stop.is_none() {
+                continue;
+            }
+            let newly_requested = !task.kill_requested;
             task.kill_requested = true;
-            if let Some(pid) = task.pid {
+            if let Some(pid) = pid {
                 kill_pid_tree(pid);
             }
-            if let Some(stop) = task.stop.take() {
+            if let Some(stop) = stop {
                 let _ = stop.send(());
             }
-            stopped += 1;
+            if newly_requested {
+                stopped += 1;
+            }
         }
         stopped
     }
