@@ -1,5 +1,11 @@
 # Changelog
 
+## b771 — Fix Windows and macOS Clippy checks for the ARM64 beta release
+
+- **Cross-platform builds.** Fixed an `unused_mut` warning on Windows in the
+  updater and an `unused_variables` warning on macOS in snapshot directory
+  traversal so the beta release and ARM64 builds publish cleanly.
+
 ## b770 — ARM64 builds for Termux and Arch Linux ARM, and a round of bug fixes
 
 - **ARM64 on phones and boards.** Releases now ship
