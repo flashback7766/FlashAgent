@@ -222,8 +222,9 @@ fn open_external(target: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", target]);
+        // Avoid `cmd /C start`: shell metacharacters (&, |, ^, %) in URLs would execute commands.
+        let mut c = Command::new("explorer.exe");
+        c.arg(target);
         c
     };
     #[cfg(target_os = "macos")]
@@ -232,7 +233,13 @@ fn open_external(target: &str) -> Result<(), String> {
         c.arg(target);
         c
     };
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    let mut command = {
+        let mut c = Command::new("termux-open");
+        c.arg(target);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     let mut command = {
         let mut c = Command::new("xdg-open");
         c.arg(target);

@@ -134,9 +134,145 @@ jobs:
           path: dist/*
           retention-days: 3
 
+  build-linux-arm64:
+    name: Build Linux ARM64 (Static musl — proot-distro, chroot, SBC)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install musl C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools zstd
+
+      - name: Build static Linux ARM64 binary
+        env:
+          FLASHAGENT_VERSION: ${{ github.ref_name }}
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          AR_aarch64_unknown_linux_musl: ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target aarch64-unknown-linux-musl -p flashagent-tui
+
+      - name: Strip, verify, and package Linux ARM64 binary
+        run: |
+          TAG="${{ github.ref_name }}"
+          BIN="target/aarch64-unknown-linux-musl/release/flashagent"
+          strip "${BIN}" || true
+          file "${BIN}"
+          # Static musl binary runs across glibc and musl distros (proot-distro, Alpine, Debian, Arch).
+          if ldd "${BIN}" 2>&1 | grep -q '=>'; then
+            echo "::error::${BIN} unexpectedly links shared libraries"
+            ldd "${BIN}"
+            exit 1
+          fi
+          "${BIN}" --version
+          mkdir -p dist
+          tar -czf "dist/flashagent-${TAG}-linux-aarch64.tar.gz" -C target/aarch64-unknown-linux-musl/release flashagent
+          cp "dist/flashagent-${TAG}-linux-aarch64.tar.gz" "dist/flashagent-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+          # Arch Linux ARM (.pkg.tar.zst)
+          RAW_VER="${TAG#v}"
+          ARCH_VER="${RAW_VER//[-+]/_}"
+          ARCH_DIR="/tmp/flashagent-arch-arm64"
+          rm -rf "${ARCH_DIR}"
+          mkdir -p "${ARCH_DIR}/usr/bin" "${ARCH_DIR}/usr/share/applications" "${ARCH_DIR}/usr/share/icons/hicolor/256x256/apps" "${ARCH_DIR}/usr/share/licenses/flashagent-bin"
+          cp "${BIN}" "${ARCH_DIR}/usr/bin/flashagent"
+          cp packaging/desktop/flashagent.desktop "${ARCH_DIR}/usr/share/applications/"
+          cp packaging/desktop/flashagent.png "${ARCH_DIR}/usr/share/icons/hicolor/256x256/apps/"
+          cp LICENSE "${ARCH_DIR}/usr/share/licenses/flashagent-bin/LICENSE"
+          FILE_SIZE=$(stat -c%s "${BIN}")
+          cat << EOF > "${ARCH_DIR}/.PKGINFO"
+          pkgname = flashagent-bin
+          pkgbase = flashagent-bin
+          pkgver = ${ARCH_VER}-1
+          pkgdesc = Fast, local-first autonomous AI coding agent in pure Rust
+          url = https://github.com/flashback7766/FlashAgent
+          builddate = $(date +%s)
+          packager = FlashAgent CI <https://github.com/flashback7766/FlashAgent>
+          size = ${FILE_SIZE}
+          arch = aarch64
+          license = MIT
+          provides = flashagent
+          EOF
+          tar --zstd -cf "dist/flashagent-bin-${ARCH_VER}-1-aarch64.pkg.tar.zst" -C "${ARCH_DIR}" .PKGINFO usr
+          rm -rf "${ARCH_DIR}"
+
+      - name: Upload Linux ARM64 Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-artifacts-arm64
+          path: dist/*
+          retention-days: 3
+
+  build-android-arm64:
+    name: Build Android / Termux ARM64 (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Android NDK toolchain
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK}" ] || [ ! -d "${NDK}" ]; then
+            echo "::error::Android NDK not found on runner"
+            exit 1
+          fi
+          TOOLCHAIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=${TOOLCHAIN}/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${TOOLCHAIN}/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "STRIP_ANDROID=${TOOLCHAIN}/llvm-strip" >> "$GITHUB_ENV"
+          # Modern NDKs dropped libgcc.a for libunwind.a; provide a redirect if a crate asks for -lgcc.
+          CLANG_LIB="$(find "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/lib/clang" -type d -path '*/lib/linux/aarch64' | head -n 1 || true)"
+          if [ -n "${CLANG_LIB}" ] && [ ! -f "${CLANG_LIB}/libgcc.a" ]; then
+            echo "INPUT(-lunwind)" > "${CLANG_LIB}/libgcc.a"
+          fi
+
+      - name: Build Android / Termux ARM64 binary
+        env:
+          FLASHAGENT_VERSION: ${{ github.ref_name }}
+          # 16 KB ELF page alignment keeps the binary runnable on Android 15+ devices.
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+        run: cargo build --release --target aarch64-linux-android -p flashagent-tui
+
+      - name: Strip, verify, and package Android ARM64 binary
+        run: |
+          TAG="${{ github.ref_name }}"
+          BIN="target/aarch64-linux-android/release/flashagent"
+          "${STRIP_ANDROID}" "${BIN}" || true
+          file "${BIN}"
+          readelf -d "${BIN}" | grep NEEDED || true
+          mkdir -p dist
+          tar -czf "dist/flashagent-${TAG}-android-aarch64.tar.gz" -C target/aarch64-linux-android/release flashagent
+          cp "dist/flashagent-${TAG}-android-aarch64.tar.gz" "dist/flashagent-${TAG}-aarch64-linux-android.tar.gz"
+
+      - name: Upload Android ARM64 Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-artifacts-arm64
+          path: dist/*
+          retention-days: 3
+
   publish-release:
     name: Publish GitHub Release
-    needs: [test, build-linux, build-windows, build-macos-arm64]
+    needs: [test, build-linux, build-linux-arm64, build-android-arm64, build-windows, build-macos-arm64]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -188,16 +324,18 @@ jobs:
           Local-first AI coding agent in native Rust. Full change list: [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/CHANGELOG.md).
 
           ### Install
-          - **Linux / macOS**: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | ${CHANNEL_ENV}bash\`
+          - **Linux / macOS / Termux**: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | ${CHANNEL_ENV}bash\`
           - **Windows**: \`irm https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.ps1 | iex\`
           - **Already installed**: \`flashagent --update\` (downloads are verified against \`SHA256SUMS\`)
 
           ### Packages
-          - Arch Linux: \`flashagent-bin-${VERSION}-1-x86_64.pkg.tar.zst\`
+          - Arch Linux: \`flashagent-bin-${VERSION}-1-x86_64.pkg.tar.zst\` · ARM64: \`flashagent-bin-${VERSION}-1-aarch64.pkg.tar.zst\`
           - Debian / Ubuntu: \`flashagent_${VERSION}-1_amd64.deb\`
           - AppImage: \`FlashAgent-${VERSION}-x86_64.AppImage\`
           - Void Linux: \`flashagent-${VERSION}-void-linux-x86_64.tar.gz\`
-          - Generic Linux: \`flashagent-${VERSION}-linux-x86_64.tar.gz\`
+          - Generic Linux (x86_64): \`flashagent-${VERSION}-linux-x86_64.tar.gz\`
+          - Linux ARM64 (static musl — Arch ARM, proot-distro, chroot, SBC): \`flashagent-${VERSION}-linux-aarch64.tar.gz\`
+          - Android / Termux ARM64: \`flashagent-${VERSION}-android-aarch64.tar.gz\`
           - Windows: \`flashagent-windows-${VERSION}-x86_64.zip\` (raw \`flashagent-windows-x86_64.exe\` for the updater)
           - macOS: \`flashagent-macos-${VERSION}-aarch64.tar.gz\` (Apple Silicon)
           EOF

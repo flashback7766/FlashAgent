@@ -141,46 +141,41 @@ fn extract_release_version(rel: &GitHubRelease) -> String {
 
 /// For the current OS and architecture.
 fn find_platform_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        if let Some(a) = assets.iter().find(|a| a.name.contains("flashagent") && a.name.contains("linux-x86_64") && !a.name.ends_with(".tar.gz") && !a.name.ends_with(".zst") && !a.name.ends_with(".deb")) {
-            return Some(a);
-        }
-        if let Some(a) = assets.iter().find(|a| a.name.contains("linux") && a.name.contains("x86_64") && a.name.ends_with(".tar.gz") && !a.name.contains("void")) {
-            return Some(a);
-        }
-    }
+    find_platform_asset_for(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        if let Some(a) = assets.iter().find(|a| a.name.ends_with(".exe") && a.name.contains("windows")) {
-            return Some(a);
+fn find_platform_asset_for<'a>(assets: &'a [ReleaseAsset], os: &str, arch: &str) -> Option<&'a ReleaseAsset> {
+    match (os, arch) {
+        ("linux", "x86_64") => {
+            if let Some(a) = assets.iter().find(|a| a.name.contains("flashagent") && a.name.contains("linux-x86_64") && !a.name.ends_with(".tar.gz") && !a.name.ends_with(".zst") && !a.name.ends_with(".deb")) {
+                return Some(a);
+            }
+            assets.iter().find(|a| a.name.contains("linux") && a.name.contains("x86_64") && a.name.ends_with(".tar.gz") && !a.name.contains("void") && !a.name.contains("android"))
         }
-        if let Some(a) = assets.iter().find(|a| a.name.contains("windows") && (a.name.contains("x86_64") || a.name.contains("amd64")) && a.name.ends_with(".zip")) {
-            return Some(a);
+        ("linux", "aarch64") => {
+            assets.iter().find(|a| a.name.contains("linux") && (a.name.contains("aarch64") || a.name.contains("arm64")) && a.name.ends_with(".tar.gz") && !a.name.contains("void") && !a.name.contains("android"))
         }
-        if let Some(a) = assets.iter().find(|a| a.name.contains("windows") && a.name.ends_with(".zip")) {
-            return Some(a);
+        ("android", "aarch64") => {
+            assets.iter().find(|a| a.name.contains("android") && (a.name.contains("aarch64") || a.name.contains("arm64")) && a.name.ends_with(".tar.gz"))
         }
+        ("windows", "x86_64") => {
+            if let Some(a) = assets.iter().find(|a| a.name.ends_with(".exe") && a.name.contains("windows")) {
+                return Some(a);
+            }
+            if let Some(a) = assets.iter().find(|a| a.name.contains("windows") && (a.name.contains("x86_64") || a.name.contains("amd64")) && a.name.ends_with(".zip")) {
+                return Some(a);
+            }
+            assets.iter().find(|a| a.name.contains("windows") && a.name.ends_with(".zip"))
+        }
+        ("macos", "aarch64") => {
+            assets.iter().find(|a| a.name.contains("macos") && (a.name.contains("aarch64") || a.name.contains("arm64")) && a.name.ends_with(".tar.gz"))
+        }
+        ("macos", "x86_64") => {
+            assets.iter().find(|a| a.name.contains("macos") && a.name.contains("x86_64") && a.name.ends_with(".tar.gz"))
+        }
+        // No fallback to "any archive": it would install a binary for another platform.
+        _ => None,
     }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        if let Some(a) = assets.iter().find(|a| a.name.contains("macos") && (a.name.contains("aarch64") || a.name.contains("arm64")) && a.name.ends_with(".tar.gz")) {
-            return Some(a);
-        }
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        if let Some(a) = assets.iter().find(|a| a.name.contains("macos") && a.name.contains("x86_64") && a.name.ends_with(".tar.gz")) {
-            return Some(a);
-        }
-    }
-
-    // No fallback to "any archive": it would install a binary for another platform.
-    let _ = assets;
-    None
 }
 
 /// By [`crate::version`] ordering. Unparseable versions are never a downgrade.
@@ -390,7 +385,21 @@ pub(crate) fn installed_beside_parked(exe: &Path) -> Option<PathBuf> {
 /// install.ps1 puts it. Never a bare name, which would land in whatever
 /// folder FlashAgent was started from.
 fn resolve_install_target() -> anyhow::Result<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(mut exe) = std::env::current_exe() {
+        // When another window already replaced the binary, /proc/self/exe
+        // reports "<path> (deleted)"; strip the suffix so we never write a
+        // literal "... (deleted)" file beside the real binary.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if !exe.exists() {
+            if let Some(name) = exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(" (deleted)"))
+                .map(str::to_string)
+            {
+                exe.set_file_name(name);
+            }
+        }
         let real_path = std::fs::canonicalize(&exe).unwrap_or(exe);
         let real_path = installed_beside_parked(&real_path).unwrap_or(real_path);
         if is_writable(&real_path) {
@@ -400,7 +409,11 @@ fn resolve_install_target() -> anyhow::Result<PathBuf> {
 
     #[cfg(windows)]
     let fallback = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("FlashAgent").join("flashagent.exe"));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    let fallback = std::env::var_os("PREFIX")
+        .map(|p| PathBuf::from(p).join("bin").join("flashagent"))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("bin").join("flashagent")));
+    #[cfg(all(not(windows), not(target_os = "android")))]
     let fallback = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("bin").join("flashagent"));
     let Some(target) = fallback else {
         anyhow::bail!("the folder of the running FlashAgent cannot be written to, and there is no per-user folder to install into");
@@ -671,6 +684,7 @@ pub async fn download_and_apply_with_progress(
     let payload = off_runtime(move || check_checksum(&asset, &payload, &expected).map(|()| payload)).await?;
 
     on_progress(UpdateProgress::Installing);
+    let asset_name_for_slot = asset_name.to_string();
     let asset = asset_name.to_string();
     let target_path = off_runtime(move || {
         let binary_bytes = extract_binary_bytes(&asset, &payload)?;
@@ -680,7 +694,10 @@ pub async fn download_and_apply_with_progress(
     })
     .await?;
     if let Ok(mut installed) = INSTALLED_THIS_RUN.lock() {
-        *installed = Some(current_version().to_string());
+        let target = crate::Version::find_in(&asset_name_for_slot)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| asset_name_for_slot);
+        *installed = Some(target);
     }
     Ok(target_path)
 }
@@ -1155,5 +1172,21 @@ mod tests {
     #[test]
     fn test_is_dev_mode_detects_cargo_env() {
         assert!(is_dev_mode(), "is_dev_mode must be true during cargo test / dev checkout");
+    }
+
+    #[test]
+    fn arm64_linux_and_android_pick_their_own_archives() {
+        let asset = |name: &str| ReleaseAsset { name: name.into(), browser_download_url: format!("https://example.com/{name}") };
+        let assets = vec![
+            asset("flashagent-b778-android-aarch64.tar.gz"),
+            asset("flashagent-b778-aarch64-linux-android.tar.gz"),
+            asset("flashagent-b778-linux-aarch64.tar.gz"),
+            asset("flashagent-b778-aarch64-unknown-linux-musl.tar.gz"),
+            asset("flashagent-bin-b778-1-aarch64.pkg.tar.zst"),
+            asset("flashagent-b778-linux-x86_64.tar.gz"),
+        ];
+        assert_eq!(find_platform_asset_for(&assets, "linux", "aarch64").map(|a| a.name.as_str()), Some("flashagent-b778-linux-aarch64.tar.gz"));
+        assert_eq!(find_platform_asset_for(&assets, "android", "aarch64").map(|a| a.name.as_str()), Some("flashagent-b778-android-aarch64.tar.gz"));
+        assert_eq!(find_platform_asset_for(&assets, "linux", "x86_64").map(|a| a.name.as_str()), Some("flashagent-b778-linux-x86_64.tar.gz"));
     }
 }

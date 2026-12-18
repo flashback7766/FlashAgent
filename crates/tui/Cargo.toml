@@ -24,6 +24,9 @@ anyhow = { workspace = true }
 crossterm = "0.28"
 unicode-width = { workspace = true }
 unicode-segmentation = { workspace = true }
+
+# arboard has no Android backend; Termux uses termux-clipboard-* and OSC 52.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = "3.6.1"
 
 [dev-dependencies]

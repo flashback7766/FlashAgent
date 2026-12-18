@@ -93,6 +93,11 @@ pub(crate) fn redact_secrets(text: &str) -> String {
         let mut from = 0;
         while let Some(rel) = out[from..].find(prefix) {
             let at = from + rel;
+            // Skip mid-word matches such as `flask-sqlalchemy` or `task-scheduler`.
+            if at > 0 && out.as_bytes()[at - 1].is_ascii_alphanumeric() {
+                from = at + prefix.len();
+                continue;
+            }
             // A token is the run of key characters after the prefix; everything
             // from the first one that cannot belong to a key is the user's text
             // again, so words like "sk-learn" or "sketch" are left alone.
@@ -250,13 +255,22 @@ fn claim_session_in(dir: &std::path::Path, session_id: &str) -> Option<SessionCl
 }
 
 fn holder_is_alive(path: &std::path::Path) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let Ok(text) = std::fs::read_to_string(path) else { return false };
-        let Ok(pid) = text.trim().parse::<u32>() else { return false };
+        let trimmed = text.trim();
+        // A newly created lock file may be momentarily empty before the holder writes its PID.
+        if trimmed.is_empty() {
+            return std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < std::time::Duration::from_secs(3));
+        }
+        let Ok(pid) = trimmed.parse::<u32>() else { return false };
         std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         // No /proc to ask whether that pid is still there, and a lock we cannot
         // check is honoured for half a day — longer than any session — and then
@@ -273,6 +287,7 @@ fn holder_is_alive(path: &std::path::Path) -> bool {
 
 /// `turn_in_flight` says the history ends in the middle of a turn, which is
 /// recorded in the file so a reader can tell a finished answer from half of one.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_session_in(
     base_dir: &std::path::Path,
@@ -364,13 +379,15 @@ pub(crate) fn save_on_exit(
     history: &[ChatMessage],
     archive: &[ChatMessage],
     title: Option<&str>,
+    usage: Option<&flashagent_core::cost::UsageTotals>,
 ) -> Result<String, String> {
     let dir = sessions_dir();
-    save_on_exit_with(dir.as_deref(), session_id, model, cwd, history, archive, title)
+    save_on_exit_with(dir.as_deref(), session_id, model, cwd, history, archive, title, usage)
 }
 
 /// The exit save, with the folder named rather than looked up, so a test can
 /// check that it keeps the archive the same way the autosave does.
+#[allow(clippy::too_many_arguments)]
 fn save_on_exit_with(
     dir: Option<&std::path::Path>,
     session_id: &str,
@@ -379,16 +396,17 @@ fn save_on_exit_with(
     history: &[ChatMessage],
     archive: &[ChatMessage],
     title: Option<&str>,
+    usage: Option<&flashagent_core::cost::UsageTotals>,
 ) -> Result<String, String> {
     let why = match dir {
-        Some(dir) => match save_session_in(dir, session_id, model, cwd, history, archive, false, title) {
+        Some(dir) => match save_session_full_in(dir, session_id, model, cwd, history, archive, false, title, usage) {
             Ok(_) => return Ok(session_id.to_string()),
             Err(why) => why,
         },
         None => tr("no home directory to save sessions in").to_string(),
     };
     let spare = std::env::temp_dir().join("flashagent-unsaved");
-    match save_session_in(&spare, session_id, model, cwd, history, archive, false, title) {
+    match save_session_full_in(&spare, session_id, model, cwd, history, archive, false, title, usage) {
         Ok(path) => Err(tr_fill(
             "{why}.\nA copy was written to {path}. Move it into ~/.flashagent/sessions/ to resume it.",
             &[("why", &why), ("path", &path.display().to_string())],
@@ -995,7 +1013,7 @@ mod session_tests {
         let dir = tempfile::tempdir().unwrap();
         let history = vec![ChatMessage::system("sys"), ChatMessage::user("the latest question")];
         let archive = vec![ChatMessage::user("words the summary replaced")];
-        save_on_exit_with(Some(dir.path()), "s", "m", "~/p", &history, &archive, None).unwrap();
+        save_on_exit_with(Some(dir.path()), "s", "m", "~/p", &history, &archive, None, None).unwrap();
         let saved = read_session(dir.path(), "s").unwrap();
         assert_eq!(saved.archive.len(), 1, "the archive of the earlier turns is gone");
         assert!(saved.archive[0].content.contains("words the summary replaced"));

@@ -26,7 +26,7 @@ ask() {
   [ "$answer" = "y" ] || [ "$answer" = "yes" ]
 }
 
-for candidate in "$(command -v flashagent 2>/dev/null || true)" "${HOME}/.local/bin/flashagent" "/usr/local/bin/flashagent"; do
+for candidate in "$(command -v flashagent 2>/dev/null || true)" "${PREFIX:+${PREFIX}/bin/flashagent}" "${HOME}/.local/bin/flashagent" "/usr/local/bin/flashagent"; do
   if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" --version >/dev/null 2>&1; then
     exec "$candidate" --uninstall <"$TTY"
   fi
@@ -36,7 +36,8 @@ echo "No working flashagent binary found; removing what the installer put down."
 echo ""
 
 removed=""
-for dir in "${HOME}/.local/bin" "/usr/local/bin"; do
+for dir in "${PREFIX:+${PREFIX}/bin}" "${HOME}/.local/bin" "/usr/local/bin"; do
+  [ -n "$dir" ] || continue
   for name in flashagent flashagent-tui flashagent.old; do
     target="${dir}/${name}"
     if [ -e "$target" ] || [ -L "$target" ]; then

@@ -320,7 +320,7 @@ impl SnapshotStore {
         let mut retained = HashSet::new();
         let mut doomed = Vec::new();
         for file in taken_back.iter().flat_map(|t| &t.files) {
-            if failed.contains(&file.path) && retained.insert(file.path.clone()) {
+            if failed.contains(&file.path) && !matches!(file.before, Before::TooLarge) && retained.insert(file.path.clone()) {
                 pending.push(file.clone());
             } else if let Before::Blob(name) = &file.before {
                 doomed.push(name.clone());
@@ -459,12 +459,20 @@ fn open_directory(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let mut dir = std::fs::File::open("/")?;
-    for part in path.components() {
-        let name = match part {
-            Component::RootDir => continue,
-            Component::Normal(name) => std::ffi::CString::new(name.as_bytes())?,
-            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "snapshot path is not absolute and normalized")),
-        };
+    let parts: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::RootDir => None,
+            Component::Normal(name) => Some(Ok(name)),
+            _ => Some(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "snapshot path is not absolute and normalized",
+            ))),
+        })
+        .collect::<std::io::Result<_>>()?;
+    for (idx, part) in parts.iter().enumerate() {
+        let name = std::ffi::CString::new(part.as_bytes())?;
+        let is_last = idx + 1 == parts.len();
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // Every component is opened relative to the directory already held;
         // replacing a parent with a symlink cannot redirect the next open. The
@@ -473,6 +481,14 @@ fn open_directory(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
         // refusing a symlink here refuses a swap, not how the machine is
         // spelled.
         let mut fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        // On Android/Termux, ancestors like `/data` and `/data/data` are 0771
+        // (search-only, no read bit), so O_RDONLY returns EACCES. O_PATH only
+        // requires search permission and works with openat/fstatat/mkdirat.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if fd < 0 && !is_last && std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied {
+            let path_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), path_flags) };
+        }
         if fd < 0 && create && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
             if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
                 let e = std::io::Error::last_os_error();
@@ -481,7 +497,12 @@ fn open_directory(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
             fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
             if fd < 0 { return Err(std::io::Error::last_os_error()); }
             let next = unsafe { std::fs::File::from_raw_fd(fd) };
-            dir.sync_all()?;
+            // O_PATH descriptors do not support fsync; ignore EBADF on those.
+            if let Err(e) = dir.sync_all() {
+                if e.raw_os_error() != Some(libc::EBADF) {
+                    return Err(e);
+                }
+            }
             dir = next;
             continue;
         }

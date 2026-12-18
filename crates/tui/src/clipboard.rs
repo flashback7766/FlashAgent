@@ -5,6 +5,7 @@ use std::io::IsTerminal as _;
 use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+#[cfg(not(target_os = "android"))]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -68,6 +69,7 @@ fn pipe_to(command: &mut Command, text: &str) -> bool {
 /// and then dropped it reported success and left the buffer empty on a session
 /// with no manager to take the data - Hyprland reached through XWayland - while
 /// the screen said the text had been copied.
+#[cfg(not(target_os = "android"))]
 fn copy_with_arboard(text: &str) -> bool {
     static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
     let mut held = CLIPBOARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -78,6 +80,11 @@ fn copy_with_arboard(text: &str) -> bool {
         Some(cb) => cb.set_text(text.to_string()).is_ok(),
         None => false,
     }
+}
+
+#[cfg(target_os = "android")]
+fn copy_with_arboard(_text: &str) -> bool {
+    false
 }
 
 /// A selection on Linux belongs to the connection that set it and dies with
@@ -102,6 +109,8 @@ fn copy_with_system_tool(text: &str) -> bool {
         Command::new("pbcopy")
     } else if cfg!(target_os = "windows") {
         Command::new("clip")
+    } else if cfg!(target_os = "android") {
+        Command::new("termux-clipboard-set")
     } else {
         return false;
     };
@@ -144,10 +153,24 @@ pub fn set_clipboard_text(text: &str) -> bool {
 }
 
 fn read_via_backends() -> Option<String> {
+    #[cfg(not(target_os = "android"))]
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if let Ok(s) = cb.get_text() {
             if !s.is_empty() {
                 return Some(s);
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(output) = Command::new("termux-clipboard-get").output() {
+            if output.status.success() {
+                if let Ok(s) = String::from_utf8(output.stdout) {
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
             }
         }
     }
@@ -334,23 +357,37 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         let le16 = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) as u32;
         return Some((le16(&bytes[6..8]), le16(&bytes[8..10])));
     }
-    // BMP: little-endian 32-bit size at byte 18.
+    // BMP: little-endian 32-bit size at byte 18; height is signed (negative = top-down DIB).
     if bytes.len() > 26 && bytes.starts_with(b"BM") {
         let le32 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        return Some((le32(&bytes[18..22]), le32(&bytes[22..26])));
+        let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return Some((le32(&bytes[18..22]), height));
     }
     // JPEG: walk the segments to a start-of-frame marker.
     if bytes.len() > 4 && bytes.starts_with(&[0xFF, 0xD8]) {
         let mut i = 2;
-        while i + 9 < bytes.len() {
+        while i + 1 < bytes.len() {
             if bytes[i] != 0xFF {
                 i += 1;
                 continue;
             }
+            while i + 1 < bytes.len() && bytes[i + 1] == 0xFF {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                break;
+            }
             let marker = bytes[i + 1];
-            // SOF0..SOF15, minus the four that are not frame headers.
-            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            // Standalone markers carry no length field.
+            if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD9) {
+                i += 2;
+                continue;
+            }
+            if i + 9 < bytes.len() && (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
                 return Some((be16(&bytes[i + 7..i + 9]), be16(&bytes[i + 5..i + 7])));
+            }
+            if i + 4 > bytes.len() {
+                break;
             }
             let len = be16(&bytes[i + 2..i + 4]) as usize;
             if len < 2 {

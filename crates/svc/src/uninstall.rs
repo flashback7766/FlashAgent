@@ -370,10 +370,12 @@ fn remove_binary(binary: &Path) -> std::io::Result<()> {
         }
     }
     std::fs::remove_file(binary)?;
-    #[cfg(windows)]
-    if let Some(parent) = binary.parent().filter(|p| p.ends_with("Programs\\FlashAgent") || p.ends_with("FlashAgent")) {
+    if let Some(parent) = binary.parent() {
         crate::updater::remove_stale_backups(parent);
-        let _ = std::fs::remove_dir(parent);
+        #[cfg(windows)]
+        if parent.ends_with("Programs\\FlashAgent") || parent.ends_with("FlashAgent") {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
     Ok(())
 }
@@ -426,11 +428,15 @@ pub fn run_interactive(assume_yes: bool) -> anyhow::Result<()> {
     let mut input = stdin.lock();
     let mut out = std::io::stdout();
 
+    let needs_sudo = !cfg!(target_os = "android")
+        && std::env::var_os("TERMUX_VERSION").is_none()
+        && !Command::new("id").arg("-u").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
     println!("Uninstall FlashAgent\n");
     match &plan.package {
         Some((manager, name)) => {
             println!("  Installed by {}: package {name}", manager.label());
-            println!("  It will be removed with: sudo {}", manager.remove_command(name).join(" "));
+            let prefix = if needs_sudo { "sudo " } else { "" };
+            println!("  It will be removed with: {prefix}{}", manager.remove_command(name).join(" "));
         }
         None => {
             println!("  Program:");
@@ -472,8 +478,7 @@ pub fn run_interactive(assume_yes: bool) -> anyhow::Result<()> {
 
     if let Some((manager, name)) = &plan.package {
         let mut command = manager.remove_command(name);
-        let is_root = Command::new("id").arg("-u").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
-        if !is_root {
+        if needs_sudo {
             command.insert(0, "sudo".to_string());
         }
         let status = Command::new(&command[0]).args(&command[1..]).status()?;
@@ -488,11 +493,14 @@ pub fn run_interactive(assume_yes: bool) -> anyhow::Result<()> {
     for dir in plan.binaries.iter().filter_map(|b| b.parent()) {
         // `fish_add_path -U` keeps the folder in a universal variable, not a file.
         if !dir_has_files(dir) {
-            let script = format!(
-                "if set -l i (contains -i -- '{}' $fish_user_paths); set -Ue fish_user_paths[$i]; end",
-                dir.display()
-            );
-            let _ = Command::new("fish").args(["-c", &script]).output();
+            let _ = Command::new("fish")
+                .args([
+                    "-c",
+                    "if set -l i (contains -i -- $argv[1] $fish_user_paths); set -Ue fish_user_paths[$i]; end",
+                    "--",
+                ])
+                .arg(dir)
+                .output();
         }
     }
     #[cfg(windows)]

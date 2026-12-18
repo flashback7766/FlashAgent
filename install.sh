@@ -13,10 +13,18 @@ fi
 # INSTALL_DIR=<folder>      where to put the binary
 REPO="flashback7766/FlashAgent"
 
-# INSTALL_DIR or BIN_DIR if set; system-wide for root, user-local otherwise.
+# Detect native Android / Termux (outside proot-distro).
+IS_ANDROID=0
+if [ "$(uname -o 2>/dev/null || true)" = "Android" ] || [ -n "${TERMUX_VERSION:-}" ]; then
+  IS_ANDROID=1
+fi
+
+# INSTALL_DIR or BIN_DIR if set; Termux $PREFIX/bin on Android, system-wide for root, user-local otherwise.
 if [ -z "${INSTALL_DIR:-}" ]; then
   if [ -n "${BIN_DIR:-}" ]; then
     INSTALL_DIR="${BIN_DIR}"
+  elif [ "${IS_ANDROID}" -eq 1 ] && [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/bin" ]; then
+    INSTALL_DIR="${PREFIX}/bin"
   elif [ "$(id -u)" -eq 0 ]; then
     INSTALL_DIR="/usr/local/bin"
   else
@@ -40,8 +48,8 @@ for tool in tar gzip; do
     MISSING="${MISSING} ${tool}"
   fi
 done
-# Alpine is musl-based; the release binary needs the glibc compatibility layer.
-if [ -f /etc/alpine-release ]; then
+# Alpine is musl-based; the x86_64 release binary links glibc, while aarch64 is static musl.
+if [ -f /etc/alpine-release ] && [ "$(uname -m)" = "x86_64" ]; then
   if ! apk info -e gcompat >/dev/null 2>&1 && [ ! -e /lib/ld-linux-x86-64.so.2 ]; then
     MISSING="${MISSING} gcompat"
   fi
@@ -50,7 +58,9 @@ fi
 if [ -n "${MISSING}" ]; then
   echo "Error: FlashAgent's installer needs:${MISSING}"
   echo "Install them, then run this installer again:"
-  if command -v apt-get >/dev/null 2>&1; then
+  if [ "${IS_ANDROID}" -eq 1 ] && command -v pkg >/dev/null 2>&1; then
+    echo "  pkg install -y${MISSING}"
+  elif command -v apt-get >/dev/null 2>&1; then
     echo "  sudo apt-get install -y${MISSING}"
   elif command -v dnf >/dev/null 2>&1; then
     echo "  sudo dnf install -y${MISSING}"
@@ -94,19 +104,33 @@ http_download() {
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+EXCLUDE_PATTERN='-void-'
 
 case "${OS}" in
   Linux)
-    case "${ARCH}" in
-      x86_64) ASSET_PATTERN="linux[^\"]*x86_64[^\"]*\.tar\.gz" ;;
-      *)
-        echo "Error: there is no prebuilt FlashAgent for Linux on ${ARCH} yet (only x86_64)."
-        echo "Build it from source instead: install Rust from https://rustup.rs, then run"
-        echo "  cargo install --git https://github.com/${REPO} flashagent-tui"
-        echo "(or follow the build steps in https://github.com/${REPO}/blob/main/CONTRIBUTING.md)."
-        exit 1
-        ;;
-    esac
+    if [ "${IS_ANDROID}" -eq 1 ]; then
+      case "${ARCH}" in
+        aarch64|arm64) ASSET_PATTERN="android[^\"]*aarch64[^\"]*\.tar\.gz" ;;
+        *)
+          echo "Error: there is no prebuilt FlashAgent for Android/Termux on ${ARCH} (only aarch64)."
+          echo "Build it from source instead: pkg install rust && cargo install --git https://github.com/${REPO} flashagent-tui"
+          exit 1
+          ;;
+      esac
+    else
+      EXCLUDE_PATTERN='-void-\|android'
+      case "${ARCH}" in
+        x86_64) ASSET_PATTERN="linux[^\"]*x86_64[^\"]*\.tar\.gz" ;;
+        aarch64|arm64) ASSET_PATTERN="linux[^\"]*aarch64[^\"]*\.tar\.gz" ;;
+        *)
+          echo "Error: there is no prebuilt FlashAgent for Linux on ${ARCH} yet (x86_64 and aarch64 are available)."
+          echo "Build it from source instead: install Rust from https://rustup.rs, then run"
+          echo "  cargo install --git https://github.com/${REPO} flashagent-tui"
+          echo "(or follow the build steps in https://github.com/${REPO}/blob/main/CONTRIBUTING.md)."
+          exit 1
+          ;;
+      esac
+    fi
     EXT="tar.gz"
     ;;
   Darwin)
@@ -128,13 +152,17 @@ case "${OS}" in
     ;;
 esac
 
-echo "Detected platform: ${OS} (${ARCH})"
+if [ "${IS_ANDROID}" -eq 1 ]; then
+  echo "Detected platform: Android/Termux (${ARCH})"
+else
+  echo "Detected platform: ${OS} (${ARCH})"
+fi
 
 # first_asset <link prefix> <release JSON or HTML>: the first link to this
-# platform's archive. The Void Linux tarball matches the Linux pattern but is
-# laid out as a package, so it is skipped.
+# platform's archive. The Void Linux tarball (and Android tarballs on desktop
+# Linux) are skipped.
 first_asset() {
-  printf '%s\n' "$2" | grep -o "$1${ASSET_PATTERN}" | grep -v -- '-void-' | head -n 1 || true
+  printf '%s\n' "$2" | grep -o "$1${ASSET_PATTERN}" | grep -v -- "${EXCLUDE_PATTERN}" | head -n 1 || true
 }
 
 DOWNLOAD_URL=""

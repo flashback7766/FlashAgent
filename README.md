@@ -9,7 +9,7 @@
 [![CI](https://github.com/flashback7766/FlashAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/flashback7766/FlashAgent/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/flashback7766/FlashAgent?include_prereleases&display_name=release&color=cba6f7&label=release)](https://github.com/flashback7766/FlashAgent/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-89b4fa.svg)](https://github.com/flashback7766/FlashAgent/releases)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Termux-89b4fa.svg)](https://github.com/flashback7766/FlashAgent/releases)
 
 <img src="docs/screenshots/gifs/hero-chat.gif" width="100%" alt="FlashAgent terminal UI in action">
 
@@ -19,7 +19,7 @@
 
 ## Quick start
 
-1. **Install.** Linux and macOS:
+1. **Install.** Linux (x86_64 & ARM64 — Arch ARM, proot-distro, Alpine, Debian), macOS (Apple Silicon) and Android (Termux):
 
    ```bash
    curl -fsSL https://raw.githubusercontent.com/flashback7766/FlashAgent/main/install.sh | bash
