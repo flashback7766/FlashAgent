@@ -145,6 +145,9 @@ pub(crate) struct SavedSession {
     /// reading a missing number as a free session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<flashagent_core::cost::UsageTotals>,
+    /// Active orchestrator preset name for this session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) orchestrator: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -315,6 +318,23 @@ pub(crate) fn save_session_full_in(
     title: Option<&str>,
     usage: Option<&flashagent_core::cost::UsageTotals>,
 ) -> Result<std::path::PathBuf, String> {
+    save_session_full_orchestrated_in(base_dir, session_id, model, cwd, history, archive, turn_in_flight, title, usage, None)
+}
+
+/// As [`save_session_full_in`], also saving an optional orchestrator preset name.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_session_full_orchestrated_in(
+    base_dir: &std::path::Path,
+    session_id: &str,
+    model: &str,
+    cwd: &str,
+    history: &[ChatMessage],
+    archive: &[ChatMessage],
+    turn_in_flight: bool,
+    title: Option<&str>,
+    usage: Option<&flashagent_core::cost::UsageTotals>,
+    orchestrator: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(base_dir).map_err(|e| {
         tr_fill("cannot create {path}: {e}", &[("path", &base_dir.display().to_string()), ("e", &e.to_string())])
     })?;
@@ -338,6 +358,7 @@ pub(crate) fn save_session_full_in(
         turn_in_flight,
         title: title.map(str::to_string).filter(|t| !t.trim().is_empty()),
         usage: usage.cloned(),
+        orchestrator: orchestrator.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
     };
     let data = serde_json::to_string_pretty(&saved)
         .map_err(|e| tr_fill("cannot encode the session: {e}", &[("e", &e.to_string())]))?;
@@ -479,7 +500,23 @@ impl App {
             return;
         }
         let model = self.current_model.clone();
-        let err = save_session_file(session_id, &model, cwd_display, &self.history, &self.archive, self.session_title.as_deref(), Some(self.cost.totals())).err();
+        let err = sessions_dir()
+            .ok_or_else(|| flashagent_tui::i18n::tr("no home directory to save sessions in").to_string())
+            .and_then(|dir| {
+                save_session_full_orchestrated_in(
+                    &dir,
+                    session_id,
+                    &model,
+                    cwd_display,
+                    &self.history,
+                    &self.archive,
+                    false,
+                    self.session_title.as_deref(),
+                    Some(self.cost.totals()),
+                    self.config.active_orchestrator.as_deref(),
+                )
+            })
+            .err();
         if let Some(why) = err {
             self.notice(tr_fill(
                 "Session not saved: {why} · retrying after the next turn and on exit",
@@ -514,7 +551,23 @@ impl App {
         // The turn has not ended, so whatever the last message holds is a
         // snapshot of an unfinished answer. Written into the file, so a resume
         // knows not to read it as the conclusion.
-        let err = save_session_file_marked(cx.session_id, &model, cx.cwd_display, &snapshot, &self.archive, true, self.session_title.as_deref(), Some(self.cost.totals())).err();
+        let err = sessions_dir()
+            .ok_or_else(|| flashagent_tui::i18n::tr("no home directory to save sessions in").to_string())
+            .and_then(|dir| {
+                save_session_full_orchestrated_in(
+                    &dir,
+                    cx.session_id,
+                    &model,
+                    cx.cwd_display,
+                    &snapshot,
+                    &self.archive,
+                    true,
+                    self.session_title.as_deref(),
+                    Some(self.cost.totals()),
+                    self.config.active_orchestrator.as_deref(),
+                )
+            })
+            .err();
         if let Some(why) = err {
             self.notice(tr_fill(
                 "Session not saved: {why} · retrying after the next turn and on exit",
@@ -532,12 +585,23 @@ impl App {
             .and_then(|dir| read_session(&dir, id))
         {
             Ok(saved) => {
-                // The name travels with the conversation: a resumed session is
-                // listed under the name it already had, not under its first
-                // prompt again.
                 self.session_title = saved.title.clone().filter(|t| !t.trim().is_empty());
+                let saved_orch = saved.orchestrator.clone();
                 let restored = restore_session(saved, &mut self.chat, &mut self.history, &mut self.archive);
                 strip_legacy_memory(&mut self.history, memory_block);
+                if let Some(orch_name) = saved_orch {
+                    if let Some(preset) = self.config.orchestrator_preset(&orch_name).cloned() {
+                        self.config.active_orchestrator = Some(preset.name);
+                    } else {
+                        self.config.active_orchestrator = None;
+                        self.orchestrator_executor = None;
+                        self.executor_context = None;
+                        self.notice(tr_fill(
+                            "Session orchestrator preset '{name}' was deleted · using active provider",
+                            &[("name", &orch_name)],
+                        ));
+                    }
+                }
                 // The server count the last turn reported belongs to the
                 // conversation that was on the screen.
                 self.context_usage.server_seen = None;
@@ -573,8 +637,22 @@ impl App {
         // suggestion and its name must not land in the one being opened.
         self.cancel_recap();
         if self.config.auto_save_sessions && worth_saving(&self.history) {
-            if let Err(why) =
-                save_session_file(current, &self.current_model, &self.cwd_display, &self.history, &self.archive, self.session_title.as_deref(), Some(self.cost.totals()))
+            if let Err(why) = sessions_dir()
+                .ok_or_else(|| flashagent_tui::i18n::tr("no home directory to save sessions in").to_string())
+                .and_then(|dir| {
+                    save_session_full_orchestrated_in(
+                        &dir,
+                        current,
+                        &self.current_model,
+                        &self.cwd_display,
+                        &self.history,
+                        &self.archive,
+                        false,
+                        self.session_title.as_deref(),
+                        Some(self.cost.totals()),
+                        self.config.active_orchestrator.as_deref(),
+                    )
+                })
             {
                 // Switching away would drop the only copy, the one in memory.
                 self.notice(tr_fill(
@@ -612,10 +690,28 @@ impl App {
         // replaced travels the same way: what session A compacted away is not
         // session B's past, and extending without clearing wrote it into B's
         // file.
+        let saved_orch = saved.orchestrator.clone();
         self.session_title = saved.title.clone().filter(|t| !t.trim().is_empty());
         self.archive.clear();
         let restored = restore_session(saved, &mut self.chat, &mut self.history, &mut self.archive);
         strip_legacy_memory(&mut self.history, memory_block);
+        if let Some(orch_name) = saved_orch {
+            if let Some(preset) = self.config.orchestrator_preset(&orch_name).cloned() {
+                self.config.active_orchestrator = Some(preset.name);
+            } else {
+                self.config.active_orchestrator = None;
+                self.orchestrator_executor = None;
+                self.executor_context = None;
+                self.notice(tr_fill(
+                    "Session orchestrator preset '{name}' was deleted · using active provider",
+                    &[("name", &orch_name)],
+                ));
+            }
+        } else {
+            self.config.active_orchestrator = None;
+            self.orchestrator_executor = None;
+            self.executor_context = None;
+        }
         self.latest_suggestion = None;
         // The bill belongs to the session that earned it. The status bar and
         // /cost read these, and carrying the old session's spend into the new
@@ -624,6 +720,7 @@ impl App {
         self.token_tracker = TokenTracker::new(self.current_model.clone());
         self.agents = flashagent_tui::agents::AgentTree::default();
         self.expanded_agents.clear();
+        self.plan.clear();
         self.task_inbox = flashagent_core::NoticeInbox::default();
         // A background task outlives the conversation that started it. From
         // here its notice is shown, not handed to the freshly opened session's
@@ -1074,6 +1171,7 @@ mod session_tests {
             turn_in_flight: false,
             title: None,
             usage: None,
+            orchestrator: None,
         };
         std::fs::write(dir.join(format!("{id}.json")), serde_json::to_string(&saved).unwrap()).unwrap();
     }
@@ -1367,6 +1465,7 @@ mod session_tests {
             turn_in_flight: false,
             title: None,
             usage: None,
+            orchestrator: None,
         };
         let mut chat = ChatView::default();
         let mut history = vec![ChatMessage::system("new prompt")];
@@ -1399,6 +1498,7 @@ mod session_tests {
             turn_in_flight: false,
             title: None,
             usage: None,
+            orchestrator: None,
         };
         let mut chat = ChatView::default();
         let mut history = vec![ChatMessage::system("new prompt\n\n[Context] 100 of 1,000 tokens used, 900 left.")];
@@ -1433,6 +1533,7 @@ mod session_tests {
             turn_in_flight: false,
             title: None,
             usage: None,
+            orchestrator: None,
         };
         let mut chat = ChatView::default();
         let mut history = vec![ChatMessage::system("new prompt")];
@@ -1476,6 +1577,7 @@ mod session_tests {
             turn_in_flight: false,
             title: None,
             usage: None,
+            orchestrator: None,
         };
         let mut chat = ChatView::default();
         let mut history = vec![ChatMessage::system("new prompt")];
@@ -1512,6 +1614,7 @@ mod session_tests {
             turn_in_flight: false,
             title: None,
             usage: None,
+            orchestrator: None,
         };
         let mut chat = ChatView::default();
         let mut history = vec![ChatMessage::system("new prompt")];

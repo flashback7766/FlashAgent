@@ -69,6 +69,8 @@ pub struct SessionUsage {
     pub context: ContextUsage,
     pub turn_out: usize,
     pub turn_agents: usize,
+    pub by_role: Vec<(flashagent_core::UsageRole, UsageTotals)>,
+    pub by_model: Vec<flashagent_core::cost::ModelCost>,
 }
 
 /// One saved session's row. `usage` is what the file recorded; older files
@@ -378,6 +380,42 @@ impl UsageView {
         }
         rows.push(kv(tr("Requests"), &flashagent_core::CostLedger::turns_phrase(s.totals.requests)));
         rows.push(String::new());
+        if !s.by_role.is_empty() {
+            rows.push(section(tr("By role")));
+            for (role, totals) in &s.by_role {
+                let role_cost = if totals.priced_requests > 0 {
+                    format!(" · ${}", money(totals.cost))
+                } else {
+                    String::new()
+                };
+                rows.push(kv(
+                    tr(role.label()),
+                    &format!(
+                        "{} ({}, {}){}",
+                        tokens(totals.total_tokens()),
+                        flashagent_core::CostLedger::turns_phrase(totals.requests),
+                        tokens(totals.prompt_tokens),
+                        role_cost
+                    ),
+                ));
+            }
+            rows.push(String::new());
+        }
+        if !s.by_model.is_empty() {
+            rows.push(section(tr("By model")));
+            for mc in &s.by_model {
+                let m_cost = if mc.usage.priced_requests > 0 {
+                    format!(" · ${}", money(mc.usage.cost))
+                } else {
+                    String::new()
+                };
+                rows.push(kv(
+                    &format!("{}/{}", mc.provider, mc.model),
+                    &format!("{}{}", tokens(mc.usage.total_tokens()), m_cost),
+                ));
+            }
+            rows.push(String::new());
+        }
         rows.push(section(tr("This turn")));
         rows.push(kv(tr("Out"), &tokens(s.turn_out as u64)));
         if s.turn_agents > 0 {

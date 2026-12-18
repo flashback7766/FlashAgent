@@ -61,7 +61,11 @@ const ENGLISH_ON_PURPOSE: &[(&str, &str)] = &[
     ("Thinking Process:", "the model writes it, the interface reads it back"),
     ("Reply with OK.", "the tool test asks the model, not the person"),
     (
-        "FlashAgent TUI\n\nUsage: flashagent [OPTIONS]\n\nOptions:\n  -v, --version        Print version\n  --update             Check and apply updates\n  --channel <name>     Switch release channel (stable, beta)\n  --model <name>       Model to use, saved for the provider in use\n  --url <endpoint>     Talk to this server for this run only (saved providers: /provider)\n  --setup              Run first-time setup wizard\n  --tool-test [--all-models]  Check whether the model can drive tools
+        "Search the codebase quickly and report exact file paths and symbols.",
+        "the model reads it as a subagent system prompt default",
+    ),
+    (
+        "FlashAgent TUI\n\nUsage: flashagent [OPTIONS]\n\nOptions:\n  -v, --version        Print version\n  --update             Check and apply updates\n  --channel <name>     Switch release channel (stable, beta)\n  --model <name>       Model to use, or orchestrator:<preset>\n  --orchestrator <name>  Activate a saved dual-model orchestrator preset\n  -p, --prompt <text>  Run one non-interactive prompt to completion and print output\n  --url <endpoint>     Talk to this server for this run only (saved providers: /provider)\n  --setup              Run first-time setup wizard\n  --tool-test [--all-models]  Check whether the model can drive tools
       --scenario <key>  Check one scenario (repeatable)
       --json <file>      Write the full results as JSON to a file\n  -r, --resume [id]    Resume a saved session (without an id: pick one from this folder)\n  -c, --continue       Continue the latest session in this folder\n  -y, --yes            Skip directory trust confirmation\n  --uninstall [-y]     Remove FlashAgent; asks what data to delete (-y: take the defaults)\n  -h, --help           Show this help message",
         "the command line is for the person who runs it, in any language",

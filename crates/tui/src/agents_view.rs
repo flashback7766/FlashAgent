@@ -266,7 +266,7 @@ mod tests {
     use flashagent_core::{DoneReason, SubagentEvent};
 
     fn ev(id: &str, role: &str, event: LoopEvent) -> SubagentEvent {
-        SubagentEvent { id: id.into(), role: role.into(), event }
+        SubagentEvent { id: id.into(), role: role.into(), event, provider: None, model: None }
     }
 
     fn tree_with_a_finished_child() -> AgentTree {

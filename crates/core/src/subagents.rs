@@ -10,7 +10,68 @@ use async_trait::async_trait;
 use flashagent_llm::{ChatMessage, ToolCall, ToolSpec};
 use tokio::sync::mpsc;
 
+use crate::config::{SubagentModelTarget, SubagentProfile};
 use crate::loop_::{AgentLoop, DoneReason, LlmSource, LoopConfig, LoopError, LoopEvent, ToolExec, ToolOutput};
+
+/// Resolved backend and sampling override for a dynamically routed subagent.
+#[derive(Clone)]
+pub struct ResolvedSubagentLlm {
+    pub source: Arc<dyn LlmSource>,
+    pub provider: String,
+    pub model: String,
+    pub thinking_effort: Option<String>,
+    pub context_window: Option<usize>,
+}
+
+impl std::fmt::Debug for ResolvedSubagentLlm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSubagentLlm")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("thinking_effort", &self.thinking_effort)
+            .field("context_window", &self.context_window)
+            .finish()
+    }
+}
+
+/// Resolves a [`SubagentModelTarget`] to a concrete LLM source & model metadata.
+pub trait SubagentLlmResolver: Send + Sync {
+    fn resolve(&self, target: &SubagentModelTarget) -> Option<ResolvedSubagentLlm>;
+}
+
+fn apply_thinking_effort(options: &mut flashagent_llm::TurnOptions, effort: &str) {
+    let trimmed = effort.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "auto" => {
+            options.thinking = flashagent_llm::ThinkingEffort::Auto;
+            options.custom_effort = None;
+        }
+        "default" => {
+            options.thinking = flashagent_llm::ThinkingEffort::Default;
+            options.custom_effort = None;
+        }
+        "off" | "none" => {
+            options.thinking = flashagent_llm::ThinkingEffort::Off;
+            options.custom_effort = None;
+        }
+        "low" => {
+            options.thinking = flashagent_llm::ThinkingEffort::Low;
+            options.custom_effort = None;
+        }
+        "medium" => {
+            options.thinking = flashagent_llm::ThinkingEffort::Medium;
+            options.custom_effort = None;
+        }
+        "high" => {
+            options.thinking = flashagent_llm::ThinkingEffort::High;
+            options.custom_effort = None;
+        }
+        _ => {
+            options.thinking = flashagent_llm::ThinkingEffort::Auto;
+            options.custom_effort = Some(trimmed.to_string());
+        }
+    }
+}
 
 /// A system prompt plus which of the parent's tools the role may use.
 #[derive(Debug, Clone)]
@@ -59,6 +120,8 @@ pub struct SubagentEvent {
     pub id: String,
     pub role: String,
     pub event: LoopEvent,
+    pub provider: Option<String>,
+    pub model: Option<String>,
 }
 
 /// One child that has finished, and what it answered. The app turns this into a
@@ -418,6 +481,10 @@ pub struct SubagentHost {
     /// The task of every running child, so the person can stop one from the
     /// interface. Removed when the child ends, however it ends.
     handles: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>>,
+    /// Dynamic subagent role overrides and custom profiles.
+    profiles: Arc<std::sync::RwLock<Vec<SubagentProfile>>>,
+    /// Optional resolver mapping `SubagentModelTarget` to an LLM client.
+    llm_resolver: Arc<std::sync::RwLock<Option<Arc<dyn SubagentLlmResolver>>>>,
 }
 
 impl SubagentHost {
@@ -454,6 +521,8 @@ impl SubagentHost {
             outbound,
             max_live: DEFAULT_MAX_LIVE,
             handles: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            profiles: Arc::new(std::sync::RwLock::new(Vec::new())),
+            llm_resolver: Arc::new(std::sync::RwLock::new(None)),
         };
         (host, done)
     }
@@ -501,6 +570,38 @@ impl SubagentHost {
             outbound,
             max_live: DEFAULT_MAX_LIVE,
             handles: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            profiles: Arc::new(std::sync::RwLock::new(Vec::new())),
+            llm_resolver: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    pub fn set_profiles(&self, profiles: Vec<SubagentProfile>) {
+        if let Ok(mut guard) = self.profiles.write() {
+            *guard = profiles;
+        }
+    }
+
+    pub fn profiles(&self) -> Vec<SubagentProfile> {
+        self.profiles
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn profile(&self, name: &str) -> Option<SubagentProfile> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.profiles
+            .read()
+            .ok()
+            .and_then(|guard| guard.iter().find(|p| p.name.eq_ignore_ascii_case(trimmed)).cloned())
+    }
+
+    pub fn set_llm_resolver(&self, resolver: Option<Arc<dyn SubagentLlmResolver>>) {
+        if let Ok(mut guard) = self.llm_resolver.write() {
+            *guard = resolver;
         }
     }
 
@@ -540,8 +641,53 @@ impl SubagentHost {
     /// so. The set is enforced, not requested: a role that may not write
     /// physically cannot, whatever its prompt says.
     pub fn role(&self, name: &str) -> AgentRole {
+        let trimmed = name.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(builtin) = KNOWN_ROLES.iter().copied().find(|r| *r == lower) {
+            let (mut tools, mut prompt) = role_definition(builtin);
+            if let Some(profile) = self.profile(builtin) {
+                if !profile.tools.is_empty() {
+                    tools = profile.tools;
+                }
+                if !profile.system_prompt.trim().is_empty() {
+                    prompt = format!("{prompt}\n\nAdditional profile instructions:\n{}", profile.system_prompt.trim());
+                }
+            }
+            return AgentRole { name: builtin.to_string(), system_prompt: prompt, tools };
+        }
+        if let Some(profile) = self.profile(trimmed) {
+            let prompt = if profile.system_prompt.trim().is_empty() {
+                role_definition("_custom_fallback").1
+            } else {
+                profile.system_prompt
+            };
+            return AgentRole { name: profile.name, system_prompt: prompt, tools: profile.tools };
+        }
         let (tools, prompt) = role_definition(name);
         AgentRole { name: name.to_string(), system_prompt: prompt, tools }
+    }
+
+    /// Resolves a role string against `KNOWN_ROLES` and configured profiles.
+    pub fn resolve_role_name(&self, asked: &str) -> Result<String, String> {
+        let trimmed = asked.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(builtin) = KNOWN_ROLES.iter().copied().find(|r| *r == lower) {
+            return Ok(builtin.to_string());
+        }
+        if let Some(profile) = self.profile(trimmed) {
+            return Ok(profile.name);
+        }
+        let mut available: Vec<String> = KNOWN_ROLES.iter().map(|r| (*r).to_string()).collect();
+        for profile in self.profiles() {
+            if !available.iter().any(|existing| existing.eq_ignore_ascii_case(&profile.name)) {
+                available.push(profile.name);
+            }
+        }
+        Err(format!(
+            "`{lower}` is not a role. Use one of {}, and nothing else: a role sets what the \
+             subagent may do, and an unrecognised one would silently widen it.",
+            available.join(", ")
+        ))
     }
 
     /// The role the model asked for, or why it cannot have one. Rejecting
@@ -580,6 +726,33 @@ impl SubagentHost {
         let factory = self.factory.clone();
         let live = self.live.clone();
         let SubagentSpec { role, prompt, max_steps, timeout, max_output_chars } = spec;
+        let profile = self.profile(&role.name);
+        let resolved_llm = profile.as_ref().and_then(|p| {
+            if matches!(p.model_target, SubagentModelTarget::Inherit) {
+                return None;
+            }
+            self.llm_resolver
+                .read()
+                .ok()
+                .and_then(|guard| guard.as_ref().and_then(|r| r.resolve(&p.model_target)))
+        });
+        let (llm, child_provider, child_model, child_effort) = match resolved_llm {
+            Some(resolved) => {
+                let provider = (!resolved.provider.trim().is_empty()).then_some(resolved.provider);
+                let model = if resolved.model.trim().is_empty() {
+                    let tm = resolved.source.token_model();
+                    (!tm.trim().is_empty()).then_some(tm)
+                } else {
+                    Some(resolved.model)
+                };
+                (resolved.source, provider, model, resolved.thinking_effort)
+            }
+            None => {
+                let tm = llm.token_model();
+                let model = (!tm.trim().is_empty()).then_some(tm);
+                (llm, None, model, None)
+            }
+        };
         let max_steps = clamp_steps(max_steps as u64);
         // Steps alone do not bound the work: one step may be a slow request or a
         // test run. A child that has no wall clock of its own gets the default,
@@ -622,12 +795,14 @@ impl SubagentHost {
                 events: events.clone(),
                 id: event_id.clone(),
                 role: event_role.clone(),
+                provider: child_provider.clone(),
+                model: child_model.clone(),
                 usage: usage.clone(),
                 closed: closed.clone(),
                 reported: std::sync::atomic::AtomicBool::new(false),
             };
             let tools = factory.build(&id, &role, &role.tools);
-            let config = LoopConfig {
+            let mut config = LoopConfig {
                 max_steps: Some(max_steps),
                 max_tokens: None,
                 // A child that runs out of steps is asked to wrap up and say what
@@ -636,6 +811,9 @@ impl SubagentHost {
                 wrap_up_at_step_limit: true,
                 ..Default::default()
             };
+            if let Some(effort) = child_effort.as_deref() {
+                apply_thinking_effort(&mut config.base_turn_options, effort);
+            }
             // The child's own steering channel: a message from a sibling or the
             // parent arrives between its steps, exactly as a keystroke does for
             // the conversation at the top.
@@ -676,6 +854,8 @@ impl SubagentHost {
                         id: id_for_events.clone(),
                         role: role_for_events.clone(),
                         event: event.clone(),
+                        provider: child_provider.clone(),
+                        model: child_model.clone(),
                     });
                 }
             };
@@ -767,6 +947,14 @@ impl SubagentControl {
     pub fn message(&self, id: &str, text: &str) -> Result<String, String> {
         self.host.message(id, text)
     }
+
+    pub fn set_profiles(&self, profiles: Vec<SubagentProfile>) {
+        self.host.set_profiles(profiles);
+    }
+
+    pub fn set_llm_resolver(&self, resolver: Option<Arc<dyn SubagentLlmResolver>>) {
+        self.host.set_llm_resolver(resolver);
+    }
 }
 
 /// Why a child was not started. The model is told this in words it can act on.
@@ -819,6 +1007,8 @@ struct ReportGuard {
     events: Option<mpsc::UnboundedSender<SubagentEvent>>,
     id: String,
     role: String,
+    provider: Option<String>,
+    model: Option<String>,
     usage: Arc<std::sync::Mutex<ChildUsage>>,
     /// Set once the loop ends itself, so the row is not closed a second time.
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -841,6 +1031,8 @@ impl ReportGuard {
                     id: self.id.clone(),
                     role: self.role.clone(),
                     event: LoopEvent::Done(done),
+                    provider: self.provider.clone(),
+                    model: self.model.clone(),
                 });
             }
         }
@@ -948,7 +1140,7 @@ impl ToolExec for SubagentTool {
                     format!("up to {}", self.host.max_live())
                 },
             ),
-            parameters_json: spawn_agent_schema(),
+            parameters_json: spawn_agent_schema_for(&self.host.profiles()),
         }]
     }
 
@@ -962,21 +1154,28 @@ impl ToolExec for SubagentTool {
         // Normalised before it is matched: a name that is a near miss must not
         // fall through to the catch-all below and pick up the full toolset.
         let asked = v.get("role").and_then(|x| x.as_str()).unwrap_or("researcher");
-        let role_name = match SubagentHost::known_role(asked.trim().to_ascii_lowercase().as_str()) {
+        let role_name = match self.host.resolve_role_name(asked) {
             Ok(role) => role,
             Err(why) => return refused(format!("spawn_agent: {why}")),
         };
-        let max_steps = clamp_steps(v.get("max_steps").and_then(|x| x.as_u64()).unwrap_or(0));
+        let profile = self.host.profile(&role_name);
+        let requested_steps = v.get("max_steps").and_then(|x| x.as_u64()).unwrap_or(0);
+        let max_steps = clamp_steps(if requested_steps > 0 {
+            requested_steps
+        } else {
+            profile.as_ref().and_then(|p| p.max_steps).map(u64::from).unwrap_or(0)
+        });
         // Same rule for the clock: the model may ask for less time, never more,
         // so a miscounted number cannot buy a child a week.
         let timeout_secs = v
             .get("timeout_secs")
             .and_then(|x| x.as_u64())
-            .map(|n| n.min(DEFAULT_CHILD_TIMEOUT.as_secs()))
-            .filter(|n| *n > 0);
+            .filter(|n| *n > 0)
+            .or_else(|| profile.as_ref().and_then(|p| p.timeout_secs).filter(|n| *n > 0))
+            .map(|n| n.min(DEFAULT_CHILD_TIMEOUT.as_secs()));
 
         let spec = SubagentSpec {
-            role: self.host.role(role_name),
+            role: self.host.role(&role_name),
             prompt: task,
             max_steps,
             timeout: timeout_secs.map(Duration::from_secs),
@@ -1008,22 +1207,44 @@ impl ToolExec for SubagentTool {
 /// `KNOWN_ROLES` the matcher checks against. The registry's own `ToolDef` for
 /// this tool is never seen by a model: `BuiltinTools::specs` drops the
 /// spawn_agent handler, so this hand-written schema is the one that counts.
-fn spawn_agent_schema() -> String {
+fn spawn_agent_schema_for(profiles: &[SubagentProfile]) -> String {
     let s = |description: &str| serde_json::json!({ "type": "string", "description": description });
     let steps = |description: &str| serde_json::json!({ "type": "integer", "description": description });
+    let mut role_names: Vec<String> = KNOWN_ROLES.iter().map(|r| (*r).to_string()).collect();
+    let mut extra_desc = Vec::new();
+    for profile in profiles {
+        let trimmed = profile.name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !role_names.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+            role_names.push(trimmed.to_string());
+            let summary = if profile.description.trim().is_empty() {
+                "configured agent profile"
+            } else {
+                profile.description.trim()
+            };
+            extra_desc.push(format!("{trimmed} ({summary})"));
+        }
+    }
+    let mut role_desc = "researcher (reads and searches, cannot write), coder (writes and \
+                         runs tests), reviewer (reads, reports problems), planner (reads, \
+                         returns a plan)"
+        .to_string();
+    if !extra_desc.is_empty() {
+        role_desc.push_str(", ");
+        role_desc.push_str(&extra_desc.join(", "));
+    }
+    role_desc.push_str(". A name outside this list is refused rather than guessed at.");
     serde_json::json!({
         "type": "object",
         "properties": {
             "role": {
                 "type": "string",
-                "enum": KNOWN_ROLES,
-                // Said plainly, because "or a custom role" used to be offered
-                // here and was never a thing: the name only reached a
-                // catch-all that granted the whole toolset.
-                "description": "researcher (reads and searches, cannot write), coder (writes and \
-                                runs tests), reviewer (reads, reports problems), planner (reads, \
-                                returns a plan). A name outside this list is refused rather than \
-                                guessed at.",
+                "enum": role_names,
+                // Said plainly, because an unrecognised name used to reach a
+                // catch-all instead of failing.
+                "description": role_desc,
             },
             "task": s("The whole task, self-contained: say what to do, where, and what to report back"),
             "max_steps": steps("Max loop steps (default and maximum 500; the last one asks the \
@@ -1839,6 +2060,8 @@ mod tests {
             events: None,
             id: "sub1".into(),
             role: "researcher".into(),
+            provider: None,
+            model: None,
             usage: Arc::new(std::sync::Mutex::new(ChildUsage::default())),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reported: std::sync::atomic::AtomicBool::new(false),
@@ -1848,5 +2071,98 @@ mod tests {
         let first = finished(out.recv().await.expect("the first report"));
         assert_eq!(first.answer, "the answer", "the first report is the one that stands");
         assert!(out.try_recv().is_err(), "and there is no second");
+    }
+
+    #[tokio::test]
+    async fn custom_and_overridden_subagent_profiles_route_llm_tools_and_schema() {
+        use std::sync::Mutex;
+
+        struct CaptureResolver {
+            seen_target: Mutex<Option<SubagentModelTarget>>,
+            events_llm: Arc<dyn LlmSource>,
+        }
+
+        impl SubagentLlmResolver for CaptureResolver {
+            fn resolve(&self, target: &SubagentModelTarget) -> Option<ResolvedSubagentLlm> {
+                *self.seen_target.lock().unwrap() = Some(target.clone());
+                Some(ResolvedSubagentLlm {
+                    source: self.events_llm.clone(),
+                    provider: "Local".into(),
+                    model: "qwen3-8b".into(),
+                    thinking_effort: Some("low".into()),
+                    context_window: Some(32768),
+                })
+            }
+        }
+
+        let default_llm = llm();
+        let fast_llm: Arc<dyn LlmSource> = Arc::new(Scripted {
+            events: Arc::new(vec![
+                LlmEvent::Usage(flashagent_llm::Usage {
+                    prompt: Some(42),
+                    completion: Some(8),
+                    ..Default::default()
+                }),
+                LlmEvent::TextDelta("explorer answer".into()),
+                LlmEvent::Done(FinishReason::Stop),
+            ]),
+        });
+        let seen_tools = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (host, mut done) = SubagentHost::with_channels(
+            default_llm,
+            Arc::new(RecordingFactory { seen: seen_tools.clone() }),
+            Some(event_tx),
+        );
+        let host = Arc::new(host);
+        let control = SubagentControl::new(host.clone());
+        let resolver = Arc::new(CaptureResolver {
+            seen_target: Mutex::new(None),
+            events_llm: fast_llm,
+        });
+        control.set_llm_resolver(Some(resolver.clone()));
+        control.set_profiles(vec![
+            SubagentProfile {
+                name: "explorer".into(),
+                description: "fast read-only finder".into(),
+                model_target: SubagentModelTarget::Executor,
+                tools: vec!["read".into(), "search".into()],
+                max_steps: Some(4),
+                timeout_secs: Some(60),
+                system_prompt: "Explore swiftly.".into(),
+            },
+        ]);
+
+        let tool = SubagentTool::new(host.clone());
+        let spec = tool.specs().into_iter().next().unwrap();
+        let schema: serde_json::Value = serde_json::from_str(&spec.parameters_json).unwrap();
+        let enum_list: Vec<&str> = schema["properties"]["role"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(enum_list.contains(&"explorer"));
+        assert!(enum_list.contains(&"researcher"));
+
+        let out = tool
+            .execute(&ToolCall {
+                id: "t1".into(),
+                name: "spawn_agent".into(),
+                args_json: r#"{"role":"explorer","task":"scan repo"}"#.into(),
+            })
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let res = finished(done.recv().await.unwrap());
+        assert_eq!(res.role, "explorer");
+        assert_eq!(res.answer, "explorer answer");
+        assert_eq!(*seen_tools.lock().unwrap(), vec!["read".to_string(), "search".to_string()]);
+        assert_eq!(*resolver.seen_target.lock().unwrap(), Some(SubagentModelTarget::Executor));
+
+        let mut tagged = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            tagged.push(ev);
+        }
+        assert!(tagged.iter().any(|e| e.provider.as_deref() == Some("Local") && e.model.as_deref() == Some("qwen3-8b")));
     }
 }

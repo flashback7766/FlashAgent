@@ -228,12 +228,18 @@ impl App {
         // its money and quota are the same account's, so `/cost` and `/goal`
         // must see them too.
         if let flashagent_core::loop_::LoopEvent::Usage(usage) = &event.event {
-            let provider = self.config.active_profile().name.clone();
-            let model = self.current_model.clone();
-            self.cost.record_usage(&provider, &model, usage);
+            let provider = event
+                .provider
+                .clone()
+                .unwrap_or_else(|| self.config.active_profile().name.clone());
+            let model = event
+                .model
+                .clone()
+                .unwrap_or_else(|| self.current_model.clone());
+            self.cost.record_usage_for_role(flashagent_core::UsageRole::Subagent, &provider, &model, usage);
             self.record_usage_history(&provider, &model, usage);
             if let Some(ledger) = self.goal_ledger.as_mut() {
-                ledger.record_cost(&self.config.active_profile().name, usage.cost);
+                ledger.record_cost(&provider, usage.cost);
             }
         }
         let changed = self.agents.apply(event);
@@ -281,6 +287,8 @@ impl App {
             id: finished.id.clone(),
             role: finished.role.clone(),
             event: flashagent_core::loop_::LoopEvent::Done(finished.done),
+            provider: None,
+            model: None,
         });
         // The answer goes to the model as a notice, and to the screen as a card.
         // The model cannot show it to the user and the user cannot ask the model

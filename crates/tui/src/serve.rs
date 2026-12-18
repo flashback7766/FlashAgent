@@ -483,6 +483,12 @@ fn event_to_json(event: &flashagent_core::LoopEvent) -> serde_json::Value {
         LoopEvent::StepStarted { step, max_steps } => {
             serde_json::json!({"type": "step", "step": step, "max_steps": max_steps})
         }
+        LoopEvent::RoleSwitched { role, provider, model, effort } => {
+            serde_json::json!({"type": "role_switched", "role": role, "provider": provider, "model": model, "effort": effort})
+        }
+        LoopEvent::ExecutorContext { used, capacity, mode, model } => {
+            serde_json::json!({"type": "executor_context", "used": used, "capacity": capacity, "mode": mode, "model": model})
+        }
         LoopEvent::Done(reason) => serde_json::json!({"type": "done", "reason": format!("{reason:?}")}),
     }
 }
@@ -1998,6 +2004,7 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
             detail,
             reasoning_supported,
             local: !remote,
+            orchestrator_role: None,
             // B5: the room's language and tone, said once. The bot glues no
             // per-turn language lines any more — the prefix carries them.
             room_directive: profile.map(|p| p.language_directive.to_string()),

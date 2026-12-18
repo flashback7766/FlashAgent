@@ -4,10 +4,10 @@
 //! history is the same whatever protocol carries it.
 
 use super::*;
-use flashagent_tui::i18n::tr_fill;
 use flashagent_core::config::normalize_url;
+use flashagent_tui::i18n::tr_fill;
 use flashagent_tui::providers::{self, ProviderArg, ProvidersAction};
-use flashagent_tui::ProvidersView;
+use flashagent_tui::{OrchestratorAction, OrchestratorView, ProvidersView, SubagentsAction, SubagentsView};
 
 /// A switch whose server has not answered yet.
 pub(crate) struct ProviderSwitch {
@@ -58,7 +58,8 @@ impl App {
             self.refuse_switch_while_busy();
             return;
         }
-        let already = self.config.run_provider.is_none()
+        let already = self.config.active_orchestrator.is_none()
+            && self.config.run_provider.is_none()
             && self.config.active_profile().name == name
             && self.provider_switch.is_none()
             && self.on_active_provider(cx.source);
@@ -70,8 +71,116 @@ impl App {
             self.notice(format!("No provider called {name}"));
             return;
         }
+        self.config.active_orchestrator = None;
+        self.orchestrator_executor = None;
+        self.executor_context = None;
         self.save_config();
+        self.sync_subagents(cx);
         self.connect_active(cx);
+    }
+
+    pub(crate) fn open_orchestrator_view(&mut self) {
+        self.open_overlay(Overlay::Orchestrator(Box::new(OrchestratorView::new(&self.config))));
+    }
+
+    pub(crate) fn open_subagents_view(&mut self) {
+        self.open_overlay(Overlay::Subagents(Box::new(SubagentsView::new(&self.config))));
+    }
+
+    pub(crate) fn orchestrator_command(&mut self, cx: &LoopCtx<'_>, arg: &str) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            self.open_orchestrator_view();
+        } else if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+            self.activate_orchestrator(cx, None);
+        } else {
+            self.activate_orchestrator(cx, Some(trimmed));
+        }
+    }
+
+    pub(crate) fn activate_orchestrator(&mut self, cx: &LoopCtx<'_>, name: Option<&str>) {
+        if self.running {
+            self.refuse_switch_while_busy();
+            return;
+        }
+        let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+            self.config.active_orchestrator = None;
+            self.orchestrator_executor = None;
+            self.executor_context = None;
+            self.save_config();
+            self.sync_subagents(cx);
+            self.refresh_welcome_state(cx.source, cx.mascot_mood);
+            self.notice(flashagent_tui::i18n::tr("Orchestrator disabled · single-model mode"));
+            return;
+        };
+        let Some(preset) = self.config.orchestrator_preset(name).cloned() else {
+            self.notice(tr_fill("No orchestrator preset called {name}", &[("name", name)]));
+            return;
+        };
+        let Some((planner_profile, planner_endpoint)) = self.config.endpoint_for_role(&preset.planner) else {
+            self.notice(tr_fill(
+                "Planner provider '{provider}' was not found",
+                &[("provider", &preset.planner.provider)],
+            ));
+            return;
+        };
+        let Some((executor_profile, executor_endpoint)) = self.config.endpoint_for_role(&preset.executor) else {
+            self.notice(tr_fill(
+                "Executor provider '{provider}' was not found",
+                &[("provider", &preset.executor.provider)],
+            ));
+            return;
+        };
+
+        self.config.active_orchestrator = Some(preset.name.clone());
+        self.save_config();
+
+        cx.source.0.set_endpoint(planner_endpoint.clone());
+        cx.source.0.set_model(&planner_profile.model);
+        cx.source.0.set_max_retries(self.config.network_retries);
+        self.current_model = planner_profile.model.clone();
+        self.current_effort = preset.planner.thinking_effort.clone();
+        self.provider_switch = None;
+        cx.tools_arc.set_model_name(&self.current_model);
+        self.token_tracker.on_identity_change();
+        let planner_cap = planner_profile.context_window.unwrap_or(self.context_usage.total_capacity);
+        self.context_usage.total_capacity = planner_cap;
+        self.context_usage.invalidate_server();
+
+        let planner_bg = cx.source.clone();
+        let tx_bg = cx.tx.clone();
+        tokio::spawn(async move {
+            if let Some(disc) = planner_bg.discover_server().await {
+                let _ = tx_bg.send(UiEvent::ServerDiscovered(disc));
+            }
+        });
+
+        let exec_client = flashagent_llm::Client::new(executor_endpoint, &executor_profile.model);
+        exec_client.set_max_retries(self.config.network_retries);
+        let exec_source = Arc::new(BackendSource(exec_client));
+        let exec_bg = exec_source.clone();
+        tokio::spawn(async move {
+            let _ = exec_bg.discover_server().await;
+        });
+        self.orchestrator_executor = Some(exec_source);
+        self.executor_context = Some(ExecutorContextState {
+            used: 0,
+            capacity: executor_profile.context_window.unwrap_or(0),
+            mode: preset.default_mode.clone(),
+            model: executor_profile.model.clone(),
+        });
+
+        self.sync_subagents(cx);
+        self.remember_switch(Some(&format!("Orchestrator: {}", preset.name)), false, false);
+        self.refresh_welcome_state(cx.source, cx.mascot_mood);
+        self.notice(tr_fill(
+            "Orchestrator active: {name} ({planner} → {executor})",
+            &[
+                ("name", &preset.name),
+                ("planner", &planner_profile.model),
+                ("executor", &executor_profile.model),
+            ],
+        ));
     }
 
     /// Points the client at the active provider and asks its server what it
@@ -147,6 +256,11 @@ impl App {
                     Some(providers::ADD) => self.run_setup_in_app(cx, true).await,
                     Some(providers::MANAGE) => self.open_providers_view(),
                     Some(providers::THIS_RUN) => self.notice(tr_fill("Already on {name} for this run", &[("name", &self.config.active_profile().name)])),
+                    Some(val) if val.starts_with(providers::ORCHESTRATOR_PREFIX) => {
+                        if let Some(name) = val.strip_prefix(providers::ORCHESTRATOR_PREFIX) {
+                            self.activate_orchestrator(cx, Some(name));
+                        }
+                    }
                     Some(name) => self.switch_provider(cx, name),
                 }
             }
@@ -175,6 +289,87 @@ impl App {
             }
         }
         self.overlay = Some(Overlay::Providers(view));
+    }
+
+    pub(crate) fn orchestrator_key(&mut self, cx: &LoopCtx<'_>, mut view: Box<OrchestratorView>, code: KeyCode, mods: KeyModifiers) {
+        match view.handle_key(code, mods) {
+            OrchestratorAction::None => {}
+            OrchestratorAction::Close => return,
+            OrchestratorAction::Activate(target) => {
+                self.activate_orchestrator(cx, target.as_deref());
+                view.refresh(&self.config);
+                if target.is_none() {
+                    view.status = Some(flashagent_tui::i18n::tr("Orchestrator disabled").to_string());
+                } else if let Some(name) = target {
+                    view.status = Some(tr_fill("Activated {name}", &[("name", &name)]));
+                }
+            }
+            OrchestratorAction::Save { original, preset } => {
+                let name = preset.name.trim().to_string();
+                if name.is_empty() {
+                    view.refused(flashagent_tui::i18n::tr("Preset name cannot be empty"));
+                } else {
+                    if !original.is_empty() && !original.eq_ignore_ascii_case(&name) {
+                        let was_active = self.config.active_orchestrator.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&original));
+                        self.config.delete_orchestrator_preset(&original);
+                        if was_active {
+                            self.config.active_orchestrator = Some(name.clone());
+                        }
+                    }
+                    self.config.save_orchestrator_preset(*preset);
+                    self.save_config();
+                    view.saved(&self.config, &name);
+                    if self.config.active_orchestrator.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&name)) && !self.running {
+                        self.activate_orchestrator(cx, Some(&name));
+                    } else {
+                        self.sync_subagents(cx);
+                    }
+                }
+            }
+            OrchestratorAction::Delete(name) => {
+                if self.config.delete_orchestrator_preset(&name) {
+                    if self.config.active_orchestrator.is_none() {
+                        self.orchestrator_executor = None;
+                        self.executor_context = None;
+                    }
+                    self.save_config();
+                    self.sync_subagents(cx);
+                    view.refresh(&self.config);
+                    view.status = Some(tr_fill("Deleted {name}", &[("name", &name)]));
+                }
+            }
+        }
+        self.overlay = Some(Overlay::Orchestrator(view));
+    }
+
+    pub(crate) fn subagents_key(&mut self, cx: &LoopCtx<'_>, mut view: Box<SubagentsView>, code: KeyCode, mods: KeyModifiers) {
+        match view.handle_key(code, mods) {
+            SubagentsAction::None => {}
+            SubagentsAction::Close => return,
+            SubagentsAction::Save { original, profile } => {
+                let name = profile.name.trim().to_string();
+                if name.is_empty() {
+                    view.refused(flashagent_tui::i18n::tr("Profile name cannot be empty"));
+                } else {
+                    if !original.is_empty() && !original.eq_ignore_ascii_case(&name) {
+                        self.config.delete_subagent_profile(&original);
+                    }
+                    self.config.save_subagent_profile(*profile);
+                    self.save_config();
+                    self.sync_subagents(cx);
+                    view.saved(&self.config, &name);
+                }
+            }
+            SubagentsAction::Delete(name) => {
+                if self.config.delete_subagent_profile(&name) {
+                    self.save_config();
+                    self.sync_subagents(cx);
+                    view.refresh(&self.config);
+                    view.status = Some(tr_fill("Deleted {name}", &[("name", &name)]));
+                }
+            }
+        }
+        self.overlay = Some(Overlay::Subagents(view));
     }
 
     /// An edit to the provider in use reconnects to it, which waits for a

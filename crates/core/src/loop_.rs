@@ -150,6 +150,20 @@ pub enum LoopEvent {
         step: u32,
         max_steps: Option<u32>,
     },
+    /// Dual-model orchestrator active role transition (e.g. `"planner"` <-> `"executor"`).
+    RoleSwitched {
+        role: String,
+        provider: String,
+        model: String,
+        effort: String,
+    },
+    /// Live context usage snapshot reported for the Executor model.
+    ExecutorContext {
+        used: usize,
+        capacity: usize,
+        mode: String,
+        model: String,
+    },
     Done(DoneReason),
 }
 
@@ -238,7 +252,7 @@ impl SharedHistory {
     /// The whole conversation, after a rewrite (compaction). The shared handle
     /// is written from the rewritten history, not left holding the longer one
     /// it used to have.
-    fn replace_all(&self, history: &[ChatMessage]) {
+    pub(crate) fn replace_all(&self, history: &[ChatMessage]) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = history.to_vec();
     }
 }
@@ -1072,132 +1086,183 @@ impl AgentLoop {
                     }
                 })
                 .collect();
-            // Reads do not wait for each other: five files asked for in one breath
-            // are one wait, not five, and the screen shows all of them running at
-            // once. Writes stay in order: two edits to one file, an approval card
-            // and a shell command are not independent.
-            let mut prefetched: Vec<Option<ToolOutput>> = (0..calls.len()).map(|_| None).collect();
-            if calls.len() > 1 && calls.iter().all(|call| is_read_only_call(&call.name)) {
-                for call in &typed_calls {
-                    events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
-                }
-                let batch = futures::future::join_all(typed_calls.iter().map(|call| tools.execute(call)));
-                tokio::pin!(batch);
-                let done = tokio::select! {
-                    done = &mut batch => done,
-                    _ = wait_cancel(&self.cancel) => {
-                        // Reads may have done nothing yet; the honest answer is
-                        // the same one a stopped call gets.
-                        for call in &typed_calls {
-                            events(LoopEvent::ToolFinished {
-                                id: call.id.clone(), name: call.name.clone(), is_error: true,
-                                result_len: STOPPED_RESULT.chars().count(),
-                                result: Some(STOPPED_RESULT.to_string()),
-                            });
-                            history.push(ChatMessage::tool_result(call.id.clone(), STOPPED_RESULT.to_string()));
-                        }
-                        history.sync();
-                        history.append(&mut image_msgs);
-                        events(LoopEvent::Done(DoneReason::Cancelled));
-                        return Ok((history.into_shared(), DoneReason::Cancelled));
-                    }
-                };
-                for (i, out) in done.into_iter().enumerate() {
-                    prefetched[i] = Some(out);
-                }
-            }
-            for i in 0..calls.len() {
+            // Calls run in waves: consecutive pure reads share a wave, consecutive
+            // writes to strictly disjoint paths share a wave, and side-effectful /
+            // colliding calls stay ordered across waves. Within a multi-call wave,
+            // up to MAX_CONCURRENT_TOOLS run together and stream results live.
+            let waves = plan_tool_waves(&typed_calls);
+            for (wave_idx, wave) in waves.iter().enumerate() {
                 if self.cancel.load(Ordering::Relaxed) {
-                    for j in i..calls.len() {
-                        if prefetched[j].is_some() {
-                            let call = &typed_calls[j];
-                            events(LoopEvent::ToolFinished {
-                                id: call.id.clone(), name: call.name.clone(), is_error: true,
-                                result_len: CANCELLED_RESULT.chars().count(),
-                                result: Some(CANCELLED_RESULT.to_string()),
-                            });
+                    for rem_wave in &waves[wave_idx..] {
+                        for &idx in rem_wave {
+                            history.push(ChatMessage::tool_result(typed_calls[idx].id.clone(), CANCELLED_RESULT));
                         }
                     }
-                    answer_cancelled(&mut history, &calls[i..]);
                     history.sync();
                     history.append(&mut image_msgs);
                     events(LoopEvent::Done(DoneReason::Cancelled));
                     return Ok((history.into_shared(), DoneReason::Cancelled));
                 }
-                let call = &typed_calls[i];
-                let prefetched_out = prefetched[i].take();
-                if prefetched_out.is_none() {
+                if wave.len() == 1 {
+                    let call = &typed_calls[wave[0]];
                     events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
+                    let exec = tools.execute(call);
+                    tokio::pin!(exec);
+                    let out = tokio::select! {
+                        out = &mut exec => out,
+                        _ = wait_cancel(&self.cancel) => {
+                            // A file change under way goes on to its end even when dropped, and the
+                            // model was told it had not run; it then redid a change already made.
+                            // So it is let finish (for two seconds at most, in case it still waits
+                            // on an approval) and the model hears what it did. Anything else may
+                            // have done part of its work, unless it has just ended.
+                            let finished = if finishes_when_stopped(&call.name) {
+                                tokio::time::timeout(Duration::from_secs(2), &mut exec).await.ok()
+                            } else {
+                                futures::FutureExt::now_or_never(&mut exec)
+                            };
+                            let (content, is_error) = finished.map_or((STOPPED_RESULT.to_string(), true), |out| (out.content, out.is_error));
+                            events(LoopEvent::ToolFinished {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                is_error,
+                                result_len: content.chars().count(),
+                                result: Some(content.clone()),
+                            });
+                            history.push(ChatMessage::tool_result(call.id.clone(), content));
+                            for rem_wave in &waves[wave_idx + 1..] {
+                                for &idx in rem_wave {
+                                    history.push(ChatMessage::tool_result(typed_calls[idx].id.clone(), CANCELLED_RESULT));
+                                }
+                            }
+                            history.sync();
+                            history.append(&mut image_msgs);
+                            events(LoopEvent::Done(DoneReason::Cancelled));
+                            return Ok((history.into_shared(), DoneReason::Cancelled));
+                        }
+                    };
+                    events(LoopEvent::ToolFinished {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        is_error: out.is_error,
+                        result_len: out.content.chars().count(),
+                        result: Some(out.content.clone()),
+                    });
+                    record_completed_output(call, out, &mut history, &mut image_msgs, &mut failing, &mut call_failed);
+                    continue;
                 }
-                let out = match prefetched_out {
-                    Some(out) => out,
-                    None => {
-                        let exec = tools.execute(call);
-                        tokio::pin!(exec);
-                        tokio::select! {
-                            out = &mut exec => out,
-                            _ = wait_cancel(&self.cancel) => {
-                        // A file change under way goes on to its end even when dropped, and the
-                        // model was told it had not run; it then redid a change already made.
-                        // So it is let finish (for two seconds at most, in case it still waits
-                        // on an approval) and the model hears what it did. Anything else may
-                        // have done part of its work, unless it has just ended.
-                        let finished = if finishes_when_stopped(&call.name) {
-                            tokio::time::timeout(Duration::from_secs(2), &mut exec).await.ok()
-                        } else {
-                            futures::FutureExt::now_or_never(&mut exec)
-                        };
-                        let (content, is_error) = finished.map_or((STOPPED_RESULT.to_string(), true), |out| (out.content, out.is_error));
-                        events(LoopEvent::ToolFinished {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            is_error,
-                            result_len: content.chars().count(),
-                            result: Some(content.clone()),
-                        });
-                        history.push(ChatMessage::tool_result(call.id.clone(), content));
-                        answer_cancelled(&mut history, &calls[i + 1..]);
-                        history.sync();
-                        history.append(&mut image_msgs);
-                        events(LoopEvent::Done(DoneReason::Cancelled));
-                        return Ok((history.into_shared(), DoneReason::Cancelled));
+
+                let n = wave.len();
+                let mut results: Vec<Option<ToolOutput>> = (0..n).map(|_| None).collect();
+                let mut started_flags = vec![false; n];
+                let mut completed_flags = vec![false; n];
+                let mut next_to_start = 0usize;
+                type ToolFuture<'a> = std::pin::Pin<
+                    Box<dyn std::future::Future<Output = (usize, ToolOutput)> + Send + 'a>,
+                >;
+                let mut in_flight: futures::stream::FuturesUnordered<ToolFuture<'_>> =
+                    futures::stream::FuturesUnordered::new();
+
+                while next_to_start < n && in_flight.len() < MAX_CONCURRENT_TOOLS {
+                    let pos = next_to_start;
+                    next_to_start += 1;
+                    let call = &typed_calls[wave[pos]];
+                    started_flags[pos] = true;
+                    events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
+                    in_flight.push(Box::pin(async move { (pos, tools.execute(call).await) }));
+                }
+
+                while !in_flight.is_empty() {
+                    tokio::select! {
+                        next = in_flight.next() => {
+                            let Some((pos, out)) = next else { break; };
+                            completed_flags[pos] = true;
+                            let call = &typed_calls[wave[pos]];
+                            events(LoopEvent::ToolFinished {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                is_error: out.is_error,
+                                result_len: out.content.chars().count(),
+                                result: Some(out.content.clone()),
+                            });
+                            results[pos] = Some(out);
+                            while next_to_start < n && in_flight.len() < MAX_CONCURRENT_TOOLS && !self.cancel.load(Ordering::Relaxed) {
+                                let pos = next_to_start;
+                                next_to_start += 1;
+                                let call = &typed_calls[wave[pos]];
+                                started_flags[pos] = true;
+                                events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
+                                in_flight.push(Box::pin(async move { (pos, tools.execute(call).await) }));
                             }
                         }
+                        _ = wait_cancel(&self.cancel) => {
+                            let grace_writes = wave.iter().any(|&idx| finishes_when_stopped(&typed_calls[idx].name));
+                            if grace_writes {
+                                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                    while let Some((pos, out)) = in_flight.next().await {
+                                        completed_flags[pos] = true;
+                                        let call = &typed_calls[wave[pos]];
+                                        events(LoopEvent::ToolFinished {
+                                            id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            is_error: out.is_error,
+                                            result_len: out.content.chars().count(),
+                                            result: Some(out.content.clone()),
+                                        });
+                                        results[pos] = Some(out);
+                                    }
+                                }).await;
+                            } else {
+                                while let Some(Some((pos, out))) = futures::FutureExt::now_or_never(in_flight.next()) {
+                                    completed_flags[pos] = true;
+                                    let call = &typed_calls[wave[pos]];
+                                    events(LoopEvent::ToolFinished {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        is_error: out.is_error,
+                                        result_len: out.content.chars().count(),
+                                        result: Some(out.content.clone()),
+                                    });
+                                    results[pos] = Some(out);
+                                }
+                            }
+                            drop(in_flight);
+                            for (pos, &idx) in wave.iter().enumerate() {
+                                let call = &typed_calls[idx];
+                                if completed_flags[pos] {
+                                    if let Some(out) = results[pos].take() {
+                                        record_completed_output(call, out, &mut history, &mut image_msgs, &mut failing, &mut call_failed);
+                                    }
+                                } else if started_flags[pos] {
+                                    events(LoopEvent::ToolFinished {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        is_error: true,
+                                        result_len: STOPPED_RESULT.chars().count(),
+                                        result: Some(STOPPED_RESULT.to_string()),
+                                    });
+                                    history.push(ChatMessage::tool_result(call.id.clone(), STOPPED_RESULT.to_string()));
+                                } else {
+                                    history.push(ChatMessage::tool_result(call.id.clone(), CANCELLED_RESULT));
+                                }
+                            }
+                            for rem_wave in &waves[wave_idx + 1..] {
+                                for &idx in rem_wave {
+                                    history.push(ChatMessage::tool_result(typed_calls[idx].id.clone(), CANCELLED_RESULT));
+                                }
+                            }
+                            history.sync();
+                            history.append(&mut image_msgs);
+                            events(LoopEvent::Done(DoneReason::Cancelled));
+                            return Ok((history.into_shared(), DoneReason::Cancelled));
+                        }
                     }
-                };
-                events(LoopEvent::ToolFinished {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    is_error: out.is_error,
-                    result_len: out.content.chars().count(),
-                    result: Some(out.content.clone()),
-                });
-                call_failed |= out.is_error && fixable_by_another_call(&call.name, &out.content);
-                let images = out.images;
-                let mut content = out.content;
-                if out.is_error {
-                    let key = format!("{}: {}", call.name, content.lines().next().unwrap_or("").chars().take(80).collect::<String>());
-                    let streak = match failing.take() {
-                        Some((last, n)) if last == key => n + 1,
-                        _ => 1,
-                    };
-                    if streak >= REPEATED_FAILURE_AT && streak % 2 == 1 {
-                        content.push_str(&format!("\n\n{}", repeated_failure_note(streak)));
-                    }
-                    failing = Some((key, streak));
-                } else {
-                    failing = None;
                 }
-                history.push(ChatMessage::tool_result(call.id.clone(), content));
-                if !images.is_empty() {
-                    // A separate message, since a tool result is text only. It is marked so the
-                    // model does not read it as the user speaking.
-                    let mut msg = ChatMessage::user(format!(
-                        "{TOOL_PICTURE_OPENING}{} and shown below: {TOOL_PICTURE_NOTE}",
-                        call.name
-                    ));
-                    msg.images = images;
-                    image_msgs.push(msg);
+
+                for (pos, &idx) in wave.iter().enumerate() {
+                    if let Some(out) = results[pos].take() {
+                        record_completed_output(&typed_calls[idx], out, &mut history, &mut image_msgs, &mut failing, &mut call_failed);
+                    }
                 }
             }
             history.append(&mut image_msgs);
@@ -1465,6 +1530,7 @@ fn asks_for_call(prompt: &str, name: &str) -> Option<usize> {
 /// refused or cancelled call must not be tried again.
 fn fixable_by_another_call(tool: &str, result: &str) -> bool {
     tool != "run_shell"
+        && tool != crate::orchestrator::DELEGATE_EXECUTION_TOOL
         && !result.starts_with(crate::permissions::DENIED)
         && result != crate::permissions::DECLINED
         && !stopped_by_user(result)
@@ -1607,15 +1673,214 @@ pub fn stopped_by_user(result: &str) -> bool {
 /// A call Esc stopped while it ran: whatever it was doing may be half done.
 pub const STOPPED_RESULT: &str = "stopped by the user while it ran: it may have done part of its work, so check what it changed before running it again";
 
-/// Whether a call only reads. Reads may run together, in any order; a write,
-/// a shell command, an interactive prompt or a mutating tool may not.
-fn is_read_only_call(tool: &str) -> bool {
-    matches!(
-        tool,
+const MAX_CONCURRENT_TOOLS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolParallelClass {
+    ParallelRead,
+    ParallelDisjointWrite(Vec<String>),
+    Serial,
+}
+
+fn normalize_write_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let is_abs = replaced.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() && !is_abs {
+        return None;
+    }
+    let norm = if is_abs { format!("/{}", parts.join("/")) } else { parts.join("/") };
+    #[cfg(windows)]
+    let norm = norm.to_ascii_lowercase();
+    Some(norm)
+}
+
+fn extract_write_paths(args: &serde_json::Value) -> Option<Vec<String>> {
+    if args.get("patch").is_some() {
+        return None;
+    }
+    let top_path = args.get("path").and_then(|v| v.as_str()).and_then(normalize_write_path);
+    if args.get("path").is_some() && top_path.is_none() {
+        return None;
+    }
+    let mut out = Vec::new();
+    if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
+        for item in files {
+            let p = item.get("path").and_then(|v| v.as_str()).and_then(normalize_write_path)?;
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+        for item in edits {
+            if let Some(raw) = item.get("path") {
+                let p = raw.as_str().and_then(normalize_write_path)?;
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            } else if let Some(ref top) = top_path {
+                if !out.contains(top) {
+                    out.push(top.clone());
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    if let Some(top) = top_path {
+        if !out.contains(&top) {
+            out.push(top);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Classifies a single tool call for wave scheduling: pure reads share read
+/// waves, writes with known disjoint paths share write waves, and anything
+/// stateful/side-effectful runs alone.
+fn classify_tool_call(call: &ToolCall) -> ToolParallelClass {
+    match call.name.as_str() {
         "read" | "search" | "git" | "env_info" | "skill"
-            | "read_file" | "outline_file" | "view_image" | "list_dir"
-            | "glob" | "grep" | "git_status" | "git_diff"
-    )
+        | "read_file" | "outline_file" | "view_image" | "list_dir"
+        | "glob" | "grep" | "git_status" | "git_diff"
+        | "web_search" | "web_fetch" => ToolParallelClass::ParallelRead,
+        "web" => {
+            let action = flashagent_llm::effective_args(&call.args_json, &call.name)
+                .and_then(|a| a.get("action").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
+            if matches!(action.as_deref(), Some("search" | "fetch")) {
+                ToolParallelClass::ParallelRead
+            } else {
+                ToolParallelClass::Serial
+            }
+        }
+        "memory" => {
+            let cmd = flashagent_llm::effective_args(&call.args_json, &call.name)
+                .and_then(|a| a.get("command").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
+            if matches!(cmd.as_deref(), Some("view")) {
+                ToolParallelClass::ParallelRead
+            } else {
+                ToolParallelClass::Serial
+            }
+        }
+        "task" => {
+            let action = flashagent_llm::effective_args(&call.args_json, &call.name)
+                .and_then(|a| a.get("action").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
+            if matches!(action.as_deref(), Some("list" | "output" | "status")) {
+                ToolParallelClass::ParallelRead
+            } else {
+                ToolParallelClass::Serial
+            }
+        }
+        "agent" => {
+            let action = flashagent_llm::effective_args(&call.args_json, &call.name)
+                .and_then(|a| a.get("action").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
+            if matches!(action.as_deref(), Some("spawn" | "spawn_agent")) {
+                ToolParallelClass::ParallelRead
+            } else {
+                ToolParallelClass::Serial
+            }
+        }
+        "edit" | "write_file" | "edit_file" | "patch_file" => {
+            let args = flashagent_llm::effective_args(&call.args_json, &call.name);
+            args.as_ref()
+                .and_then(extract_write_paths)
+                .map(ToolParallelClass::ParallelDisjointWrite)
+                .unwrap_or(ToolParallelClass::Serial)
+        }
+        _ => ToolParallelClass::Serial,
+    }
+}
+
+fn plan_tool_waves(calls: &[ToolCall]) -> Vec<Vec<usize>> {
+    enum WaveKind {
+        Read,
+        Write(HashSet<String>),
+    }
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Option<WaveKind> = None;
+    for (idx, call) in calls.iter().enumerate() {
+        match classify_tool_call(call) {
+            ToolParallelClass::Serial => {
+                cur = None;
+                waves.push(vec![idx]);
+            }
+            ToolParallelClass::ParallelRead => {
+                if matches!(cur, Some(WaveKind::Read)) {
+                    if let Some(last) = waves.last_mut() {
+                        last.push(idx);
+                    }
+                } else {
+                    cur = Some(WaveKind::Read);
+                    waves.push(vec![idx]);
+                }
+            }
+            ToolParallelClass::ParallelDisjointWrite(paths) => {
+                if let Some(WaveKind::Write(ref mut seen)) = cur {
+                    if !paths.iter().any(|p| seen.contains(p)) {
+                        seen.extend(paths);
+                        if let Some(last) = waves.last_mut() {
+                            last.push(idx);
+                        }
+                        continue;
+                    }
+                }
+                cur = Some(WaveKind::Write(paths.into_iter().collect()));
+                waves.push(vec![idx]);
+            }
+        }
+    }
+    waves
+}
+
+fn record_completed_output(
+    call: &ToolCall,
+    out: ToolOutput,
+    history: &mut GrowingHistory,
+    image_msgs: &mut Vec<ChatMessage>,
+    failing: &mut Option<(String, u32)>,
+    call_failed: &mut bool,
+) {
+    *call_failed |= out.is_error && fixable_by_another_call(&call.name, &out.content);
+    let images = out.images;
+    let mut content = out.content;
+    if out.is_error {
+        let key = format!("{}: {}", call.name, content.lines().next().unwrap_or("").chars().take(80).collect::<String>());
+        let streak = match failing.take() {
+            Some((last, n)) if last == key => n + 1,
+            _ => 1,
+        };
+        if streak >= REPEATED_FAILURE_AT && streak % 2 == 1 {
+            content.push_str(&format!("\n\n{}", repeated_failure_note(streak)));
+        }
+        *failing = Some((key, streak));
+    } else {
+        *failing = None;
+    }
+    history.push(ChatMessage::tool_result(call.id.clone(), content));
+    if !images.is_empty() {
+        // A separate message, since a tool result is text only. It is marked so the
+        // model does not read it as the user speaking.
+        let mut msg = ChatMessage::user(format!(
+            "{TOOL_PICTURE_OPENING}{} and shown below: {TOOL_PICTURE_NOTE}",
+            call.name
+        ));
+        msg.images = images;
+        image_msgs.push(msg);
+    }
 }
 
 fn finishes_when_stopped(tool: &str) -> bool {
@@ -1640,12 +1905,6 @@ fn drain_held(
     let Some(buf) = held.take() else { return };
     for ev in scanner.feed(strip_repeated_tail(prefix, &buf)) {
         absorb_scanned(ev, known_tools, text, calls, events);
-    }
-}
-
-fn answer_cancelled(history: &mut Vec<ChatMessage>, pending: &[ToolCall]) {
-    for call in pending {
-        history.push(ChatMessage::tool_result(call.id.clone(), CANCELLED_RESULT));
     }
 }
 
@@ -1803,6 +2062,10 @@ fn merge_request_usage(current: &mut Option<flashagent_llm::Usage>, mut snapshot
     current.get_or_insert_with(Default::default).merge_latest(snapshot);
 }
 
+pub(crate) fn estimate_history_tokens(model: &str, messages: &[ChatMessage]) -> usize {
+    estimate_request_tokens(model, messages, &[])
+}
+
 fn estimate_request_tokens(model: &str, messages: &[ChatMessage], tools: &[ToolSpec]) -> usize {
     let messages = messages.iter().fold(0usize, |sum, message| {
         let mut count = flashagent_llm::count_tokens(model, &message.content).saturating_add(4);
@@ -1835,6 +2098,7 @@ fn drop_unfinished_calls(calls: &mut Vec<(usize, ToolCall)>, finished: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use flashagent_llm::FinishReason;
 
     struct MockTurn {
@@ -4245,5 +4509,204 @@ mod tests {
         assert_eq!(history.last().unwrap().content, "[react]");
         // Must have called the LLM only twice (no third stall_nudge retry).
         assert!(llm.turns.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mixed_reads_parallelize_into_waves_around_serial_calls() {
+        struct WaveTools {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            log: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl ToolExec for WaveTools {
+            fn specs(&self) -> Vec<ToolSpec> { Vec::new() }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+            async fn execute(&self, call: &ToolCall) -> ToolOutput {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now, Ordering::SeqCst);
+                self.log.lock().unwrap().push(format!("start:{}", call.id));
+                if matches!(call.name.as_str(), "read" | "search") {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                self.log.lock().unwrap().push(format!("end:{}", call.id));
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                ToolOutput { content: call.id.clone(), is_error: false, images: Vec::new() }
+            }
+        }
+        let turn = MockTurn {
+            events: vec![
+                Ok(LlmEvent::ToolCallDelta { index: 0, id: Some("r1".into()), name: Some("read".into()), args_delta: r#"{"path":"a.rs"}"#.into() }),
+                Ok(LlmEvent::ToolCallDelta { index: 1, id: Some("r2".into()), name: Some("search".into()), args_delta: r#"{"query":"x"}"#.into() }),
+                Ok(LlmEvent::ToolCallDelta { index: 2, id: Some("s1".into()), name: Some("run_shell".into()), args_delta: r#"{"command":"echo ok"}"#.into() }),
+                Ok(LlmEvent::ToolCallDelta { index: 3, id: Some("r3".into()), name: Some("read".into()), args_delta: r#"{"path":"b.rs"}"#.into() }),
+                Ok(LlmEvent::ToolCallDelta { index: 4, id: Some("r4".into()), name: Some("read".into()), args_delta: r#"{"path":"c.rs"}"#.into() }),
+                Ok(LlmEvent::Done(FinishReason::ToolUse)),
+            ],
+        };
+        let llm = MockLlm { turns: std::sync::Mutex::new(vec![turn, text_turn("done")]) };
+        let tools = WaveTools {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            log: std::sync::Mutex::new(Vec::new()),
+        };
+        let l = AgentLoop::new(LoopConfig::default(), Arc::new(AtomicBool::new(false)));
+        let (history, done) = run_loop(&l, &llm, &tools, |_| {});
+        assert_eq!(done, DoneReason::Completed);
+        assert_eq!(tools.max_active.load(Ordering::SeqCst), 2, "both read waves ran 2 at once");
+        let log = tools.log.lock().unwrap();
+        let s_start = log.iter().position(|e| e == "start:s1").unwrap();
+        let r1_end = log.iter().position(|e| e == "end:r1").unwrap();
+        let r2_end = log.iter().position(|e| e == "end:r2").unwrap();
+        let r3_start = log.iter().position(|e| e == "start:r3").unwrap();
+        assert!(s_start > r1_end && s_start > r2_end && r3_start > s_start, "waves stayed strictly ordered: {log:?}");
+        let results: Vec<&str> = history.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        assert_eq!(results, ["r1", "r2", "s1", "r3", "r4"]);
+    }
+
+    #[test]
+    fn action_aware_parallel_classification_splits_reads_and_disjoint_writes() {
+        let mk = |id: &str, name: &str, args: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            args_json: args.into(),
+        };
+        let calls = vec![
+            mk("0", "web", r#"{"action":"search","query":"rust"}"#),
+            mk("1", "web", r#"{"action":"fetch","url":"https://example.com"}"#),
+            mk("2", "memory", r#"{"command":"view","path":"a.md"}"#),
+            mk("3", "agent", r#"{"action":"spawn","role":"researcher","task":"go"}"#),
+            mk("4", "web", r#"{"action":"request","url":"https://api.example.com"}"#),
+            mk("5", "memory", r#"{"command":"create","path":"b.md","file_text":"hi"}"#),
+            mk("6", "edit", r#"{"mode":"replace","path":"src/a.rs"}"#),
+            mk("7", "write_file", r#"{"path":"src/b.rs","content":"x"}"#),
+            mk("8", "edit", r#"{"mode":"replace","path":"./src/a.rs"}"#),
+        ];
+        let waves = plan_tool_waves(&calls);
+        assert_eq!(waves, vec![vec![0, 1, 2, 3], vec![4], vec![5], vec![6, 7], vec![8]]);
+    }
+
+    #[test]
+    fn fast_parallel_tool_emits_finished_before_slow_tool_while_history_keeps_order() {
+        struct StaggeredTools;
+        #[async_trait]
+        impl ToolExec for StaggeredTools {
+            fn specs(&self) -> Vec<ToolSpec> { Vec::new() }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+            async fn execute(&self, call: &ToolCall) -> ToolOutput {
+                if call.id == "slow" {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                ToolOutput { content: call.id.clone(), is_error: false, images: Vec::new() }
+            }
+        }
+        let turn = MockTurn {
+            events: vec![
+                Ok(LlmEvent::ToolCallDelta { index: 0, id: Some("slow".into()), name: Some("read".into()), args_delta: r#"{"path":"a.rs"}"#.into() }),
+                Ok(LlmEvent::ToolCallDelta { index: 1, id: Some("fast".into()), name: Some("read".into()), args_delta: r#"{"path":"b.rs"}"#.into() }),
+                Ok(LlmEvent::Done(FinishReason::ToolUse)),
+            ],
+        };
+        let llm = MockLlm { turns: std::sync::Mutex::new(vec![turn, text_turn("ok")]) };
+        let l = AgentLoop::new(LoopConfig::default(), Arc::new(AtomicBool::new(false)));
+        let mut finished_order = Vec::new();
+        let (history, done) = run_loop(&l, &llm, &StaggeredTools, |ev| {
+            if let LoopEvent::ToolFinished { id, .. } = ev {
+                finished_order.push(id);
+            }
+        });
+        assert_eq!(done, DoneReason::Completed);
+        assert_eq!(finished_order, vec!["fast", "slow"], "fast tool must stream its finish event immediately");
+        let tool_ids: Vec<&str> = history.iter().filter(|m| m.role == Role::Tool).filter_map(|m| m.tool_call_id.as_deref()).collect();
+        assert_eq!(tool_ids, vec!["slow", "fast"], "history keeps original call order");
+    }
+
+    #[test]
+    fn cancel_mid_wave_preserves_completed_outputs_and_caps_concurrency() {
+        struct CapTools {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            cancel: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ToolExec for CapTools {
+            fn specs(&self) -> Vec<ToolSpec> { Vec::new() }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+            async fn execute(&self, call: &ToolCall) -> ToolOutput {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now, Ordering::SeqCst);
+                if call.id == "c0" {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                ToolOutput { content: format!("done:{}", call.id), is_error: false, images: Vec::new() }
+            }
+        }
+        // First test concurrency cap on a 16-read batch.
+        let events16: Vec<_> = (0..16)
+            .map(|i| Ok(LlmEvent::ToolCallDelta {
+                index: i,
+                id: Some(format!("r{i}")),
+                name: Some("read".into()),
+                args_delta: r#"{"path":"x.rs"}"#.into(),
+            }))
+            .chain(std::iter::once(Ok(LlmEvent::Done(FinishReason::ToolUse))))
+            .collect();
+        let llm16 = MockLlm { turns: std::sync::Mutex::new(vec![MockTurn { events: events16 }, text_turn("ok")]) };
+        let cap_tools = CapTools {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let l16 = AgentLoop::new(LoopConfig::default(), Arc::new(AtomicBool::new(false)));
+        let (_, done16) = run_loop(&l16, &llm16, &cap_tools, |_| {});
+        assert_eq!(done16, DoneReason::Completed);
+        assert!(cap_tools.max_active.load(Ordering::SeqCst) <= MAX_CONCURRENT_TOOLS);
+        assert!(cap_tools.max_active.load(Ordering::SeqCst) > 1);
+
+        // Now test cancel mid-wave: c0 finishes before c1 cancels the wave.
+        struct CancelTools(Arc<AtomicBool>);
+        #[async_trait]
+        impl ToolExec for CancelTools {
+            fn specs(&self) -> Vec<ToolSpec> { Vec::new() }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+            async fn execute(&self, call: &ToolCall) -> ToolOutput {
+                if call.id == "c0" {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    return ToolOutput { content: "real-c0".into(), is_error: false, images: Vec::new() };
+                }
+                if call.id == "c1" {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    self.0.store(true, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                ToolOutput { content: "late".into(), is_error: false, images: Vec::new() }
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let turn_c = MockTurn {
+            events: vec![
+                Ok(LlmEvent::ToolCallDelta { index: 0, id: Some("c0".into()), name: Some("read".into()), args_delta: r#"{"path":"a"}"#.into() }),
+                Ok(LlmEvent::ToolCallDelta { index: 1, id: Some("c1".into()), name: Some("read".into()), args_delta: r#"{"path":"b"}"#.into() }),
+                Ok(LlmEvent::Done(FinishReason::ToolUse)),
+            ],
+        };
+        let llm_c = MockLlm { turns: std::sync::Mutex::new(vec![turn_c]) };
+        let lc = AgentLoop::new(LoopConfig::default(), cancel.clone());
+        let mut finished = Vec::new();
+        let (history_c, done_c) = run_loop(&lc, &llm_c, &CancelTools(cancel), |e| {
+            if let LoopEvent::ToolFinished { id, result, .. } = e {
+                finished.push((id, result.unwrap_or_default()));
+            }
+        });
+        assert_eq!(done_c, DoneReason::Cancelled);
+        assert_eq!(finished.len(), 2, "each call emitted ToolFinished exactly once: {finished:?}");
+        let results_c: Vec<&str> = history_c.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
+        assert_eq!(results_c, ["real-c0", STOPPED_RESULT]);
     }
 }

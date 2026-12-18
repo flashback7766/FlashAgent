@@ -315,6 +315,7 @@ impl App {
         self.turn_started = None;
         self.cancel_requested = None;
         self.aborted_turn = Some(self.turn_counter);
+        self.inflight_tool_args.clear();
         self.chat.abandon_compaction_card(flashagent_tui::i18n::tr("the turn was abandoned before the summary landed"));
         self.mid_turn_report = None;
         // The turn's own history, dropped with the turn. Left set, the next
@@ -611,6 +612,21 @@ impl App {
         } else {
             self.chat.on_event(e);
         }
+        if let LoopEvent::RoleSwitched { role, model, effort, .. } = e {
+            let role_title = if role == "executor" {
+                flashagent_tui::i18n::tr("Executor")
+            } else {
+                flashagent_tui::i18n::tr("Planner")
+            };
+            let eff = if effort.trim().is_empty() { "auto" } else { effort.trim() };
+            let label = if model.trim().is_empty() {
+                format!("{role_title} ({eff})")
+            } else {
+                format!("{role_title} \u{b7} {model} ({eff})")
+            };
+            self.chat.push_model_notice(&label);
+            self.renderer.request_reprint();
+        }
         if self.chat.take_needs_reprint() {
             self.renderer.request_reprint();
         }
@@ -636,9 +652,8 @@ impl App {
                 // read and the answer has begun.
                 self.token_tracker.on_first_output();
             }
-            LoopEvent::ToolStarted { name, args_json, .. } => {
-                self.last_tool_name = Some(name.clone());
-                self.last_tool_args = args_json.clone();
+            LoopEvent::ToolStarted { id, name, args_json, .. } => {
+                self.inflight_tool_args.insert(id.clone(), args_json.clone());
                 self.turn_outcome.tool_calls += 1;
                 // The model answered — with a call instead of prose. The prefill
                 // line ends here either way; without this it counted on through
@@ -647,12 +662,13 @@ impl App {
                 self.token_tracker.on_tool_call(name, args_json);
                 self.turn_phase = TurnPhase::Tool;
             }
-            LoopEvent::ToolFinished { is_error, result, .. } => {
+            LoopEvent::ToolFinished { id, name, is_error, result, .. } => {
+                let args_json = self.inflight_tool_args.remove(id);
                 if *is_error {
                     self.turn_outcome.failed_tools += 1;
                 }
                 // Memory is written unasked, so it is announced, on the line under the input.
-                let wrote_memory = self.last_tool_name.as_deref() == Some("memory")
+                let wrote_memory = name == "memory"
                     && result.as_deref().is_some_and(|r| {
                         ["Created ", "Replaced ", "Inserted ", "Deleted ", "Renamed ", "Imported "]
                             .iter()
@@ -672,55 +688,77 @@ impl App {
                 // in the corner holds the plan when it fits; the transcript
                 // keeps one short line then, and the whole checklist only when
                 // the box has no room.
-                if !*is_error && matches!(self.last_tool_name.as_deref(), Some("plan") | Some("update_plan")) {
-                    if let Some(action) = flashagent_tools::plan_tool::parse_plan_args(&self.last_tool_args) {
-                        if flashagent_tools::plan_tool::apply_plan_action(&mut self.plan, action) {
-                            self.plan_hidden = false;
-                            let (w, h) = self.last_term_size;
-                            let block = if crate::render::plan_box_size(w as usize, h as usize, &self.plan).is_some() {
-                                flashagent_tools::plan_tool::format_plan_summary(&self.plan)
-                            } else {
-                                format_plan(&self.plan)
-                            };
-                            self.chat.update_or_push_turn_system("plan:", &block);
-                            self.renderer.request_reprint();
+                if !*is_error && matches!(name.as_str(), "plan" | "update_plan") {
+                    if let Some(args) = args_json.as_deref() {
+                        if let Some(action) = flashagent_tools::plan_tool::parse_plan_args(args) {
+                            if flashagent_tools::plan_tool::apply_plan_action(&mut self.plan, action) {
+                                self.plan_hidden = false;
+                                let (w, h) = self.last_term_size;
+                                let block = if self.plan.is_empty() {
+                                    format!("plan: {}", flashagent_tui::i18n::tr("cleared"))
+                                } else if crate::render::plan_box_size(w as usize, h as usize, &self.plan).is_some() {
+                                    flashagent_tools::plan_tool::format_plan_summary(&self.plan)
+                                } else {
+                                    format_plan(&self.plan)
+                                };
+                                self.chat.update_or_push_turn_system("plan:", &block);
+                                self.renderer.request_reprint();
+                            }
                         }
                     }
                 }
                 self.turn_phase = TurnPhase::AfterTool;
             }
             LoopEvent::StepStarted { step, .. } => {
-                // Each step is one request to the server, and the server counts
-                // per request: the running estimate starts again so this
-                // request's figure is added rather than read as a correction of
-                // the last one's. The first step is a request like any other,
-                // and its buffer must start empty too. It used to inherit the
-                // answer of the turn before, which is what made a regenerate
-                // measure its text against the answer it replaced.
                 self.token_tracker.on_request_start();
                 self.context_request_tokens = self.context_usage.local_used();
                 if *step > 1 {
                     self.turn_phase = TurnPhase::AfterTool;
                 }
             }
+            LoopEvent::RoleSwitched { role, provider, model, .. } => {
+                self.active_usage_role = if role == "executor" {
+                    flashagent_core::UsageRole::Executor
+                } else {
+                    flashagent_core::UsageRole::Planner
+                };
+                self.active_usage_provider = (!provider.trim().is_empty()).then(|| provider.clone());
+                self.active_usage_model = (!model.trim().is_empty()).then(|| model.clone());
+            }
+            LoopEvent::ExecutorContext { used, capacity, mode, model } => {
+                self.executor_context = Some(ExecutorContextState {
+                    used: *used,
+                    capacity: *capacity,
+                    mode: mode.clone(),
+                    model: model.clone(),
+                });
+            }
             LoopEvent::Usage(u) => {
                 self.token_tracker.on_usage(u);
                 // What the server read is the one honest size of the prompt: it
                 // holds what stands in front of the conversation that the app
                 // cannot count: a proxy's own system, tools and memory, the
-                // chat template. The bar stands on it until the turn ends.
-                if let Some(p) = u.prompt.filter(|p| *p > 0) {
-                    self.context_usage.server_seen = Some(p as usize);
-                    self.context_usage.server_baseline = Some(self.context_request_tokens);
+                // chat template. Executor's separate window does not overwrite Planner's.
+                if self.active_usage_role != flashagent_core::UsageRole::Executor {
+                    if let Some(p) = u.prompt.filter(|p| *p > 0) {
+                        self.context_usage.server_seen = Some(p as usize);
+                        self.context_usage.server_baseline = Some(self.context_request_tokens);
+                    }
                 }
                 // Only what the server priced. A local backend reports nothing,
                 // and the ledger stays silent rather than inventing a bill.
-                let provider = self.config.active_profile().name.clone();
-                let model = self.current_model.clone();
-                self.cost.record_usage(&provider, &model, u);
+                let provider = self
+                    .active_usage_provider
+                    .clone()
+                    .unwrap_or_else(|| self.config.active_profile().name.clone());
+                let model = self
+                    .active_usage_model
+                    .clone()
+                    .unwrap_or_else(|| self.current_model.clone());
+                self.cost.record_usage_for_role(self.active_usage_role, &provider, &model, u);
                 self.record_usage_history(&provider, &model, u);
                 if let Some(ledger) = self.goal_ledger.as_mut() {
-                    ledger.record_cost(&self.config.active_profile().name, u.cost);
+                    ledger.record_cost(&provider, u.cost);
                 }
             }
             // A running turn is about to summarize itself. The card says why
@@ -1322,6 +1360,10 @@ impl App {
                 sm.handle_key(KeyCode::Char(ch), KeyModifiers::NONE);
             }
         } else if let Some(Overlay::Providers(view)) = self.overlay.as_mut() {
+            view.handle_paste(pasted);
+        } else if let Some(Overlay::Orchestrator(view)) = self.overlay.as_mut() {
+            view.handle_paste(pasted);
+        } else if let Some(Overlay::Subagents(view)) = self.overlay.as_mut() {
             view.handle_paste(pasted);
         } else if let Some(menu) = self.overlay.as_mut().and_then(Overlay::select_menu_mut) {
             // A menu's filter (F3, Ctrl+K) takes the paste as typing.

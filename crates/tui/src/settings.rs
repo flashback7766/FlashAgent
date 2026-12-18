@@ -23,6 +23,10 @@ pub enum SettingsAction {
     OpenMcpMenu,
     /// Settings -> Tools: what the model may call.
     OpenTools,
+    /// Settings -> Orchestrator: presets and Planner/Executor routing.
+    OpenOrchestrator,
+    /// Settings -> Subagents: built-in overrides and custom profiles.
+    OpenSubagents,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,6 +39,8 @@ pub enum SettingsTab {
     Goal,
     Tools,
     Style,
+    Orchestrator,
+    Subagents,
 }
 
 impl SettingsTab {
@@ -47,6 +53,8 @@ impl SettingsTab {
             SettingsTab::Goal,
             SettingsTab::Tools,
             SettingsTab::Style,
+            SettingsTab::Orchestrator,
+            SettingsTab::Subagents,
         ]
     }
 
@@ -60,6 +68,8 @@ impl SettingsTab {
             Self::Goal => crate::i18n::tr("5 Goal"),
             Self::Tools => crate::i18n::tr("6 Tools"),
             Self::Style => crate::i18n::tr("7 Style"),
+            Self::Orchestrator => crate::i18n::tr("8 Orchestrator"),
+            Self::Subagents => crate::i18n::tr("9 Subagents"),
         }
     }
 
@@ -71,13 +81,17 @@ impl SettingsTab {
             Self::Reasoning => Self::Goal,
             Self::Goal => Self::Tools,
             Self::Tools => Self::Style,
-            Self::Style => Self::General,
+            Self::Style => Self::Orchestrator,
+            Self::Orchestrator => Self::Subagents,
+            Self::Subagents => Self::General,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::General => Self::Style,
+            Self::General => Self::Subagents,
+            Self::Subagents => Self::Orchestrator,
+            Self::Orchestrator => Self::Style,
             Self::Style => Self::Tools,
             Self::Updates => Self::General,
             Self::Aesthetics => Self::Updates,
@@ -120,6 +134,15 @@ fn goal_tokens_label(tokens: Option<i64>) -> String {
         Some(t) if t >= 1_000_000 && t % 1_000_000 == 0 => crate::i18n::tr("{}M generated tokens").replace("{}", &(t / 1_000_000).to_string()),
         Some(t) if t >= 1_000 => crate::i18n::tr("{}k generated tokens").replace("{}", &(t / 1_000).to_string()),
         Some(t) => crate::i18n::tr("{t} generated tokens").replace("{t}", &t.to_string()),
+    }
+}
+
+fn role_short(spec: &flashagent_core::RoleModelSpec) -> String {
+    match (spec.provider.trim(), spec.model.trim()) {
+        ("", "") => crate::i18n::tr("active").to_string(),
+        (p, "") => p.to_string(),
+        ("", m) => m.to_string(),
+        (p, m) => format!("{p}/{m}"),
     }
 }
 
@@ -328,6 +351,29 @@ impl SettingsView {
             (crate::i18n::tr("MCP servers"), crate::i18n::tr("Configured servers and the marketplace").into()),
             (crate::i18n::tr("Run tool test"), self.tool_test_status.clone().unwrap_or_else(|| crate::i18n::tr("Probe function calling").into())),
         ],
+        SettingsTab::Orchestrator => vec![
+            (crate::i18n::tr("Active preset"), match self.config.active_orchestrator_preset() {
+                Some(p) => format!("{} ({} \u{2192} {})", p.name, role_short(&p.planner), role_short(&p.executor)),
+                None => crate::i18n::tr("Off (single-model mode)").to_string(),
+            }),
+            (crate::i18n::tr("Error escalation"), crate::text::plural(self.config.orchestrator.escalation_error_threshold as usize, "error", "errors")),
+            (crate::i18n::tr("Executor outage"), if self.config.orchestrator.fallback_to_planner_on_executor_error {
+                crate::i18n::tr("Hand back to Planner").to_string()
+            } else {
+                crate::i18n::tr("Fail turn with error").to_string()
+            }),
+            (crate::i18n::tr("Goal handoffs"), match self.config.orchestrator.goal_max_planner_handoffs {
+                None | Some(0) => crate::i18n::tr("Unlimited").to_string(),
+                Some(n) => crate::text::plural(n as usize, "handoff", "handoffs"),
+            }),
+            (crate::i18n::tr("Orchestrator presets"), crate::i18n::tr_fill("{n} configured · edit or create", &[("n", &self.config.orchestrator.presets.len().to_string())])),
+        ],
+        SettingsTab::Subagents => vec![
+            (crate::i18n::tr("Subagent profiles"), {
+                let total = flashagent_core::subagents::KNOWN_ROLES.len() + self.config.subagents.iter().filter(|s| !flashagent_core::subagents::KNOWN_ROLES.iter().any(|b| b.eq_ignore_ascii_case(&s.name))).count();
+                crate::i18n::tr_fill("{n} active roles · configure custom & overrides", &[("n", &total.to_string())])
+            }),
+        ],
     }
     }
 
@@ -382,6 +428,16 @@ impl SettingsView {
             }
             KeyCode::Char('7') => {
                 self.active_tab = SettingsTab::Style;
+                self.selected_index = 0;
+                SettingsAction::None
+            }
+            KeyCode::Char('8') => {
+                self.active_tab = SettingsTab::Orchestrator;
+                self.selected_index = 0;
+                SettingsAction::None
+            }
+            KeyCode::Char('9') => {
+                self.active_tab = SettingsTab::Subagents;
                 self.selected_index = 0;
                 SettingsAction::None
             }
@@ -521,6 +577,32 @@ impl SettingsView {
                 2 => SettingsAction::RunToolTest,
                 _ => SettingsAction::None,
             },
+            SettingsTab::Orchestrator => match self.selected_index {
+                0 => {
+                    self.cycle_orchestrator_preset(1);
+                    SettingsAction::None
+                }
+                1 => {
+                    self.cycle_escalation_threshold(1);
+                    SettingsAction::None
+                }
+                2 => {
+                    self.config.orchestrator.fallback_to_planner_on_executor_error =
+                        !self.config.orchestrator.fallback_to_planner_on_executor_error;
+                    SettingsAction::None
+                }
+                3 => {
+                    self.config.orchestrator.goal_max_planner_handoffs =
+                        cycle_choice(&[None, Some(3), Some(5), Some(10), Some(20), Some(50)], self.config.orchestrator.goal_max_planner_handoffs, 1);
+                    SettingsAction::None
+                }
+                4 => SettingsAction::OpenOrchestrator,
+                _ => SettingsAction::None,
+            },
+            SettingsTab::Subagents => match self.selected_index {
+                0 => SettingsAction::OpenSubagents,
+                _ => SettingsAction::None,
+            },
         }
     }
 
@@ -582,9 +664,49 @@ impl SettingsView {
                 6 => self.cycle_sampling(),
                 _ => {}
             },
-            // Nothing on this tab is a value: the rows open other screens.
-            SettingsTab::Tools => {}
+            // Nothing on these tabs is a value: the rows open other screens.
+            SettingsTab::Tools | SettingsTab::Subagents => {}
+            SettingsTab::Orchestrator => match self.selected_index {
+                0 => self.cycle_orchestrator_preset(delta),
+                1 => self.cycle_escalation_threshold(delta),
+                2 => {
+                    self.config.orchestrator.fallback_to_planner_on_executor_error =
+                        !self.config.orchestrator.fallback_to_planner_on_executor_error;
+                }
+                3 => {
+                    self.config.orchestrator.goal_max_planner_handoffs =
+                        cycle_choice(&[None, Some(3), Some(5), Some(10), Some(20), Some(50)], self.config.orchestrator.goal_max_planner_handoffs, delta);
+                }
+                _ => {}
+            },
         }
+    }
+
+    fn cycle_orchestrator_preset(&mut self, delta: i32) {
+        let mut choices: Vec<Option<String>> = vec![None];
+        choices.extend(self.config.orchestrator.presets.iter().map(|p| Some(p.name.clone())));
+        let cur_idx = choices
+            .iter()
+            .position(|c| match (c, &self.config.active_orchestrator) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            })
+            .unwrap_or(0);
+        let n = choices.len();
+        let next = if delta < 0 { (cur_idx + n - 1) % n } else { (cur_idx + 1) % n };
+        self.config.active_orchestrator = choices[next].clone();
+    }
+
+    fn cycle_escalation_threshold(&mut self, delta: i32) {
+        const THRESHOLDS: &[u32] = &[1, 2, 3, 4, 5];
+        let n = THRESHOLDS.len();
+        let cur = THRESHOLDS
+            .iter()
+            .position(|&t| t == self.config.orchestrator.escalation_error_threshold)
+            .unwrap_or(1);
+        let next = if delta < 0 { (cur + n - 1) % n } else { (cur + 1) % n };
+        self.config.orchestrator.escalation_error_threshold = THRESHOLDS[next];
     }
 
     /// Among the saved providers; the switch happens when Settings closes.
@@ -919,7 +1041,7 @@ impl SettingsView {
             lines.push((LineKind::System, pad_row("")));
         }
 
-        let hints: &[(&str, &str)] = &[("Tab/1-7", "switch tab"), ("↑/↓", "move"), ("Enter/←/→", "change"), ("Esc", "save and close")];
+        let hints: &[(&str, &str)] = &[("Tab/1-9", "switch tab"), ("↑/↓", "move"), ("Enter/←/→", "change"), ("Esc", "save and close")];
         lines.push((LineKind::System, pad_row(&crate::key_hints(hints, inner_text_w.saturating_sub(1)))));
 
         lines.push((
@@ -995,6 +1117,10 @@ mod tests {
 
         tab = tab.next();
         assert_eq!(tab, SettingsTab::Style);
+        tab = tab.next();
+        assert_eq!(tab, SettingsTab::Orchestrator);
+        tab = tab.next();
+        assert_eq!(tab, SettingsTab::Subagents);
         tab = tab.next();
         assert_eq!(tab, SettingsTab::General);
     }
@@ -1131,7 +1257,7 @@ mod tests {
             let rows = v.render(100, None, None);
             crate::strip_ansi(&rows[rows.len() - 2].1)
         };
-        assert!(last_hint(&view).contains("Tab/1-7 switch tab"), "{}", last_hint(&view));
+        assert!(last_hint(&view).contains("Tab/1-9 switch tab"), "{}", last_hint(&view));
         assert!(last_hint(&view).trim_end_matches(['│', ' ']).ends_with("Esc save and close"), "{}", last_hint(&view));
         view.handle_key(KeyCode::Char('2'), KeyModifiers::empty());
         assert!(last_hint(&view).trim_end_matches(['│', ' ']).ends_with("Esc save and close"), "{}", last_hint(&view));

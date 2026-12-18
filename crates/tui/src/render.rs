@@ -611,6 +611,8 @@ mod work_box_tests {
                 id: "sub1".into(),
                 role: "researcher".into(),
                 event: flashagent_core::LoopEvent::ToolStarted { id: "c1".into(), name: "read_file".into(), args_json: "{}".into() },
+                provider: None,
+                model: None,
             });
             // The row is handed the indent back, because `line` counts its
             // `width` as the whole row while the indent is added by the box.
@@ -2415,6 +2417,31 @@ impl App {
             .map(|t| background_row(&t.command, &flashagent_tools::shell::format_elapsed(t.elapsed), box_inner, mark))
             .collect();
         let expanded: Vec<&str> = self.expanded_agents.iter().map(String::as_str).collect();
+        let (status_prov, status_model) = if let Some(preset) = self.config.active_orchestrator_preset() {
+            let prov_label = format!("Orchestrator: {}", preset.name);
+            let mut m_label = if self.running && self.active_usage_role == flashagent_core::UsageRole::Executor {
+                format!("E: {}", preset.executor.model)
+            } else if self.running && self.active_usage_role == flashagent_core::UsageRole::Planner {
+                format!("P: {}", preset.planner.model)
+            } else {
+                let p_m = if preset.planner.model.trim().is_empty() { preset.planner.provider.as_str() } else { preset.planner.model.as_str() };
+                let e_m = if preset.executor.model.trim().is_empty() { preset.executor.provider.as_str() } else { preset.executor.model.as_str() };
+                format!("{p_m} \u{2192} {e_m}")
+            };
+            if let Some(ec) = &self.executor_context {
+                if ec.used > 0 || ec.capacity > 0 {
+                    let used_s = ContextUsage::format_tokens(ec.used);
+                    let cap_s = if ec.capacity > 0 { ContextUsage::format_tokens(ec.capacity) } else { "?".into() };
+                    m_label.push_str(&format!(" \u{b7} E {used_s}/{cap_s}"));
+                }
+            }
+            (prov_label, m_label)
+        } else {
+            (
+                self.config.active_profile().name.clone(),
+                self.model_display(cx.source, &self.current_model),
+            )
+        };
         self.renderer.frame(
             &self.chat,
             cx.gate,
@@ -2466,7 +2493,7 @@ impl App {
                     plan,
                 cost_display: cost_display.as_deref(),
                 input: &self.input,
-                provider: (self.config.active_profile().name.as_str(), self.model_display(cx.source, &self.current_model).as_str()),
+                provider: (status_prov.as_str(), status_model.as_str()),
                 history_search: self
                     .history_search
                     .as_ref()

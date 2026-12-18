@@ -76,6 +76,8 @@ impl App {
                 Overlay::Model(menu) => self.model_menu_key(cx, menu, code, mods),
                 Overlay::Provider(menu) => self.provider_menu_key(cx, menu, code, mods).await,
                 Overlay::Providers(view) => self.providers_key(cx, view, code, mods).await,
+                Overlay::Orchestrator(view) => self.orchestrator_key(cx, view, code, mods),
+                Overlay::Subagents(view) => self.subagents_key(cx, view, code, mods),
                 Overlay::Rewind(card) => self.rewind_key(cx, card, code),
                 Overlay::Effort(menu) => self.effort_menu_key(cx, menu, code, mods),
                 Overlay::Theme(picker) => self.theme_menu_key(picker, code, mods),
@@ -345,6 +347,14 @@ impl App {
                 self.keep_settings(cx, &settings.config, shown_mode, shown_effort);
                 self.open_providers_view();
             }
+            SettingsAction::OpenOrchestrator => {
+                self.keep_settings(cx, &settings.config, shown_mode, shown_effort);
+                self.open_orchestrator_view();
+            }
+            SettingsAction::OpenSubagents => {
+                self.keep_settings(cx, &settings.config, shown_mode, shown_effort);
+                self.open_subagents_view();
+            }
             SettingsAction::RunToolTest => {
                 settings.tool_test_status = Some(format!("Probing {}…", self.current_model));
                 let source_bg = cx.source.clone();
@@ -405,14 +415,24 @@ impl App {
     fn keep_settings(&mut self, cx: &LoopCtx<'_>, view: &AppConfig, shown_mode: PermissionMode, shown_effort: &str) {
         let mut applied = persisted_from_view(view, &self.config, shown_mode, shown_effort);
         let switching = self.provider_picked(&applied);
+        let orch_changed = applied.active_orchestrator != self.config.active_orchestrator
+            || applied.orchestrator != self.config.orchestrator;
         if switching && self.running {
             self.keep_provider(&mut applied);
         }
         self.config = applied;
         self.save_config();
-        if switching && !self.running {
+        if orch_changed && !self.running {
+            let active_orch = self.config.active_orchestrator.clone();
+            if let Some(name) = active_orch {
+                self.activate_orchestrator(cx, Some(&name));
+            } else {
+                self.activate_orchestrator(cx, None);
+            }
+        } else if switching && !self.running {
             self.connect_active(cx);
         }
+        self.sync_subagents(cx);
     }
 
     /// Settings picked another provider than the one in use.
@@ -453,6 +473,8 @@ impl App {
         // The channel waits for an answer, so declining costs nothing else.
         let wanted_channel = settings.config.update_channel;
         let mut applied = persisted_from_view(&settings.config, &self.config, shown_mode, shown_effort);
+        let orch_changed = applied.active_orchestrator != self.config.active_orchestrator
+            || applied.orchestrator != self.config.orchestrator;
         // Other changes still get a word, replacing any older notice.
         let personality_changed = applied.personality != self.config.personality;
         if personality_changed {
@@ -486,12 +508,20 @@ impl App {
         cx.tools_arc.set_web_enabled(self.config.web_tools);
         cx.source.0.set_max_retries(self.config.network_retries);
         cx.source.0.set_user_sampling(self.config.sampling_preset == flashagent_core::config::SamplingPreset::Custom);
-        if switching && !self.running {
+        if orch_changed && !self.running {
+            let active_orch = self.config.active_orchestrator.clone();
+            if let Some(name) = active_orch {
+                self.activate_orchestrator(cx, Some(&name));
+            } else {
+                self.activate_orchestrator(cx, None);
+            }
+        } else if switching && !self.running {
             self.connect_active(cx);
         } else if !switching && !self.config.active_profile().model.is_empty() && self.config.active_profile().model != self.current_model {
             let model = self.config.active_profile().model.clone();
             self.switch_model(cx, &model);
         }
+        self.sync_subagents(cx);
         // During /goal the live mode/effort are the goal's; edits apply to what the
         // goal restores afterwards.
         match self.goal_state.as_mut() {
@@ -1037,6 +1067,20 @@ impl App {
                     self.overlay = Some(Overlay::Model(menu));
                     return;
                 };
+                if let Some(name) = val.strip_prefix("orchestrator:") {
+                    self.activate_orchestrator(cx, Some(name));
+                    return;
+                }
+                if self.config.orchestrator_preset(&val).is_some() {
+                    self.activate_orchestrator(cx, Some(&val));
+                    return;
+                }
+                if self.config.active_orchestrator.is_some() {
+                    self.config.active_orchestrator = None;
+                    self.orchestrator_executor = None;
+                    self.executor_context = None;
+                    self.sync_subagents(cx);
+                }
                 // The menu lists the connected server's models; during a switch they
                 // are not the active provider's.
                 if self.on_active_provider(cx.source) && self.provider_switch.is_none() {
@@ -1166,8 +1210,12 @@ impl App {
             ));
             return;
         }
-        let mut menu = build_model_menu(source, &self.config.active_profile().name);
-        menu.select_by_value(&self.current_model);
+        let mut menu = build_model_menu_with_orchestrators(source, &self.config);
+        if let Some(preset) = self.config.active_orchestrator_preset() {
+            menu.select_by_value(&format!("orchestrator:{}", preset.name));
+        } else {
+            menu.select_by_value(&self.current_model);
+        }
         self.open_overlay(Overlay::Model(menu));
     }
 
@@ -1204,6 +1252,10 @@ impl App {
     }
 
     pub(crate) fn open_effort_menu(&mut self, source: &BackendSource) {
+        if self.config.active_orchestrator_preset().is_some() {
+            self.notice(tr("Effort is configured per role in /orchestrator (Settings \u{2192} 8 Orchestrator)"));
+            return;
+        }
         let mut menu = build_effort_menu(source, &self.effort_memory, &self.current_model);
         menu.select_by_value(&self.current_effort);
         self.open_overlay(Overlay::Effort(menu));

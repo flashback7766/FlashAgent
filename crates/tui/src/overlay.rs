@@ -11,8 +11,12 @@ pub(crate) enum Overlay {
     Model(SelectMenu<String>),
     /// /provider: switch, add or edit.
     Provider(SelectMenu<String>),
-    /// Settings -> Providers.
+    /// /providers and Settings -> Providers.
     Providers(Box<flashagent_tui::ProvidersView>),
+    /// /orchestrator and Settings -> Orchestrator.
+    Orchestrator(Box<flashagent_tui::OrchestratorView>),
+    /// Settings -> Subagents.
+    Subagents(Box<flashagent_tui::SubagentsView>),
     /// /resume
     Sessions(SelectMenu<String>),
     Rewind(RewindConfirm),
@@ -61,6 +65,8 @@ impl Overlay {
             }
             Overlay::Settings(view) => view.wheel(dir),
             Overlay::Providers(view) => view.wheel(dir),
+            Overlay::Orchestrator(view) => view.wheel(dir),
+            Overlay::Subagents(view) => view.wheel(dir),
             Overlay::Sampling(view) => view.wheel(dir),
             Overlay::Memory(modal) => modal.wheel(dir),
             Overlay::Agents(view) => {
@@ -93,6 +99,8 @@ impl Overlay {
             }
             Overlay::Theme(picker) => picker.menu.render_in(width, height.saturating_sub(MENU_FOOTER_ROWS), hover.map(|(line, _)| line), flash),
             Overlay::Providers(view) => view.render(width),
+            Overlay::Orchestrator(view) => view.render(width),
+            Overlay::Subagents(view) => view.render(width),
             Overlay::Rewind(card) => card.render(width),
             Overlay::Settings(view) => view.render(width, hover, flash),
             Overlay::Sampling(view) => view.render(width),

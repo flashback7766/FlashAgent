@@ -14,6 +14,8 @@ pub const ADD: &str = "\u{0}add";
 pub const MANAGE: &str = "\u{0}manage";
 /// The `--url` server of this run, which has no saved name to switch to.
 pub const THIS_RUN: &str = "\u{0}run";
+/// Saved orchestrator presets selected from `/provider`.
+pub const ORCHESTRATOR_PREFIX: &str = "\u{0}orch:";
 
 /// Said instead of switching while a turn runs: the turn's requests would
 /// go to one server and its answer be read as another's.
@@ -57,18 +59,41 @@ pub fn provider_menu(config: &AppConfig) -> SelectMenu<String> {
         ));
     }
     for p in &config.providers {
-        let label = if config.run_provider.is_none() && p.name == in_use.name {
+        let active = config.active_orchestrator.is_none() && config.run_provider.is_none() && p.name == in_use.name;
+        let label = if active {
             format!("\u{25cf} {}  {}", p.name, crate::i18n::tr("(in use)"))
         } else {
             format!("\u{25cb} {}", p.name)
         };
         items.push(SelectItem::with_description(label, describe(p), p.name.clone()));
     }
+    for preset in &config.orchestrator.presets {
+        let active = config
+            .active_orchestrator
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&preset.name));
+        let label = if active {
+            format!("\u{25cf} {}: {}  {}", crate::i18n::tr("Orchestrator"), preset.name, crate::i18n::tr("(in use)"))
+        } else {
+            format!("\u{25cb} {}: {}", crate::i18n::tr("Orchestrator"), preset.name)
+        };
+        let p_desc = if preset.planner.model.is_empty() { preset.planner.provider.as_str() } else { preset.planner.model.as_str() };
+        let e_desc = if preset.executor.model.is_empty() { preset.executor.provider.as_str() } else { preset.executor.model.as_str() };
+        let desc = format!("{p_desc} \u{2192} {e_desc} \u{b7} {}", preset.default_mode);
+        items.push(SelectItem::with_description(label, desc, format!("{ORCHESTRATOR_PREFIX}{}", preset.name)));
+    }
     items.push(SelectItem::with_description(crate::i18n::tr("+ Add a provider"), crate::i18n::tr("a local server or a cloud API, set up step by step"), ADD.to_string()));
     items.push(SelectItem::with_description(crate::i18n::tr("+ Edit providers"), crate::i18n::tr("address, protocol, key and model of each; delete one"), MANAGE.to_string()));
     let mut menu = SelectMenu::new(crate::i18n::tr("Switch provider"), items).with_noun(crate::select::Noun::PROVIDERS);
     menu.uncounted = 2;
-    menu.select_by_value(&if config.run_provider.is_some() { THIS_RUN.to_string() } else { in_use.name.clone() });
+    let selected = if let Some(preset) = config.active_orchestrator_preset() {
+        format!("{ORCHESTRATOR_PREFIX}{}", preset.name)
+    } else if config.run_provider.is_some() {
+        THIS_RUN.to_string()
+    } else {
+        in_use.name.clone()
+    };
+    menu.select_by_value(&selected);
     menu
 }
 

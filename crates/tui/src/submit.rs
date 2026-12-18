@@ -7,6 +7,7 @@ const HELP_COMMANDS: &[(&str, &str)] = &[
     ("/settings, Tab", "settings"),
     ("/theme [name]", "preview a color theme; Enter saves, Esc cancels"),
     ("/model, /m, F3", "choose and switch the model"),
+    ("/orchestrator [name|off]", "dual-model Planner + Executor orchestrator presets"),
     ("/provider [name]", "switch to another saved provider, local or cloud; add or edit them"),
     ("/effort, /t, F4", "thinking effort (also Ctrl+T)"),
     ("/mode [plan|man|edits|all|yolo]", "permission mode (also Shift+Tab; YOLO needs Settings)"),
@@ -401,7 +402,13 @@ impl App {
             }
             "context" => {
                 update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
-                self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone())));
+                let exec = self.executor_context.as_ref().map(|e| flashagent_tui::context_modal::ExecutorContextInfo {
+                    model: e.model.clone(),
+                    mode: e.mode.clone(),
+                    used: e.used,
+                    capacity: e.capacity,
+                });
+                self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone()).with_executor(exec)));
             }
             "clear" => self.clear_chat(),
             "regenerate" | "retry" => {
@@ -418,6 +425,7 @@ impl App {
                 }
             }
             "provider" | "providers" => self.provider_command(cx, arg),
+            "orchestrator" | "orch" => self.orchestrator_command(cx, arg),
             "sampling" | "params" => self.open_overlay(Overlay::Sampling(SamplingView::new(&self.config))),
             "mode" => self.mode_command(cx, arg),
             "prompt" => self.prompt_command(cx, arg),
@@ -775,7 +783,10 @@ impl App {
     fn open_usage(&mut self, cx: &LoopCtx<'_>) {
         use flashagent_tui::usage_view::{SessionUsage, UsageView};
         let session = SessionUsage {
-            provider: self.config.active_profile().name.clone(),
+            provider: match self.config.active_orchestrator_preset() {
+                Some(p) => format!("{}: {}", flashagent_tui::i18n::tr("Orchestrator"), p.name),
+                None => self.config.active_profile().name.clone(),
+            },
             model: self.model_display(cx.source, &self.current_model),
             totals: self.cost.totals().clone(),
             upstream: self.cost.upstream_total(),
@@ -784,6 +795,8 @@ impl App {
             context: self.context_usage.clone(),
             turn_out: self.token_tracker.retained_output(),
             turn_agents: self.token_tracker.subagent_output(),
+            by_role: self.cost.by_role(),
+            by_model: self.cost.by_model(),
         };
         let providers: Vec<String> = self
             .config
@@ -819,6 +832,10 @@ impl App {
     }
 
     fn set_effort(&mut self, cx: &LoopCtx<'_>, arg: &str) {
+        if self.config.active_orchestrator_preset().is_some() {
+            self.notice(tr("Effort is configured per role in /orchestrator (Settings \u{2192} 8 Orchestrator)"));
+            return;
+        }
         let wanted = arg.to_lowercase();
         let mut known: Vec<String> = ["auto", "default", "off", "low", "medium", "high"].iter().map(|s| s.to_string()).collect();
         if let Some(p) = cx.source.profile() {

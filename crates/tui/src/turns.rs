@@ -121,12 +121,17 @@ impl App {
 
     /// Keeps a compacted summary at the end of the system prompt.
     pub(crate) fn apply_personality(&mut self) {
+        let orch_role = self
+            .config
+            .active_orchestrator_preset()
+            .map(|_| flashagent_core::OrchestratorPromptRole::Planner);
         let base = build_system_prompt(
             &self
                 .prompt_config
                 .clone()
                 .with_personality(&self.config.personality)
-                .with_goal_mode(self.goal_active),
+                .with_goal_mode(self.goal_active)
+                .with_orchestrator_role(orch_role),
         );
         if let Some(first) = self.history.first_mut().filter(|m| m.role == flashagent_llm::Role::System) {
             let summary = first.content.find(COMPACTED_MARK).map(|i| first.content[i..].to_string()).unwrap_or_default();
@@ -146,10 +151,15 @@ impl App {
     /// subagent the owner has just switched off sends the model looking for
     /// something that is not there.
     pub(crate) fn sync_system_prompt(&mut self, offered: OfferedTools) {
+        let orch_role = self
+            .config
+            .active_orchestrator_preset()
+            .map(|_| flashagent_core::OrchestratorPromptRole::Planner);
         if self.prompt_config.model.as_deref() != Some(self.current_model.as_str())
             || self.prompt_config.effort.as_deref() != Some(self.current_effort.as_str())
             || self.prompt_config.subagents_available != offered.subagents
             || self.prompt_config.ask_user_available != offered.ask_user
+            || self.prompt_config.orchestrator_role != orch_role
         {
             self.prompt_config = self
                 .prompt_config
@@ -157,7 +167,8 @@ impl App {
                 .with_model(&self.current_model)
                 .with_effort(&self.current_effort)
                 .with_subagents(offered.subagents)
-                .with_ask_user(offered.ask_user);
+                .with_ask_user(offered.ask_user)
+                .with_orchestrator_role(orch_role);
             self.apply_personality();
         }
     }
@@ -257,18 +268,134 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         // was the one written before the turn started.
         let shared = flashagent_core::loop_::SharedHistory::new(self.history.clone());
         self.turn_history = Some(shared.clone());
-        self.active_turn_handle = Some(spawn_turn(
-            cx.cancel.clone(),
-            cx.source.clone(),
-            cx.perm,
-            shared,
-            budgets,
-            turn_opts,
-            cx.tx.clone(),
-            steer_rx,
-            self.turn_counter,
-            compactor,
-        ));
+        if let (Some(preset), Some(exec_source)) = (
+            self.config.active_orchestrator_preset().cloned(),
+            self.orchestrator_executor.clone(),
+        ) {
+            let planner_provider = if preset.planner.provider.trim().is_empty() {
+                self.config.active_profile().name.clone()
+            } else {
+                preset.planner.provider.clone()
+            };
+            let executor_provider = if preset.executor.provider.trim().is_empty() {
+                self.config.active_profile().name.clone()
+            } else {
+                preset.executor.provider.clone()
+            };
+            let exec_model = if preset.executor.model.trim().is_empty() {
+                exec_source.token_model()
+            } else {
+                preset.executor.model.clone()
+            };
+            let exec_disc = exec_source.discovery();
+            let exec_info = exec_disc.as_ref().and_then(|d| d.model(&exec_model));
+            let exec_local = crate::backend_is_local(&exec_source);
+            let exec_cap = preset
+                .executor
+                .context_window
+                .or_else(|| exec_info.and_then(|m| m.prompt_budget()))
+                .unwrap_or(0);
+            let exec_vision = exec_info
+                .map(|m| m.supports_vision)
+                .unwrap_or_else(|| model_sees_images(&exec_source, &exec_model));
+            let exec_reasoning = exec_info.map(|m| m.thinking.supported).unwrap_or(true);
+            let exec_detail = flashagent_core::PromptDetail::auto(exec_local, exec_cap, &self.config.prompt_detail);
+            let mut exec_prompt_cfg = SystemPromptConfig::new()
+                .with_detail(exec_detail)
+                .with_reasoning(exec_reasoning)
+                .with_local(exec_local)
+                .with_platform(flashagent_tools::shell::platform())
+                .with_model(&exec_model)
+                .with_effort(&preset.executor.thinking_effort)
+                .with_goal_mode(self.goal_active)
+                .with_ask_user(false)
+                .with_subagents(false)
+                .with_orchestrator_role(Some(flashagent_core::OrchestratorPromptRole::Executor));
+            if let Some(cwd) = &self.prompt_config.cwd {
+                exec_prompt_cfg = exec_prompt_cfg.with_cwd(cwd);
+            }
+            let exec_compactor: Option<Arc<dyn flashagent_core::Compactor>> =
+                (self.config.auto_compact_context && exec_cap > 0).then(|| {
+                    Arc::new(TurnCompactor {
+                        source: exec_source.clone(),
+                        archive: None,
+                        capacity: exec_cap,
+                        fixed: 1_000,
+                        threshold_pct: flashagent_core::resolved_compact_threshold(
+                            self.config.context_compact_threshold,
+                            exec_cap,
+                        ),
+                        report: Arc::new(std::sync::Mutex::new(None)),
+                        sink: Some(SummarySink::ui(cx.tx.clone())),
+                        model: exec_model.clone(),
+                    }) as Arc<dyn flashagent_core::Compactor>
+                });
+            let planner_compactor: Option<Arc<dyn flashagent_core::Compactor>> = compactor
+                .map(|c| c as Arc<dyn flashagent_core::Compactor>);
+            let orch_cfg = flashagent_core::OrchestratorConfig {
+                planner: flashagent_core::OrchestratorRoleConfig {
+                    source: cx.source.clone(),
+                    provider: planner_provider,
+                    model: self.current_model.clone(),
+                    effort: preset.planner.thinking_effort.clone(),
+                    context_capacity: self.context_usage.total_capacity,
+                    supports_vision: model_sees_images(cx.source, &self.current_model),
+                    prompt_config: self
+                        .prompt_config
+                        .clone()
+                        .with_personality(&self.config.personality)
+                        .with_goal_mode(self.goal_active)
+                        .with_orchestrator_role(Some(flashagent_core::OrchestratorPromptRole::Planner)),
+                    turn_options: build_turn_options(&self.config, &preset.planner.thinking_effort),
+                    compactor: planner_compactor,
+                },
+                executor: flashagent_core::OrchestratorRoleConfig {
+                    source: exec_source,
+                    provider: executor_provider,
+                    model: exec_model,
+                    effort: preset.executor.thinking_effort.clone(),
+                    context_capacity: exec_cap,
+                    supports_vision: exec_vision,
+                    prompt_config: exec_prompt_cfg,
+                    turn_options: build_turn_options(&self.config, &preset.executor.thinking_effort),
+                    compactor: exec_compactor,
+                },
+                default_mode: preset.default_mode,
+                escalation_error_threshold: self.config.orchestrator.escalation_error_threshold,
+                fallback_to_planner_on_executor_error: self.config.orchestrator.fallback_to_planner_on_executor_error,
+                goal_max_planner_handoffs: if self.goal_active {
+                    self.config.orchestrator.goal_max_planner_handoffs
+                } else {
+                    None
+                },
+                max_steps: budgets.steps,
+                max_tokens: None,
+                max_output_tokens: budgets.output_tokens,
+                time_budget: budgets.time,
+            };
+            self.active_turn_handle = Some(spawn_orchestrator_turn(
+                cx.cancel.clone(),
+                cx.perm,
+                shared,
+                orch_cfg,
+                cx.tx.clone(),
+                steer_rx,
+                self.turn_counter,
+            ));
+        } else {
+            self.active_turn_handle = Some(spawn_turn(
+                cx.cancel.clone(),
+                cx.source.clone(),
+                cx.perm,
+                shared,
+                budgets,
+                turn_opts,
+                cx.tx.clone(),
+                steer_rx,
+                self.turn_counter,
+                compactor,
+            ));
+        }
     }
 
     /// A second turn cannot start while the first runs: the handle would be
@@ -431,9 +558,13 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
             return Flow::Continue;
         }
         self.running = false;
+        self.active_usage_role = flashagent_core::UsageRole::Main;
+        self.active_usage_provider = None;
+        self.active_usage_model = None;
         self.stop_turn_clock();
         self.active_turn_handle = None;
         self.active_steer_tx = None;
+        self.inflight_tool_args.clear();
         // What the models were measured to be goes onto the disk at the end of
         // the turn: a model that was measured in this turn is not measured
         // again in the next one.

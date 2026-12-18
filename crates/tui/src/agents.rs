@@ -193,7 +193,11 @@ impl AgentTree {
             // Compaction and steering inside a child are its own business; the
             // row keeps showing what the child is doing. A child never compacts
             // itself, so the start event would only be noise here.
-            LoopEvent::Compacted { .. } | LoopEvent::SteeringInjected(_) | LoopEvent::CompactionStarted => {}
+            LoopEvent::Compacted { .. }
+            | LoopEvent::SteeringInjected(_)
+            | LoopEvent::CompactionStarted
+            | LoopEvent::RoleSwitched { .. }
+            | LoopEvent::ExecutorContext { .. } => {}
         }
         chat_changed
     }
@@ -501,7 +505,7 @@ mod tests {
     const STILL: &str = "\u{25b8}";
 
     fn ev(id: &str, role: &str, event: LoopEvent) -> SubagentEvent {
-        SubagentEvent { id: id.into(), role: role.into(), event }
+        SubagentEvent { id: id.into(), role: role.into(), event, provider: None, model: None }
     }
 
     #[test]

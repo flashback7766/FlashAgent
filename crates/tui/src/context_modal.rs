@@ -3,13 +3,27 @@
 use flashagent_core::ContextUsage;
 use crate::{LineKind, RenderLine};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorContextInfo {
+    pub model: String,
+    pub mode: String,
+    pub used: usize,
+    pub capacity: usize,
+}
+
 pub struct ContextModal {
     pub usage: ContextUsage,
+    pub executor: Option<ExecutorContextInfo>,
 }
 
 impl ContextModal {
     pub fn new(usage: ContextUsage) -> Self {
-        Self { usage }
+        Self { usage, executor: None }
+    }
+
+    pub fn with_executor(mut self, executor: Option<ExecutorContextInfo>) -> Self {
+        self.executor = executor;
+        self
     }
 
     pub fn render(&self, width: usize) -> Vec<RenderLine> {
@@ -98,6 +112,34 @@ impl ContextModal {
                 tokens,
                 item_pct
             ))));
+        }
+
+        if let Some(exec) = &self.executor {
+            lines.push((LineKind::System, pad_row("")));
+            lines.push((
+                LineKind::System,
+                pad_row(&format!(
+                    "\x1b[1;38;2;232;227;218m{}\x1b[0m \x1b[38;2;135;130;125m({} \u{b7} {})\x1b[0m",
+                    crate::i18n::tr("Executor window"),
+                    exec.model,
+                    exec.mode
+                )),
+            ));
+            let exec_pct = if exec.capacity > 0 {
+                (exec.used as f32 / exec.capacity as f32) * 100.0
+            } else {
+                0.0
+            };
+            lines.push((
+                LineKind::System,
+                pad_row(&format!(
+                    "  \x1b[38;2;160;155;145m{}\x1b[0m {} / {} ({:.1}%)",
+                    label("Executor used:"),
+                    ContextUsage::format_tokens(exec.used),
+                    if exec.capacity > 0 { ContextUsage::format_tokens(exec.capacity) } else { "?".to_string() },
+                    exec_pct
+                )),
+            ));
         }
 
         lines.push((LineKind::System, pad_row("")));

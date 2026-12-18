@@ -103,6 +103,31 @@ pub(crate) fn build_model_menu(source: &BackendSource, provider: &str) -> Select
     SelectMenu::new(title, items).with_noun(flashagent_tui::select::Noun::MODELS).with_custom_entry()
 }
 
+pub(crate) fn build_model_menu_with_orchestrators(source: &BackendSource, config: &AppConfig) -> SelectMenu<String> {
+    let mut menu = build_model_menu(source, &config.active_profile().name);
+    if config.orchestrator.presets.is_empty() {
+        return menu;
+    }
+    let title = flashagent_tui::i18n::tr("Select model · {provider}").replace("{provider}", &config.active_profile().name);
+    let mut items = Vec::with_capacity(menu.items.len() + config.orchestrator.presets.len());
+    for preset in &config.orchestrator.presets {
+        let p_name = if preset.planner.model.trim().is_empty() { preset.planner.provider.as_str() } else { preset.planner.model.as_str() };
+        let e_name = if preset.executor.model.trim().is_empty() { preset.executor.provider.as_str() } else { preset.executor.model.as_str() };
+        let desc = format!(
+            "{} \u{b7} {p_name} \u{2192} {e_name} \u{b7} {}",
+            flashagent_tui::i18n::tr("Orchestrator"),
+            preset.default_mode
+        );
+        items.push(SelectItem::with_description(
+            format!("orchestrator:{}", preset.name),
+            desc,
+            format!("orchestrator:{}", preset.name),
+        ));
+    }
+    items.append(&mut menu.items);
+    SelectMenu::new(title, items).with_noun(flashagent_tui::select::Noun::MODELS).with_custom_entry()
+}
+
 /// Every effort worth choosing from for the model in use, in the order the
 /// model offers them, plus the two the app adds: `auto`, which learns, and
 /// `default`, the server's own.

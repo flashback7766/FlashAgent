@@ -249,6 +249,8 @@ pub struct BuiltinTools {
     /// The GitHub issues connection; absent unless the environment named a
     /// token and a repository.
     gh: Option<GitHub>,
+    /// Live plan checklist so invalid `done`/`in_progress` refs fail cleanly with context.
+    plan: std::sync::Mutex<Vec<plan_tool::PlanStep>>,
     /// The measured tool list. Measuring it means tokenizing every schema,
     /// and the list is asked for on every tool call.
     specs_cache: parking_lot::Mutex<Option<SpecsCache>>,
@@ -291,6 +293,7 @@ impl BuiltinTools {
                 .github
                 .map(GitHub::new)
                 .transpose()?,
+            plan: std::sync::Mutex::new(Vec::new()),
             specs_cache: parking_lot::Mutex::new(None),
             #[cfg(test)]
             specs_measured: std::sync::atomic::AtomicUsize::new(0),
@@ -308,6 +311,18 @@ impl BuiltinTools {
 
     pub fn set_goal_mode(&self, active: bool) {
         self.is_goal_mode.store(active, Ordering::Relaxed);
+    }
+
+    pub fn clear_plan(&self) {
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.clear();
+        }
+    }
+
+    pub fn set_plan(&self, steps: Vec<plan_tool::PlanStep>) {
+        if let Ok(mut plan) = self.plan.lock() {
+            *plan = steps;
+        }
     }
 
     /// The tools that are off. The app changes them while the session runs.
@@ -619,7 +634,10 @@ impl BuiltinTools {
                 .await
                 .map(Answer::Text)
             }
-            Handler::Plan => plan_tool::run_plan(&call.args_json).map(Answer::Text),
+            Handler::Plan => {
+                let mut plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+                plan_tool::run_plan_stateful(&mut plan, &call.args_json).map(Answer::Text)
+            }
             Handler::ChatReply => {
                 if !self.chat_enabled {
                     return Err(ToolError::Other(

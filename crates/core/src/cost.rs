@@ -96,11 +96,34 @@ pub struct ModelCost {
     pub usage: UsageTotals,
 }
 
+/// Attribution bucket for token & money accounting across single-model,
+/// dual-model Orchestrator (`Planner` / `Executor`), and child `Subagent`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageRole {
+    Main,
+    Planner,
+    Executor,
+    Subagent,
+}
+
+impl UsageRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Main => "Main",
+            Self::Planner => "Planner",
+            Self::Executor => "Executor",
+            Self::Subagent => "Subagents",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CostLedger {
     /// The order turns arrived, so `/cost` reads like a story.
     providers: BTreeMap<String, ProviderCost>,
     models: BTreeMap<(String, String), UsageTotals>,
+    roles: BTreeMap<UsageRole, UsageTotals>,
     usage: UsageTotals,
     total: f64,
     /// Turns that actually came back with a price. Turns without one are not
@@ -156,9 +179,15 @@ impl CostLedger {
     /// allowance, from the usage the server sent. The main loop and a child's
     /// turns both come through here: a child's turn is the same account's.
     pub fn record_usage(&mut self, provider: &str, model: &str, usage: &flashagent_llm::Usage) {
+        self.record_usage_for_role(UsageRole::Main, provider, model, usage);
+    }
+
+    /// Records usage into total, provider, model, and the attribution role bucket.
+    pub fn record_usage_for_role(&mut self, role: UsageRole, provider: &str, model: &str, usage: &flashagent_llm::Usage) {
         self.record_with_details(provider, usage.cost, usage.cost_details.and_then(|d| d.upstream_cost));
         self.record_allowance(usage.allowance);
         self.usage.add_usage(usage);
+        self.roles.entry(role).or_default().add_usage(usage);
         let entry = self.providers.entry(provider.to_string()).or_insert_with(|| ProviderCost {
             name: provider.to_string(),
             total: 0.0,
@@ -167,6 +196,11 @@ impl CostLedger {
         });
         entry.usage.add_usage(usage);
         self.models.entry((provider.to_string(), model.to_string())).or_default().add_usage(usage);
+    }
+
+    /// Role-attributed token & money breakdown in deterministic enum order.
+    pub fn by_role(&self) -> Vec<(UsageRole, UsageTotals)> {
+        self.roles.iter().map(|(role, totals)| (*role, totals.clone())).collect()
     }
 
     /// The session's tokens and money, in one shape.
@@ -404,5 +438,43 @@ mod tests {
         let mut local = CostLedger::default();
         local.record("p", None);
         assert_eq!(local.summary(), None, "a server that says nothing is not free, it is unknown");
+    }
+
+    #[test]
+    fn usage_is_broken_down_by_role_and_legacy_record_usage_maps_to_main() {
+        let mut ledger = CostLedger::default();
+        ledger.record_usage("Claude", "sonnet", &flashagent_llm::Usage {
+            prompt: Some(100),
+            completion: Some(20),
+            cost: Some(0.01),
+            ..Default::default()
+        });
+        ledger.record_usage_for_role(UsageRole::Planner, "Claude", "opus", &flashagent_llm::Usage {
+            prompt: Some(500),
+            completion: Some(80),
+            cost: Some(0.05),
+            ..Default::default()
+        });
+        ledger.record_usage_for_role(UsageRole::Executor, "Local", "qwen3-coder", &flashagent_llm::Usage {
+            prompt: Some(2_000),
+            completion: Some(400),
+            ..Default::default()
+        });
+        ledger.record_usage_for_role(UsageRole::Subagent, "Local", "qwen3-8b", &flashagent_llm::Usage {
+            prompt: Some(300),
+            completion: Some(50),
+            ..Default::default()
+        });
+        let roles = ledger.by_role();
+        assert_eq!(roles.len(), 4);
+        assert_eq!(roles[0].0, UsageRole::Main);
+        assert_eq!(roles[0].1.total_tokens(), 120);
+        assert_eq!(roles[1].0, UsageRole::Planner);
+        assert_eq!(roles[1].1.total_tokens(), 580);
+        assert!((roles[1].1.cost - 0.05).abs() < 1e-9);
+        assert_eq!(roles[2].0, UsageRole::Executor);
+        assert_eq!(roles[2].1.total_tokens(), 2_400);
+        assert_eq!(roles[3].0, UsageRole::Subagent);
+        assert_eq!(roles[3].1.total_tokens(), 350);
     }
 }

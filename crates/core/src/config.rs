@@ -595,6 +595,180 @@ pub struct AppConfig {
     /// So an update announces what arrived exactly once.
     #[serde(default)]
     pub last_seen_version: Option<String>,
+    /// Virtual dual-model orchestrator (Planner + Executor) presets and policy.
+    #[serde(default)]
+    pub orchestrator: OrchestratorSettings,
+    /// Name of the active orchestrator preset, or `None` for single-model mode.
+    #[serde(default)]
+    pub active_orchestrator: Option<String>,
+    /// Custom or overridden subagent role profiles.
+    #[serde(default)]
+    pub subagents: Vec<SubagentProfile>,
+}
+
+/// Model & provider override for one role in an orchestrator or custom subagent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoleModelSpec {
+    pub provider: String,
+    pub model: String,
+    pub thinking_effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+}
+
+impl Default for RoleModelSpec {
+    fn default() -> Self {
+        Self {
+            provider: String::new(),
+            model: String::new(),
+            thinking_effort: "auto".to_string(),
+            context_window: None,
+        }
+    }
+}
+
+impl RoleModelSpec {
+    fn normalised(mut self) -> Self {
+        self.provider = self.provider.trim().to_string();
+        self.model = self.model.trim().to_string();
+        self.thinking_effort = self.thinking_effort.trim().to_string();
+        if self.thinking_effort.is_empty() {
+            self.thinking_effort = "auto".to_string();
+        }
+        self
+    }
+}
+
+/// Named Planner + Executor preset shown in `/provider`, `/model`, `/orchestrator`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrchestratorPreset {
+    pub name: String,
+    pub planner: RoleModelSpec,
+    pub executor: RoleModelSpec,
+    /// `"isolated"` (fresh focused context, default) or `"inline"` (shared history when within 75% window).
+    pub default_mode: String,
+}
+
+impl Default for OrchestratorPreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            planner: RoleModelSpec::default(),
+            executor: RoleModelSpec::default(),
+            default_mode: "isolated".to_string(),
+        }
+    }
+}
+
+impl OrchestratorPreset {
+    pub fn normalize_mode(mode: &str) -> String {
+        if mode.trim().eq_ignore_ascii_case("inline") {
+            "inline".to_string()
+        } else {
+            "isolated".to_string()
+        }
+    }
+
+    fn normalised(mut self) -> Self {
+        self.name = self.name.trim().to_string();
+        self.planner = self.planner.normalised();
+        self.executor = self.executor.normalised();
+        self.default_mode = Self::normalize_mode(&self.default_mode);
+        self
+    }
+}
+
+/// Global policy and saved presets for the dual-model orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrchestratorSettings {
+    pub presets: Vec<OrchestratorPreset>,
+    /// Consecutive Executor tool failures before auto-escalating back to Planner.
+    pub escalation_error_threshold: u32,
+    /// When false (default), an Executor LLM outage stops the turn with an explicit error.
+    /// When true, hands control back to Planner so it can adapt or finish directly.
+    pub fallback_to_planner_on_executor_error: bool,
+    /// Optional cap on Planner ↔ Executor handoffs in `/goal` mode (`None` = unlimited).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_max_planner_handoffs: Option<u32>,
+}
+
+impl Default for OrchestratorSettings {
+    fn default() -> Self {
+        Self {
+            presets: Vec::new(),
+            escalation_error_threshold: 2,
+            fallback_to_planner_on_executor_error: false,
+            goal_max_planner_handoffs: None,
+        }
+    }
+}
+
+/// Where a subagent resolves its model from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentModelTarget {
+    #[default]
+    Inherit,
+    Planner,
+    Executor,
+    Custom(RoleModelSpec),
+}
+
+impl SubagentModelTarget {
+    fn normalised(self) -> Self {
+        match self {
+            Self::Custom(spec) => Self::Custom(spec.normalised()),
+            other => other,
+        }
+    }
+}
+
+/// Customizable subagent role profile (overrides a built-in role or defines a new one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubagentProfile {
+    pub name: String,
+    pub description: String,
+    pub model_target: SubagentModelTarget,
+    pub tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    pub system_prompt: String,
+}
+
+impl Default for SubagentProfile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            model_target: SubagentModelTarget::Inherit,
+            tools: Vec::new(),
+            max_steps: None,
+            timeout_secs: None,
+            system_prompt: String::new(),
+        }
+    }
+}
+
+impl SubagentProfile {
+    fn normalised(mut self) -> Self {
+        self.name = self.name.trim().to_string();
+        self.description = self.description.trim().to_string();
+        self.model_target = self.model_target.normalised();
+        self.tools = self
+            .tools
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        self.system_prompt = self.system_prompt.trim().to_string();
+        self
+    }
 }
 
 fn default_true() -> bool {
@@ -828,6 +1002,9 @@ impl Default for AppConfig {
             external_editor: "$EDITOR".to_string(),
             network_retries: 3,
             last_seen_version: None,
+            orchestrator: OrchestratorSettings::default(),
+            active_orchestrator: None,
+            subagents: Vec::new(),
         }
     }
 }
@@ -1198,6 +1375,33 @@ impl AppConfig {
         if self.profile(&self.active_provider).is_none() {
             self.active_provider = self.providers.first().map(|p| p.name.clone()).unwrap_or_default();
         }
+        if self.orchestrator.escalation_error_threshold == 0 {
+            self.orchestrator.escalation_error_threshold = 2;
+        }
+        let mut seen_presets = std::collections::HashSet::new();
+        self.orchestrator.presets = std::mem::take(&mut self.orchestrator.presets)
+            .into_iter()
+            .map(OrchestratorPreset::normalised)
+            .filter(|p| !p.name.is_empty() && seen_presets.insert(p.name.to_ascii_lowercase()))
+            .collect();
+        self.active_orchestrator = self
+            .active_orchestrator
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| {
+                self.orchestrator
+                    .presets
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(name))
+                    .map(|p| p.name.clone())
+            });
+        let mut seen_subagents = std::collections::HashSet::new();
+        self.subagents = std::mem::take(&mut self.subagents)
+            .into_iter()
+            .map(SubagentProfile::normalised)
+            .filter(|s| !s.name.is_empty() && seen_subagents.insert(s.name.to_ascii_lowercase()))
+            .collect();
         if let Some(name) = self.active_theme_palette.take() {
             if let Some((name, palette)) = self.theme_palettes.iter().find(|(key, _)| key.eq_ignore_ascii_case(&name)) {
                 self.color_theme = palette.base;
@@ -1205,6 +1409,123 @@ impl AppConfig {
             }
         }
         self
+    }
+
+    pub fn orchestrator_preset(&self, name: &str) -> Option<&OrchestratorPreset> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.orchestrator
+            .presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+    }
+
+    pub fn active_orchestrator_preset(&self) -> Option<&OrchestratorPreset> {
+        self.active_orchestrator
+            .as_deref()
+            .and_then(|name| self.orchestrator_preset(name))
+    }
+
+    pub fn save_orchestrator_preset(&mut self, preset: OrchestratorPreset) {
+        let preset = preset.normalised();
+        if preset.name.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .orchestrator
+            .presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
+        {
+            *existing = preset;
+        } else {
+            self.orchestrator.presets.push(preset);
+        }
+    }
+
+    pub fn delete_orchestrator_preset(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let before = self.orchestrator.presets.len();
+        self.orchestrator
+            .presets
+            .retain(|p| !p.name.eq_ignore_ascii_case(trimmed));
+        let removed = self.orchestrator.presets.len() != before;
+        if removed
+            && self
+                .active_orchestrator
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(trimmed))
+        {
+            self.active_orchestrator = None;
+        }
+        removed
+    }
+
+    pub fn subagent_profile(&self, name: &str) -> Option<&SubagentProfile> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.subagents
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(trimmed))
+    }
+
+    pub fn save_subagent_profile(&mut self, profile: SubagentProfile) {
+        let profile = profile.normalised();
+        if profile.name.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .subagents
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(&profile.name))
+        {
+            *existing = profile;
+        } else {
+            self.subagents.push(profile);
+        }
+    }
+
+    pub fn delete_subagent_profile(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let before = self.subagents.len();
+        self.subagents
+            .retain(|s| !s.name.eq_ignore_ascii_case(trimmed));
+        self.subagents.len() != before
+    }
+
+    /// Resolves a provider profile and `Endpoint` for a role/custom model spec.
+    /// Empty `role.provider` falls back to `self.active_profile()`.
+    pub fn endpoint_for_role(&self, role: &RoleModelSpec) -> Option<(ProviderProfile, Endpoint)> {
+        let provider_name = role.provider.trim();
+        let mut profile = if provider_name.is_empty()
+            || self.active_profile().name.eq_ignore_ascii_case(provider_name)
+        {
+            self.active_profile().clone()
+        } else {
+            self.providers
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(provider_name))?
+                .clone()
+        };
+        let model = role.model.trim();
+        if !model.is_empty() {
+            profile.model = model.to_string();
+        }
+        if role.context_window.is_some() {
+            profile.context_window = role.context_window;
+        }
+        let endpoint = profile.endpoint();
+        Some((profile, endpoint))
     }
 
     pub fn is_directory_trusted(&self, dir: &Path) -> bool {
@@ -2407,6 +2728,113 @@ mod tests {
         assert!(presets.iter().any(|p| p.name == "LM Studio"));
         assert!(presets.iter().any(|p| p.name == "Ollama"));
         assert!(presets.iter().any(|p| p.name == "vLLM"));
+    }
+
+    #[test]
+    fn orchestrator_and_subagent_config_defaults_and_old_json_compat() {
+        let old_json = r#"{"active_provider":"OpenAI","providers":[{"name":"OpenAI","protocol":"openai","url":"https://api.openai.com/v1","model":"gpt-4o"}]}"#;
+        let (cfg, rejected) = AppConfig::from_json_str(old_json);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(cfg.orchestrator.escalation_error_threshold, 2);
+        assert!(!cfg.orchestrator.fallback_to_planner_on_executor_error);
+        assert_eq!(cfg.orchestrator.goal_max_planner_handoffs, None);
+        assert!(cfg.orchestrator.presets.is_empty());
+        assert_eq!(cfg.active_orchestrator, None);
+        assert!(cfg.subagents.is_empty());
+    }
+
+    #[test]
+    fn orchestrator_and_subagent_config_crud_roundtrip_and_normalisation() {
+        let mut cfg = AppConfig {
+            providers: vec![
+                ProviderProfile {
+                    name: "Claude".into(),
+                    protocol: ApiProtocol::Anthropic,
+                    url: "https://api.anthropic.com".into(),
+                    api_key: Some("k1".into()),
+                    model: "claude-opus-4-6".into(),
+                    context_window: None,
+                    user_agent: None,
+                },
+                ProviderProfile {
+                    name: "Local".into(),
+                    protocol: ApiProtocol::OpenAi,
+                    url: "http://127.0.0.1:1234/v1".into(),
+                    api_key: None,
+                    model: "qwen3-coder".into(),
+                    context_window: Some(65536),
+                    user_agent: None,
+                },
+            ],
+            active_provider: "Claude".into(),
+            ..AppConfig::default()
+        };
+
+        cfg.save_orchestrator_preset(OrchestratorPreset {
+            name: "  Smart + Fast  ".into(),
+            planner: RoleModelSpec {
+                provider: "Claude".into(),
+                model: "claude-opus-4-6".into(),
+                thinking_effort: "high".into(),
+                context_window: None,
+            },
+            executor: RoleModelSpec {
+                provider: "Local".into(),
+                model: "qwen3-32b".into(),
+                thinking_effort: "".into(),
+                context_window: Some(32768),
+            },
+            default_mode: "INLINE".into(),
+        });
+        cfg.active_orchestrator = Some("smart + fast".into());
+        cfg.orchestrator.escalation_error_threshold = 0;
+
+        cfg.save_subagent_profile(SubagentProfile {
+            name: " explorer ".into(),
+            description: " Fast repo reader ".into(),
+            model_target: SubagentModelTarget::Custom(RoleModelSpec {
+                provider: "Local".into(),
+                model: "qwen3-8b".into(),
+                thinking_effort: "off".into(),
+                context_window: Some(16384),
+            }),
+            tools: vec![" read_file ".into(), "".into(), "grep".into()],
+            max_steps: Some(6),
+            timeout_secs: Some(90),
+            system_prompt: "  Search fast  ".into(),
+        });
+
+        let normalised = cfg.normalised();
+        assert_eq!(normalised.orchestrator.escalation_error_threshold, 2);
+        assert_eq!(normalised.active_orchestrator.as_deref(), Some("Smart + Fast"));
+        let preset = normalised.active_orchestrator_preset().unwrap();
+        assert_eq!(preset.default_mode, "inline");
+        assert_eq!(preset.executor.thinking_effort, "auto");
+
+        let (exec_profile, exec_ep) = normalised.endpoint_for_role(&preset.executor).unwrap();
+        assert_eq!(exec_profile.model, "qwen3-32b");
+        assert_eq!(exec_profile.context_window, Some(32768));
+        assert_eq!(exec_ep.url, "http://127.0.0.1:1234/v1");
+
+        let missing = RoleModelSpec {
+            provider: "NoSuchProvider".into(),
+            ..Default::default()
+        };
+        assert!(normalised.endpoint_for_role(&missing).is_none());
+
+        let json = serde_json::to_string(&normalised).unwrap();
+        let (reloaded, rejected) = AppConfig::from_json_str(&json);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(reloaded.orchestrator, normalised.orchestrator);
+        assert_eq!(reloaded.subagents, normalised.subagents);
+        assert_eq!(reloaded.active_orchestrator, Some("Smart + Fast".into()));
+
+        let mut mutable = reloaded;
+        assert!(mutable.delete_orchestrator_preset("smart + fast"));
+        assert_eq!(mutable.active_orchestrator, None);
+        assert!(!mutable.delete_orchestrator_preset("smart + fast"));
+        assert!(mutable.delete_subagent_profile("EXPLORER"));
+        assert!(mutable.subagents.is_empty());
     }
 }
 

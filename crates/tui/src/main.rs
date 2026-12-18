@@ -81,7 +81,7 @@ struct QuestionUiState {
     selected_indices: std::collections::BTreeSet<usize>,
 }
 
-async fn cli_start(config: &mut AppConfig) -> Result<Option<(bool, bool, SessionStart)>> {
+async fn cli_start(config: &mut AppConfig) -> Result<Option<(bool, bool, SessionStart, Option<String>)>> {
     let mut force_setup = false;
     let mut skip_trust = false;
     let mut session_start = SessionStart::New;
@@ -90,11 +90,15 @@ let mut tool_test_scenario: Vec<String> = Vec::new();
 let mut tool_test_json: Option<String> = None;
 let mut tool_test_repeat: usize = 1;
     let (mut cli_url, mut cli_model) = (None, None);
+    let mut cli_orchestrator: Option<String> = None;
+    let mut cli_prompt: Option<String> = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--url" => cli_url = args.next(),
             "--model" => cli_model = args.next(),
+            "--orchestrator" => cli_orchestrator = args.next(),
+            "-p" | "--prompt" => cli_prompt = args.next(),
             "-v" | "--version" => {
                 println!("FlashAgent {}", flashagent_svc::updater::current_version());
                 return Ok(None);
@@ -176,12 +180,12 @@ let mut tool_test_repeat: usize = 1;
             "--setup" => force_setup = true,
             "-y" | "--yes" => skip_trust = true,
             "-h" | "--help" => {
-                println!("FlashAgent TUI\n\nUsage: flashagent [OPTIONS]\n\nOptions:\n  -v, --version        Print version\n  --update             Check and apply updates\n  --channel <name>     Switch release channel (stable, beta)\n  --model <name>       Model to use, saved for the provider in use\n  --url <endpoint>     Talk to this server for this run only (saved providers: /provider)\n  --setup              Run first-time setup wizard\n  --tool-test [--all-models]  Check whether the model can drive tools
+                println!("FlashAgent TUI\n\nUsage: flashagent [OPTIONS]\n\nOptions:\n  -v, --version        Print version\n  --update             Check and apply updates\n  --channel <name>     Switch release channel (stable, beta)\n  --model <name>       Model to use, or orchestrator:<preset>\n  --orchestrator <name>  Activate a saved dual-model orchestrator preset\n  -p, --prompt <text>  Run one non-interactive prompt to completion and print output\n  --url <endpoint>     Talk to this server for this run only (saved providers: /provider)\n  --setup              Run first-time setup wizard\n  --tool-test [--all-models]  Check whether the model can drive tools
       --scenario <key>  Check one scenario (repeatable)
       --json <file>      Write the full results as JSON to a file\n  -r, --resume [id]    Resume a saved session (without an id: pick one from this folder)\n  -c, --continue       Continue the latest session in this folder\n  -y, --yes            Skip directory trust confirmation\n  --uninstall [-y]     Remove FlashAgent; asks what data to delete (-y: take the defaults)\n  -h, --help           Show this help message");
                 return Ok(None);
             }
-            other => anyhow::bail!("usage: flashagent [-v] [--update] [--channel <stable|beta>] [--model <name>] [--url http://host/v1] [--tool-test [--all-models] [--scenario <key>] [--json <file>]] [--setup] [-r|--resume [id]] [-c|--continue] [-y|--yes] (got {other})"),
+            other => anyhow::bail!("usage: flashagent [-v] [--update] [--channel <stable|beta>] [--model <name>] [--orchestrator <name>] [-p|--prompt <text>] [--url http://host/v1] [--tool-test [--all-models] [--scenario <key>] [--json <file>]] [--setup] [-r|--resume [id]] [-c|--continue] [-y|--yes] (got {other})"),
         }
     }
 
@@ -191,7 +195,27 @@ let mut tool_test_repeat: usize = 1;
         config.use_url_for_this_run(&url);
     }
     if let Some(model) = cli_model {
-        config.active_profile_mut().model = model;
+        if let Some(orch_name) = model.strip_prefix("orchestrator:") {
+            let Some(preset) = config.orchestrator_preset(orch_name) else {
+                anyhow::bail!("unknown orchestrator preset: {orch_name}");
+            };
+            config.active_orchestrator = Some(preset.name.clone());
+        } else if cli_orchestrator.is_none() && config.run_provider.is_none() {
+            if let Some(preset) = config.orchestrator_preset(&model) {
+                config.active_orchestrator = Some(preset.name.clone());
+            } else {
+                config.active_orchestrator = None;
+                config.active_profile_mut().model = model;
+            }
+        } else {
+            config.active_profile_mut().model = model;
+        }
+    }
+    if let Some(orch_name) = cli_orchestrator {
+        let Some(preset) = config.orchestrator_preset(&orch_name) else {
+            anyhow::bail!("unknown orchestrator preset: {orch_name}");
+        };
+        config.active_orchestrator = Some(preset.name.clone());
     }
 
     if let Some(all_models) = tool_test {
@@ -199,7 +223,7 @@ let mut tool_test_repeat: usize = 1;
         std::process::exit(code);
     }
 
-    Ok(Some((force_setup, skip_trust, session_start)))
+    Ok(Some((force_setup, skip_trust, session_start, cli_prompt)))
 }
 
 async fn startup_screens(config: &mut AppConfig, force_setup: bool) -> Option<bool> {
@@ -658,14 +682,19 @@ async fn main() -> Result<()> {
         .await
         .map(|_| ());
     }
-    let Some((force_setup, skip_trust, session_start)) = cli_start(&mut config).await? else { return Ok(()) };
+    let Some((force_setup, skip_trust, session_start, cli_prompt)) = cli_start(&mut config).await? else { return Ok(()) };
     trace("main: command line read");
 
-    let Some(ran_setup) = startup_screens(&mut config, force_setup).await else { return Ok(()) };
+    let ran_setup = if cli_prompt.is_some() {
+        false
+    } else {
+        let Some(ran) = startup_screens(&mut config, force_setup).await else { return Ok(()) };
+        ran
+    };
     trace("main: startup screens done");
     trace("main: preparing the backend");
-    let Some(BackendStartup { source, model, context_display, context_capacity, cwd_display, cwd, cwd_missing, initial_effort, available_models, first_run_verdict, pending_discovery }) =
-        prepare_backend(&mut config, skip_trust, ran_setup).await? else { return Ok(()) };
+    let Some(BackendStartup { source, mut model, context_display, mut context_capacity, cwd_display, cwd, cwd_missing, mut initial_effort, available_models, first_run_verdict, pending_discovery }) =
+        prepare_backend(&mut config, skip_trust || cli_prompt.is_some(), ran_setup).await? else { return Ok(()) };
     trace("main: backend ready");
 
     // The interface language before anything renders; the system prompt is
@@ -713,7 +742,17 @@ async fn main() -> Result<()> {
     if config.permission_mode.is_yolo() && !config.yolo_mode {
         config.permission_mode = flashagent_core::PermissionMode::AcceptEdits;
     }
-    let state = Arc::new(PermissionState::new(config.permission_mode, gate.clone()));
+    let active_gate: Arc<dyn flashagent_core::ApprovalGate> = if cli_prompt.is_some() {
+        Arc::new(HeadlessGate { auto_approve: skip_trust })
+    } else {
+        gate.clone()
+    };
+    let perm_mode = if cli_prompt.is_some() && skip_trust {
+        flashagent_core::PermissionMode::Bypass
+    } else {
+        config.permission_mode
+    };
+    let state = Arc::new(PermissionState::new(perm_mode, active_gate));
     // Files outside this folder are never read or written on a mode's say alone.
     state.set_project_root(cwd.clone());
     trace("main: project root set");
@@ -789,6 +828,17 @@ async fn main() -> Result<()> {
     // remembered, not asked for again every morning.
     perm.set_rules(config.always_rules.clone());
 
+    let orchestrator_executor = init_active_orchestrator(
+        &config,
+        &source,
+        &tools_arc,
+        &mut model,
+        &mut context_capacity,
+        &mut initial_effort,
+    )
+    .await;
+    sync_subagents_on(&config, &source, orchestrator_executor.as_ref(), &agent_control);
+
     // Project and global memory docs, injected into the system prompt.
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).map(std::path::PathBuf::from).unwrap_or_default();
     // The indexes come from the two stores; the user's rules are read the
@@ -818,6 +868,29 @@ async fn main() -> Result<()> {
     };
     trace("main: memory read");
 
+    if let Some(prompt_text) = cli_prompt {
+        let exit_code = run_headless_prompt(
+            &config,
+            source,
+            orchestrator_executor,
+            perm,
+            &tools_arc,
+            &cwd,
+            &cwd_display,
+            &memory_block,
+            &model,
+            &initial_effort,
+            context_capacity,
+            &prompt_text,
+        )
+        .await;
+        tools_arc.shells().stop_all();
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
+
     // The interface language before anything renders; the system prompt is
     // not part of it.
     install_crash_hook(config.crash_reports);
@@ -826,6 +899,7 @@ async fn main() -> Result<()> {
     run_terminal(AppContext {
         config,
         source,
+        orchestrator_executor,
         perm,
         gate,
         question_gate,
@@ -1144,9 +1218,9 @@ struct App {
     /// the next plan call brings it back.
     plan_hidden: bool,
     context_request_tokens: usize,
-    /// The arguments of the call now running, so a finished call can be read
-    /// back without the loop having to carry them a second time.
-    last_tool_args: String,
+    /// Arguments of calls currently running, keyed by tool call id so
+    /// out-of-order parallel finishes still match their own arguments.
+    inflight_tool_args: std::collections::HashMap<String, String>,
     /// Kept so the prompt can be rebuilt when the voice changes.
     prompt_config: SystemPromptConfig,
     /// The memory block the current system prompt carries. Rebuilt at the
@@ -1177,7 +1251,6 @@ struct App {
     /// Colour and time, on the animation clock.
     turn_flash: Option<(flashagent_tui::anim::Rgb, u64)>,
     overlay: Option<overlay::Overlay>,
-    last_tool_name: Option<String>,
     attachments: Vec<Attachment>,
     /// Measured once per model.
     image_costs: flashagent_tui::image_cost::ImageCosts,
@@ -1240,6 +1313,162 @@ last_autosave: Option<std::time::Instant>,
     available_models: Vec<String>,
     /// A switch of provider whose server has not answered yet.
     provider_switch: Option<ProviderSwitch>,
+    orchestrator_executor: Option<Arc<BackendSource>>,
+    active_usage_role: flashagent_core::UsageRole,
+    active_usage_provider: Option<String>,
+    active_usage_model: Option<String>,
+    executor_context: Option<ExecutorContextState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExecutorContextState {
+    pub(crate) used: usize,
+    pub(crate) capacity: usize,
+    pub(crate) mode: String,
+    pub(crate) model: String,
+}
+
+struct TuiSubagentLlmResolver {
+    config: AppConfig,
+    planner: Arc<BackendSource>,
+    executor: Option<Arc<BackendSource>>,
+}
+
+impl flashagent_core::SubagentLlmResolver for TuiSubagentLlmResolver {
+    fn resolve(&self, target: &flashagent_core::SubagentModelTarget) -> Option<flashagent_core::ResolvedSubagentLlm> {
+        use flashagent_core::SubagentModelTarget;
+        match target {
+            SubagentModelTarget::Inherit => None,
+            SubagentModelTarget::Planner => {
+                if let Some(preset) = self.config.active_orchestrator_preset() {
+                    let provider = if preset.planner.provider.trim().is_empty() {
+                        self.config.active_profile().name.clone()
+                    } else {
+                        preset.planner.provider.clone()
+                    };
+                    let model = if preset.planner.model.trim().is_empty() {
+                        self.planner.token_model()
+                    } else {
+                        preset.planner.model.clone()
+                    };
+                    Some(flashagent_core::ResolvedSubagentLlm {
+                        source: self.planner.clone(),
+                        provider,
+                        model,
+                        thinking_effort: Some(preset.planner.thinking_effort.clone()),
+                        context_window: preset.planner.context_window,
+                    })
+                } else {
+                    Some(flashagent_core::ResolvedSubagentLlm {
+                        source: self.planner.clone(),
+                        provider: self.config.active_profile().name.clone(),
+                        model: self.planner.token_model(),
+                        thinking_effort: Some(self.config.thinking_effort.clone()),
+                        context_window: self.config.active_profile().context_window,
+                    })
+                }
+            }
+            SubagentModelTarget::Executor => {
+                if let (Some(preset), Some(exec)) = (self.config.active_orchestrator_preset(), self.executor.clone()) {
+                    let provider = if preset.executor.provider.trim().is_empty() {
+                        self.config.active_profile().name.clone()
+                    } else {
+                        preset.executor.provider.clone()
+                    };
+                    let model = if preset.executor.model.trim().is_empty() {
+                        exec.token_model()
+                    } else {
+                        preset.executor.model.clone()
+                    };
+                    return Some(flashagent_core::ResolvedSubagentLlm {
+                        source: exec,
+                        provider,
+                        model,
+                        thinking_effort: Some(preset.executor.thinking_effort.clone()),
+                        context_window: preset.executor.context_window,
+                    });
+                }
+                if let Some(preset) = self.config.active_orchestrator_preset() {
+                    if let Some((profile, endpoint)) = self.config.endpoint_for_role(&preset.executor) {
+                        let client = flashagent_llm::Client::new(endpoint, &profile.model);
+                        client.set_max_retries(self.config.network_retries);
+                        return Some(flashagent_core::ResolvedSubagentLlm {
+                            source: Arc::new(BackendSource(client)),
+                            provider: profile.name,
+                            model: profile.model,
+                            thinking_effort: Some(preset.executor.thinking_effort.clone()),
+                            context_window: profile.context_window,
+                        });
+                    }
+                }
+                None
+            }
+            SubagentModelTarget::Custom(spec) => {
+                let (profile, endpoint) = self.config.endpoint_for_role(spec)?;
+                let client = flashagent_llm::Client::new(endpoint, &profile.model);
+                client.set_max_retries(self.config.network_retries);
+                Some(flashagent_core::ResolvedSubagentLlm {
+                    source: Arc::new(BackendSource(client)),
+                    provider: profile.name,
+                    model: profile.model,
+                    thinking_effort: Some(spec.thinking_effort.clone()),
+                    context_window: profile.context_window,
+                })
+            }
+        }
+    }
+}
+
+fn sync_subagents_on(
+    config: &AppConfig,
+    planner: &Arc<BackendSource>,
+    executor: Option<&Arc<BackendSource>>,
+    agent_control: &flashagent_core::SubagentControl,
+) {
+    agent_control.set_profiles(config.subagents.clone());
+    agent_control.set_llm_resolver(Some(Arc::new(TuiSubagentLlmResolver {
+        config: config.clone(),
+        planner: planner.clone(),
+        executor: executor.cloned(),
+    })));
+}
+
+async fn init_active_orchestrator(
+    config: &AppConfig,
+    source: &Arc<BackendSource>,
+    tools_arc: &Arc<BuiltinTools>,
+    model: &mut String,
+    context_capacity: &mut usize,
+    initial_effort: &mut String,
+) -> Option<Arc<BackendSource>> {
+    let preset = config.active_orchestrator_preset()?;
+    if let Some((planner_profile, planner_endpoint)) = config.endpoint_for_role(&preset.planner) {
+        source.0.set_endpoint(planner_endpoint);
+        source.0.set_model(&planner_profile.model);
+        *model = planner_profile.model.clone();
+        *initial_effort = preset.planner.thinking_effort.clone();
+        if let Some(cap) = planner_profile.context_window {
+            *context_capacity = cap;
+        }
+        tools_arc.set_model_name(model);
+        if let Some(disc) = source.discover_server().await {
+            source.0.adopt_discovery(&disc);
+            if planner_profile.context_window.is_none() {
+                if let Some(len) = disc.model(model).and_then(|m| m.prompt_budget()) {
+                    *context_capacity = len;
+                }
+            }
+        }
+    }
+    let (exec_profile, exec_endpoint) = config.endpoint_for_role(&preset.executor)?;
+    let exec_client = flashagent_llm::Client::new(exec_endpoint, &exec_profile.model);
+    exec_client.set_max_retries(config.network_retries);
+    let exec_source = Arc::new(BackendSource(exec_client));
+    let bg = exec_source.clone();
+    tokio::spawn(async move {
+        let _ = bg.discover_server().await;
+    });
+    Some(exec_source)
 }
 
 /// How the line under the prompt says the server is not there, so a switch
@@ -1251,6 +1480,7 @@ pub(crate) fn offline_notice() -> &'static str {
 struct AppContext {
     config: AppConfig,
     source: Arc<BackendSource>,
+    orchestrator_executor: Option<Arc<BackendSource>>,
     perm: &'static PermissionedTools,
     gate: Arc<TuiGate>,
     question_gate: Arc<TuiQuestionGate>,
@@ -1823,7 +2053,7 @@ fn initial_app(init: InitialApp) -> App {
         usage_dirty: false,
         plan: Vec::new(),
         plan_hidden: false,
-        last_tool_args: String::new(),
+        inflight_tool_args: std::collections::HashMap::new(),
         context_request_tokens: 0,
         prompt_config: system_prompt_config,
         memory_block,
@@ -1833,7 +2063,6 @@ fn initial_app(init: InitialApp) -> App {
         memory_docs,
         turn_flash: None,
         overlay: None,
-        last_tool_name: None,
         attachments: Vec::new(),
         image_costs: flashagent_tui::image_cost::ImageCosts::load(),
         image_cost_probe: None,
@@ -1877,6 +2106,77 @@ fn initial_app(init: InitialApp) -> App {
         config: app_config,
         available_models,
         provider_switch: None,
+        orchestrator_executor: None,
+        active_usage_role: flashagent_core::UsageRole::Main,
+        active_usage_provider: None,
+        active_usage_model: None,
+        executor_context: None,
+    }
+}
+
+impl App {
+    pub(crate) fn sync_subagents(&self, cx: &LoopCtx<'_>) {
+        sync_subagents_on(
+            &self.config,
+            cx.source,
+            self.orchestrator_executor.as_ref(),
+            cx.agent_control,
+        );
+    }
+
+    pub(crate) fn sync_orchestrator_after_resume(
+        &mut self,
+        source: &Arc<BackendSource>,
+        tools_arc: &Arc<BuiltinTools>,
+        agent_control: &flashagent_core::SubagentControl,
+        tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
+    ) {
+        if let Some(preset) = self.config.active_orchestrator_preset().cloned() {
+            if let (Some((planner_profile, planner_endpoint)), Some((exec_profile, exec_endpoint))) = (
+                self.config.endpoint_for_role(&preset.planner),
+                self.config.endpoint_for_role(&preset.executor),
+            ) {
+                source.0.set_endpoint(planner_endpoint);
+                source.0.set_model(&planner_profile.model);
+                source.0.set_max_retries(self.config.network_retries);
+                self.current_model = planner_profile.model.clone();
+                self.current_effort = preset.planner.thinking_effort.clone();
+                self.provider_switch = None;
+                tools_arc.set_model_name(&self.current_model);
+                self.token_tracker.on_identity_change();
+                self.context_usage.total_capacity = planner_profile
+                    .context_window
+                    .unwrap_or(self.context_usage.total_capacity);
+                self.context_usage.invalidate_server();
+                let p_bg = source.clone();
+                let tx_bg = tx.clone();
+                tokio::spawn(async move {
+                    if let Some(disc) = p_bg.discover_server().await {
+                        let _ = tx_bg.send(UiEvent::ServerDiscovered(disc));
+                    }
+                });
+                let exec_client = flashagent_llm::Client::new(exec_endpoint, &exec_profile.model);
+                exec_client.set_max_retries(self.config.network_retries);
+                let exec_source = Arc::new(BackendSource(exec_client));
+                let e_bg = exec_source.clone();
+                tokio::spawn(async move {
+                    let _ = e_bg.discover_server().await;
+                });
+                self.orchestrator_executor = Some(exec_source);
+                self.executor_context = Some(ExecutorContextState {
+                    used: 0,
+                    capacity: exec_profile.context_window.unwrap_or(0),
+                    mode: preset.default_mode.clone(),
+                    model: exec_profile.model,
+                });
+                sync_subagents_on(&self.config, source, self.orchestrator_executor.as_ref(), agent_control);
+                return;
+            }
+        }
+        self.config.active_orchestrator = None;
+        self.orchestrator_executor = None;
+        self.executor_context = None;
+        sync_subagents_on(&self.config, source, None, agent_control);
     }
 }
 
@@ -2097,6 +2397,15 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
         memory_docs: ctx.memory_docs,
         effort_memory,
     });
+    app.orchestrator_executor = ctx.orchestrator_executor;
+    if let Some(preset) = app.config.active_orchestrator_preset() {
+        app.executor_context = Some(ExecutorContextState {
+            used: 0,
+            capacity: preset.executor.context_window.unwrap_or(0),
+            mode: preset.default_mode.clone(),
+            model: preset.executor.model.clone(),
+        });
+    }
     app.server_silent = startup_silent;
     update_context_usage(&app.current_model, &mut app.context_usage, &app.history, &app.memory_block, &app.chat, w.perm);
     // Before the warm-up: it exists to prefill exactly the prefix the first turn
@@ -2120,6 +2429,7 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     if let Some(id) = resume_session_id.as_deref() {
         let memory_block = app.memory_block.clone();
         if app.resume_at_start(id, &memory_block, w.perm) {
+            app.sync_orchestrator_after_resume(&w.source, &w.tools_arc, &w.agent_control, &w.tx);
             app.tell_of_lost_tasks(&w.tools_arc.shells().tasks());
             // A second window on the same file would take the first one's
             // turns away from it: this one continues as a new session.
@@ -2154,6 +2464,26 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     let saved = app.config.auto_save_sessions && worth_saving(&app.history);
     app.flush_usage_history();
     Ok(saved.then(|| {
+        if let Some(orch) = app.config.active_orchestrator.as_deref() {
+            if let Some(dir) = sessions_dir() {
+                if save_session_full_orchestrated_in(
+                    &dir,
+                    &session_id,
+                    &app.current_model,
+                    &w.cwd_display,
+                    &app.history,
+                    &app.archive,
+                    false,
+                    app.session_title.as_deref(),
+                    Some(app.cost.totals()),
+                    Some(orch),
+                )
+                .is_ok()
+                {
+                    return Ok(session_id.clone());
+                }
+            }
+        }
         save_on_exit(
             &session_id,
             &app.current_model,
@@ -2182,9 +2512,12 @@ async fn event_loop(app: &mut App, w: &Wiring, mut inbox: Inbox, session_id: &mu
             let running = w.tools_arc.shells().running_ids();
             let memory_block = app.memory_block.clone();
             if app.switch_session(session_id, &id, &memory_block, w.perm, &running) {
+                w.tools_arc.clear_plan();
                 app.tell_of_lost_tasks(&w.tools_arc.shells().tasks());
                 *session_id = id;
                 w.source.set_session_id(session_id);
+                app.sync_orchestrator_after_resume(&w.source, &w.tools_arc, &w.agent_control, &w.tx);
+                app.refresh_welcome_state(&w.source, app.last_mascot_mood);
                 open_snapshots(w.perm, session_id, &w.cwd);
                 app.warm_prompt_cache(&w.source, w.perm);
             }
@@ -2487,6 +2820,224 @@ fn spawn_turn(
         let result = res.map_err(|e| (e.to_string(), e.into_history())).map(|(shared, done)| (shared.snapshot(), done));
         let _ = tx.send(UiEvent::Finished { turn_id, result });
     })
+}
+
+struct StaticPermToolExec(&'static PermissionedTools);
+
+#[async_trait::async_trait]
+impl flashagent_core::ToolExec for StaticPermToolExec {
+    fn specs(&self) -> Vec<flashagent_llm::ToolSpec> {
+        self.0.specs()
+    }
+
+    async fn execute(&self, call: &flashagent_llm::ToolCall) -> flashagent_core::ToolOutput {
+        self.0.execute(call).await
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.0
+    }
+}
+
+struct HeadlessGate {
+    auto_approve: bool,
+}
+
+#[async_trait::async_trait]
+impl flashagent_core::ApprovalGate for HeadlessGate {
+    async fn approve(&self, _req: &flashagent_core::ApprovalRequest) -> flashagent_core::Decision {
+        if self.auto_approve {
+            flashagent_core::Decision::Allow
+        } else {
+            flashagent_core::Decision::Deny
+        }
+    }
+}
+
+fn spawn_orchestrator_turn(
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    perm: &'static PermissionedTools,
+    history: flashagent_core::loop_::SharedHistory,
+    orch_cfg: flashagent_core::OrchestratorConfig,
+    tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
+    steer_rx: tokio::sync::mpsc::UnboundedReceiver<flashagent_core::Steer>,
+    turn_id: u64,
+) -> tokio::task::JoinHandle<()> {
+    cancel.store(false, Ordering::Relaxed);
+    tokio::spawn(async move {
+        let runner = flashagent_core::OrchestratorRunner::new(orch_cfg);
+        let tools: Arc<dyn flashagent_core::ToolExec> = Arc::new(StaticPermToolExec(perm));
+        let tx_ev = tx.clone();
+        let events: Arc<dyn Fn(LoopEvent) + Send + Sync> = Arc::new(move |event| {
+            let _ = tx_ev.send(UiEvent::Loop { turn_id, event });
+        });
+        let res = runner.run(tools, history, cancel, Some(steer_rx), events).await;
+        let result = res
+            .map_err(|e| (e.to_string(), e.into_history()))
+            .map(|(shared, done)| (shared.snapshot(), done));
+        let _ = tx.send(UiEvent::Finished { turn_id, result });
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_headless_prompt(
+    config: &AppConfig,
+    source: Arc<BackendSource>,
+    orchestrator_executor: Option<Arc<BackendSource>>,
+    perm: &'static PermissionedTools,
+    tools_arc: &Arc<BuiltinTools>,
+    cwd: &std::path::Path,
+    cwd_display: &str,
+    memory_block: &str,
+    model: &str,
+    effort: &str,
+    context_capacity: usize,
+    prompt_text: &str,
+) -> i32 {
+    use std::io::Write;
+    tools_arc.set_vision_supported(model_sees_images(&source, model));
+    let local = backend_is_local(&source);
+    let reasoning = model_reasoning_supported(&source, model);
+    let detail = flashagent_core::PromptDetail::auto(local, context_capacity, &config.prompt_detail);
+    let offered = perm.specs();
+    let has_tool = |name: &str| offered.iter().any(|s| s.name == name);
+    let orch_role = config
+        .active_orchestrator_preset()
+        .map(|_| flashagent_core::OrchestratorPromptRole::Planner);
+    let prompt_config = SystemPromptConfig::new()
+        .with_detail(detail)
+        .with_reasoning(reasoning)
+        .with_local(local)
+        .with_cwd(cwd_display)
+        .with_platform(flashagent_tools::shell::platform())
+        .with_model(model)
+        .with_effort(effort)
+        .with_personality(&config.personality)
+        .with_subagents(has_tool("agent"))
+        .with_ask_user(false)
+        .with_memory(memory_block)
+        .with_orchestrator_role(orch_role);
+    let sys_prompt = build_system_prompt(&prompt_config);
+    let shared = flashagent_core::loop_::SharedHistory::new(vec![
+        ChatMessage::system(sys_prompt),
+        ChatMessage::user(prompt_text),
+    ]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _ = cwd;
+
+    let res = if let (Some(preset), Some(exec_source)) = (config.active_orchestrator_preset(), orchestrator_executor) {
+        let exec_model = if preset.executor.model.trim().is_empty() {
+            exec_source.token_model()
+        } else {
+            preset.executor.model.clone()
+        };
+        let exec_disc = exec_source.discovery();
+        let exec_info = exec_disc.as_ref().and_then(|d| d.model(&exec_model));
+        let exec_local = backend_is_local(&exec_source);
+        let exec_cap = preset
+            .executor
+            .context_window
+            .or_else(|| exec_info.and_then(|m| m.prompt_budget()))
+            .unwrap_or(0);
+        let exec_vision = exec_info
+            .map(|m| m.supports_vision)
+            .unwrap_or_else(|| model_sees_images(&exec_source, &exec_model));
+        let exec_detail = flashagent_core::PromptDetail::auto(exec_local, exec_cap, &config.prompt_detail);
+        let exec_prompt_cfg = SystemPromptConfig::new()
+            .with_detail(exec_detail)
+            .with_reasoning(exec_info.map(|m| m.thinking.supported).unwrap_or(true))
+            .with_local(exec_local)
+            .with_cwd(cwd_display)
+            .with_platform(flashagent_tools::shell::platform())
+            .with_model(&exec_model)
+            .with_effort(&preset.executor.thinking_effort)
+            .with_ask_user(false)
+            .with_subagents(false)
+            .with_orchestrator_role(Some(flashagent_core::OrchestratorPromptRole::Executor));
+        let planner_provider = if preset.planner.provider.trim().is_empty() {
+            config.active_profile().name.clone()
+        } else {
+            preset.planner.provider.clone()
+        };
+        let executor_provider = if preset.executor.provider.trim().is_empty() {
+            config.active_profile().name.clone()
+        } else {
+            preset.executor.provider.clone()
+        };
+        let orch_cfg = flashagent_core::OrchestratorConfig {
+            planner: flashagent_core::OrchestratorRoleConfig {
+                source: source.clone(),
+                provider: planner_provider,
+                model: model.to_string(),
+                effort: preset.planner.thinking_effort.clone(),
+                context_capacity,
+                supports_vision: model_sees_images(&source, model),
+                prompt_config,
+                turn_options: build_turn_options(config, &preset.planner.thinking_effort),
+                compactor: None,
+            },
+            executor: flashagent_core::OrchestratorRoleConfig {
+                source: exec_source,
+                provider: executor_provider,
+                model: exec_model,
+                effort: preset.executor.thinking_effort.clone(),
+                context_capacity: exec_cap,
+                supports_vision: exec_vision,
+                prompt_config: exec_prompt_cfg,
+                turn_options: build_turn_options(config, &preset.executor.thinking_effort),
+                compactor: None,
+            },
+            default_mode: preset.default_mode.clone(),
+            escalation_error_threshold: config.orchestrator.escalation_error_threshold,
+            fallback_to_planner_on_executor_error: config.orchestrator.fallback_to_planner_on_executor_error,
+            goal_max_planner_handoffs: None,
+            max_steps: config.max_steps,
+            max_tokens: None,
+            max_output_tokens: None,
+            time_budget: None,
+        };
+        let runner = flashagent_core::OrchestratorRunner::new(orch_cfg);
+        let tools: Arc<dyn flashagent_core::ToolExec> = Arc::new(StaticPermToolExec(perm));
+        let events: Arc<dyn Fn(LoopEvent) + Send + Sync> = Arc::new(|event| match event {
+            LoopEvent::TurnDelta(delta) => {
+                print!("{delta}");
+                let _ = std::io::stdout().flush();
+            }
+            LoopEvent::RoleSwitched { role, model, effort, .. } => {
+                eprintln!("[{role}: {model} ({effort})]");
+            }
+            _ => {}
+        });
+        runner.run(tools, shared, cancel, None, events).await
+    } else {
+        let loop_cfg = LoopConfig {
+            max_steps: config.max_steps,
+            base_turn_options: build_turn_options(config, effort),
+            ..Default::default()
+        };
+        let loop_ = AgentLoop::new(loop_cfg, cancel);
+        loop_
+            .run(source.as_ref(), perm, shared, |event| {
+                if let LoopEvent::TurnDelta(delta) = event {
+                    print!("{delta}");
+                    let _ = std::io::stdout().flush();
+                }
+            })
+            .await
+    };
+
+    println!();
+    match res {
+        Ok((_, DoneReason::Completed)) => 0,
+        Ok((_, other)) => {
+            eprintln!("Stopped: {other:?}");
+            1
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            1
+        }
+    }
 }
 
 /// Project `.agents/skills` first, then `~/.flashagent/skills`, then the

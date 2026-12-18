@@ -105,6 +105,7 @@ pub fn builtin_commands() -> Vec<AutocompleteItem> {
         AutocompleteItem::new("/clear", tr("Clear terminal screen and conversation scrollback"), AutocompleteCategory::Command),
         AutocompleteItem::new("/effort", tr("Select thinking effort preset (whatever the model offers)"), AutocompleteCategory::Command),
         AutocompleteItem::new("/model", tr("Open model selection menu or switch model"), AutocompleteCategory::Command),
+        AutocompleteItem::new("/orchestrator", tr("Dual-model orchestrator presets: /orchestrator [name|off]"), AutocompleteCategory::Command),
         AutocompleteItem::new("/provider", tr("Switch to another saved provider, local or cloud; add or edit them"), AutocompleteCategory::Command),
         AutocompleteItem::new("/verbose", tr("Toggle verbose mode for thoughts and tool calls (all, last, off)"), AutocompleteCategory::Command),
         AutocompleteItem::new("/mode", tr("Cycle permission mode (Planning, Manual, Accept Edits, Accept All, YOLO when enabled)"), AutocompleteCategory::Command),

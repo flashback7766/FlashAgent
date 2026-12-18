@@ -51,6 +51,13 @@ impl PromptDetail {
     }
 }
 
+/// Which role a model plays inside the dual-model Orchestrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrchestratorPromptRole {
+    Planner,
+    Executor,
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemPromptConfig {
     pub cwd: Option<String>,
@@ -98,6 +105,8 @@ pub struct SystemPromptConfig {
     /// A model served on this machine or the local network. Only there does a
     /// template-specific token such as `<|think_off|>` mean anything.
     pub local: bool,
+    /// Dual-model Orchestrator role override when running in virtual Orchestrator mode.
+    pub orchestrator_role: Option<OrchestratorPromptRole>,
 }
 
 impl Default for SystemPromptConfig {
@@ -120,6 +129,7 @@ impl Default for SystemPromptConfig {
             detail: PromptDetail::Full,
             reasoning_supported: true,
             local: true,
+            orchestrator_role: None,
         }
     }
 }
@@ -194,6 +204,11 @@ impl SystemPromptConfig {
 
     pub fn with_local(mut self, local: bool) -> Self {
         self.local = local;
+        self
+    }
+
+    pub fn with_orchestrator_role(mut self, role: Option<OrchestratorPromptRole>) -> Self {
+        self.orchestrator_role = role;
         self
     }
 }
@@ -431,6 +446,9 @@ pub fn build_system_prompt(config: &SystemPromptConfig) -> String {
                     .to_string(),
             );
         }
+        if let Some(role) = config.orchestrator_role {
+            sections.push(orchestrator_prompt_section(role, true));
+        }
         sections.push(COMPACT_EXAMPLES.to_string());
         if let Some(ref memory) = config.memory {
             if !memory.trim().is_empty() {
@@ -657,6 +675,10 @@ pub fn build_system_prompt(config: &SystemPromptConfig) -> String {
         );
     }
 
+    if let Some(role) = config.orchestrator_role {
+        sections.push(orchestrator_prompt_section(role, false));
+    }
+
     if !standard {
     sections.push(
         "SESSION:\n\
@@ -755,6 +777,37 @@ pub fn build_system_prompt(config: &SystemPromptConfig) -> String {
     }
 
     sections.join("\n\n")
+}
+
+fn orchestrator_prompt_section(role: OrchestratorPromptRole, compact: bool) -> String {
+    match (role, compact) {
+        (OrchestratorPromptRole::Planner, true) => {
+            "ORCHESTRATOR ROLE (Planner):\n\
+             - Answer simple questions or make tiny single-line edits yourself.\n\
+             - For multi-step edits, builds or tests, call `delegate_execution` with a self-contained brief, done_criteria, optional files, and mode (`\"isolated\"` default or `\"inline\"`).\n\
+             - Verify Executor output on return before answering the user or delegating again."
+                .to_string()
+        }
+        (OrchestratorPromptRole::Planner, false) => {
+            "ORCHESTRATOR ROLE (Planner):\n\
+             - You lead strategy, architecture, verification and user communication. Simple questions, quick lookups, and tiny surgical edits can be answered directly without waking Executor.\n\
+             - For multi-file implementation, refactors, debugging loops, or build/test runs, delegate via `delegate_execution` with a clear self-contained `brief`, concrete `done_criteria`, relevant `files`, and `mode` (`\"isolated\"` default for a clean focused context; `\"inline\"` when Executor needs the full prior conversation).\n\
+             - When Executor finishes or escalates back to you (errors, user denial, ambiguity, steering, or images needing vision), inspect the result and either conclude accurately or plan the next delegation."
+                .to_string()
+        }
+        (OrchestratorPromptRole::Executor, true) => {
+            "ORCHESTRATOR ROLE (Executor):\n\
+             - Carry out Planner's brief completely using tools and report exact changes and test results.\n\
+             - Call `escalate_to_planner` if blocked, repeatedly failing, unsure about design, or needing capabilities (like vision) you do not have."
+                .to_string()
+        }
+        (OrchestratorPromptRole::Executor, false) => {
+            "ORCHESTRATOR ROLE (Executor):\n\
+             - You are the dedicated execution model carrying out Planner's delegated brief. Read relevant files, apply changes carefully, run builds/tests to verify `done_criteria`, and return a concise, accurate summary of modified files and observed results.\n\
+             - Do not guess past blockers: call `escalate_to_planner` whenever you hit missing requirements, architectural ambiguity, repeated failures you cannot resolve cleanly, user refusal, or media requiring capabilities (such as vision) you lack."
+                .to_string()
+        }
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ pub mod context_modal;
 pub mod goal;
 pub mod mcp_view;
 pub mod notice_log;
+pub mod orchestrator_view;
 pub mod prefill;
 pub mod providers;
 pub mod rules_view;
@@ -28,6 +29,7 @@ pub mod screen;
 pub mod select;
 pub mod settings;
 pub mod startup;
+pub mod subagents_view;
 pub mod tasks_view;
 pub mod tools_view;
 pub mod theme;
@@ -56,8 +58,10 @@ pub use autocomplete::{AutocompleteCategory, AutocompleteItem, AutocompletePopup
 pub use composer::{search_history, Composer, ComposerLayout, HistorySearch};
 pub use context_modal::ContextModal;
 pub use mcp_view::{McpModal, McpModalAction, McpViewTab};
+pub use orchestrator_view::{OrchestratorAction, OrchestratorView};
 pub use prefill::{BucketStats, ContextBucket, ModelPrefillProfile, PrefillTracker};
 pub use providers::{ProvidersAction, ProvidersView};
+pub use subagents_view::{SubagentsAction, SubagentsView};
 pub use sampling::{SamplingAction, SamplingView};
 pub use select::{ConfirmChoice, ConfirmSelect, SelectItem, SelectMenu};
 pub use settings::{effort_for_model, SettingsAction, SettingsView};
@@ -1238,7 +1242,16 @@ impl ChatView {
                 draft.args.push_str(args_delta);
                 self.needs_reprint = true;
             }
-            LoopEvent::StepStarted { .. } => {}
+            LoopEvent::StepStarted { .. } | LoopEvent::ExecutorContext { .. } => {}
+            LoopEvent::RoleSwitched { .. } => {
+                self.streaming = None;
+                let started = self.reasoning_start.take();
+                if let Some(i) = self.streaming_reasoning.take() {
+                    self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
+                }
+                self.open_tool = None;
+                self.drafts.clear();
+            }
             LoopEvent::Done(reason) => {
                 self.streaming = None;
                 // Taken either way: left over, it would time the next thought from here.

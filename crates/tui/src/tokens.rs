@@ -756,7 +756,7 @@ mod tests {
         }
 
         fn child_event(&mut self, id: &str, event: flashagent_core::loop_::LoopEvent) {
-            let event = flashagent_core::SubagentEvent { id: id.into(), role: "researcher".into(), event };
+            let event = flashagent_core::SubagentEvent { id: id.into(), role: "researcher".into(), event, provider: None, model: None };
             if !self.tree.apply(&event) {
                 return;
             }

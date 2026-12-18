@@ -357,8 +357,8 @@ const TG_ACTION: Param = one_of(
 );
 const PLAN_ACTION: Param = one_of(
     "action",
-    "create starts a plan and change edits the list (send `items`); done and in_progress move named steps' status (send `steps`); clear empties the plan.",
-    &["create", "change", "done", "in_progress", "clear"],
+    "create starts a plan and change edits the list (send `items`); done, in_progress and pending move named steps' status (send `steps`); clear empties the plan.",
+    &["create", "change", "done", "in_progress", "pending", "clear"],
 );
 
 const AGENT_ACTION: Param = one_of(
@@ -526,7 +526,7 @@ pub static TOOLS: &[ToolDef] = &[
         // a tool when a goal started made the first goal step re-read the whole
         // conversation. The plan is drawn in ordinary chat too, and a model told
         // it was a no-op here kept planning in prose instead of calling this.
-        description: "Keep the step-by-step plan for a long task. `create` starts it and `change` edits the list; `done` and `in_progress` move named steps' status without touching their texts. Available in any session, not only an autonomous run.",
+        description: "Keep the step-by-step plan for a long task. `create` starts it and `change` edits the list; `done`, `in_progress` and `pending` move named steps' status without touching their texts. Available in any session, not only an autonomous run.",
         params: &[
             PLAN_ACTION,
             list(
@@ -543,10 +543,9 @@ pub static TOOLS: &[ToolDef] = &[
                     },
                 ],
             ),
-            list(
+            strings(
                 "steps",
-                "Which steps to mark, for done and in_progress: a 0-based index or the step's exact text",
-                &[s("step", "An index or the step's exact text")],
+                "Which steps to mark, for done, in_progress and pending: a 0-based index (e.g. \"0\") or the step's text",
             ),
         ],
         required: &["action"],

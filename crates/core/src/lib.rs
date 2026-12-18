@@ -9,6 +9,7 @@ pub mod diff;
 pub mod effort_memory;
 pub mod loop_;
 pub mod memory;
+pub mod orchestrator;
 pub mod plan;
 pub mod memory_store;
 pub mod paths;
@@ -24,8 +25,12 @@ pub mod toolcheck;
 pub mod usage_history;
 
 pub use budget::Budget;
-pub use config::{AppConfig, BackendPreset, ColorTheme, RgbColor, SamplingPreset, ThemeColors, ThemePalette, UpdateChannel};
-pub use cost::{CostLedger, ProviderCost};
+pub use config::{
+    AppConfig, BackendPreset, ColorTheme, OrchestratorPreset, OrchestratorSettings, ProviderProfile,
+    RgbColor, RoleModelSpec, SamplingPreset, SubagentModelTarget, SubagentProfile, ThemeColors,
+    ThemePalette, UpdateChannel,
+};
+pub use cost::{CostLedger, ProviderCost, UsageRole, UsageTotals};
 pub use context_usage::{
     default_compact_threshold, resolved_compact_threshold, should_compact, CompactionInput,
     CompactionVerdict, ContextUsage,
@@ -40,6 +45,10 @@ pub use memory_store::{
     LegacyEntry, LegacyInventory, MemoryError, Scope as MemoryScope, Store as MemoryStore, INDEX as MEMORY_INDEX,
 };
 pub use memory::context as memory_context;
+pub use orchestrator::{
+    OrchestratorConfig, OrchestratorRoleConfig, OrchestratorRunner, DELEGATE_EXECUTION_TOOL,
+    ESCALATE_TO_PLANNER_TOOL,
+};
 pub use paths::{expand_home, resolve_path};
 pub use permissions::{
     is_local_host, is_local_ip, is_read_only_shell, parse_chain, path_is_inside, set_shell_dialect, url_host,
@@ -47,11 +56,12 @@ pub use permissions::{
     PermissionedTools, RuleSet, ShellDialect, Verdict,
 };
 pub use personality::{BaseStyle, Level as TraitLevel, Personality, Trait as PersonalityTrait};
-pub use prompt::{build_system_prompt, PromptDetail, SystemPromptConfig};
+pub use prompt::{build_system_prompt, OrchestratorPromptRole, PromptDetail, SystemPromptConfig};
 pub use task_notices::{is_task_notice, NoticeInbox, TASK_NOTICE_NOTE, TASK_NOTICE_OPENING};
 pub use snapshots::{FilePreview, RewindReport, Rewindable, SnapshotStore};
 pub use subagents::{
-    AgentRole, ChildUsage, Mailbox, MessageTool, ReviewTool, SpawnRefused, SubagentControl,
-    SubagentEvent, SubagentFinished, SubagentHandle, SubagentHost, SubagentMessage, SubagentOutbound,
-    SubagentResult, SubagentReview, SubagentSpec, SubagentTool, SubagentToolFactory, ReviewVerdict,
+    AgentRole, ChildUsage, Mailbox, MessageTool, ResolvedSubagentLlm, ReviewTool, ReviewVerdict,
+    SpawnRefused, SubagentControl, SubagentEvent, SubagentFinished, SubagentHandle, SubagentHost,
+    SubagentLlmResolver, SubagentMessage, SubagentOutbound, SubagentResult, SubagentReview,
+    SubagentSpec, SubagentTool, SubagentToolFactory,
 };
