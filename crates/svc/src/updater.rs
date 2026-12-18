@@ -385,21 +385,27 @@ pub(crate) fn installed_beside_parked(exe: &Path) -> Option<PathBuf> {
 /// install.ps1 puts it. Never a bare name, which would land in whatever
 /// folder FlashAgent was started from.
 fn resolve_install_target() -> anyhow::Result<PathBuf> {
-    if let Ok(mut exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe() {
         // When another window already replaced the binary, /proc/self/exe
         // reports "<path> (deleted)"; strip the suffix so we never write a
         // literal "... (deleted)" file beside the real binary.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if !exe.exists() {
+        let exe = if !exe.exists() {
             if let Some(name) = exe
                 .file_name()
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_suffix(" (deleted)"))
                 .map(str::to_string)
             {
-                exe.set_file_name(name);
+                let mut fixed = exe;
+                fixed.set_file_name(name);
+                fixed
+            } else {
+                exe
             }
-        }
+        } else {
+            exe
+        };
         let real_path = std::fs::canonicalize(&exe).unwrap_or(exe);
         let real_path = installed_beside_parked(&real_path).unwrap_or(real_path);
         if is_writable(&real_path) {

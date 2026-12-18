@@ -470,9 +470,9 @@ fn open_directory(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
             ))),
         })
         .collect::<std::io::Result<_>>()?;
-    for (idx, part) in parts.iter().enumerate() {
+    let mut iter = parts.iter().peekable();
+    while let Some(part) = iter.next() {
         let name = std::ffi::CString::new(part.as_bytes())?;
-        let is_last = idx + 1 == parts.len();
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // Every component is opened relative to the directory already held;
         // replacing a parent with a symlink cannot redirect the next open. The
@@ -485,7 +485,7 @@ fn open_directory(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
         // (search-only, no read bit), so O_RDONLY returns EACCES. O_PATH only
         // requires search permission and works with openat/fstatat/mkdirat.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if fd < 0 && !is_last && std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied {
+        if fd < 0 && iter.peek().is_some() && std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied {
             let path_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), path_flags) };
         }
