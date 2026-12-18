@@ -1,5 +1,38 @@
 # Changelog
 
+## b770 — ARM64 builds for Termux and Arch Linux ARM, and a round of bug fixes
+
+- **ARM64 on phones and boards.** Releases now ship
+  `flashagent-<ver>-android-aarch64.tar.gz` (native Termux, built against
+  Bionic so Android DNS works) and `flashagent-<ver>-linux-aarch64.tar.gz` (a
+  static musl binary for Arch Linux ARM, proot-distro, chroot, Alpine, Debian
+  and Raspberry Pi), plus `flashagent-bin-<ver>-1-aarch64.pkg.tar.zst` for Arch
+  Linux ARM. `install.sh` picks the right one and installs into `$PREFIX/bin` on
+  Termux; the in-app updater follows. On Termux the clipboard goes through
+  `termux-clipboard-*` and links open with `termux-open`. Snapshots work under
+  Android's search-only `/data` directories.
+- **Permissions.** Uppercase actions, wrapped arguments, backslash URLs,
+  grouped commands (`(rm -rf /)`, `{ ...; }`), `bash -lc` and similar spellings
+  no longer slip past the local-network, outside-project and blacklist checks.
+- **Files and secrets.** Private files are written with `O_NOFOLLOW` and kept at
+  `0600`, including the config backup that used to hold an API key at `0644`.
+  `/export md` redacts secrets. Memory writes no longer race the index or prune
+  notes that contain links.
+- **Tools.** `git blame` works again, `search` no longer follows symlinks out
+  of the project or hangs on a FIFO, patches with pure insertions after a
+  deletion apply, a read-only subagent gets no write preview, and background
+  shell tasks are killed on exit.
+- **Models.** Descending effort lists (OpenRouter, LM Studio) are no longer
+  read upside down, bare JSON tool calls that are indented are recognised,
+  Windows-path repair no longer rewrites `\n` in code, and a cancelled rate
+  limit wait no longer stays on the status line.
+- **Interface.** Fixes for a panic in tool cards, `/tools` toggles overriding
+  Safe Mode, the Rewind cancel button, inverted scroll in the agents view, and
+  `/*/` closing a block comment in code highlighting. `--serve` caps request
+  bodies and answers `/health` without auth.
+- **Repository.** Dev-only recording scripts and a bundled writing skill are
+  gone.
+
 ## b768 — The chat answer is the text, not a report about it
 
 - **`chat_reply`'s own result is not an answer.** A small model that had
