@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FlashAgent uninstaller for Linux and macOS.
+# FlashAgent uninstaller for Linux and Termux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/flashback7766/FlashAgent/main/uninstall.sh | bash
 #

@@ -9,7 +9,7 @@ Read [PHILOSOPHY.md](PHILOSOPHY.md) first. A feature that goes against it will b
 
 ## Setup
 
-You need Rust 1.88 or newer and Linux, macOS or Windows. For trying changes by hand, a model server ([LM Studio](https://lmstudio.ai), [Ollama](https://ollama.com), [llama.cpp](https://github.com/ggml-org/llama.cpp), [vLLM](https://github.com/vllm-project/vllm)) or a cloud API key. The tests need neither: they run against a scripted mock server.
+You need Rust 1.88 or newer and Linux or Windows. For trying changes by hand, a model server ([LM Studio](https://lmstudio.ai), [Ollama](https://ollama.com), [llama.cpp](https://github.com/ggml-org/llama.cpp), [vLLM](https://github.com/vllm-project/vllm)) or a cloud API key. The tests need neither: they run against a scripted mock server.
 
 ```bash
 git clone https://github.com/flashback7766/FlashAgent.git

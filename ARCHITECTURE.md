@@ -415,6 +415,6 @@ new version runs on the next start.
   it, and reads the screen.
 
 CI runs `cargo test --workspace` and `cargo clippy --all-targets
--D warnings` on Linux, Windows and macOS, checks that the workspace builds
+-D warnings` on Linux and Windows, checks that the workspace builds
 on Rust 1.88, and the same run gates every release. The tests that need the internet run nightly
 (`.github/workflows/web-tools.yml`).

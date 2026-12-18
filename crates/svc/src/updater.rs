@@ -167,12 +167,6 @@ fn find_platform_asset_for<'a>(assets: &'a [ReleaseAsset], os: &str, arch: &str)
             }
             assets.iter().find(|a| a.name.contains("windows") && a.name.ends_with(".zip"))
         }
-        ("macos", "aarch64") => {
-            assets.iter().find(|a| a.name.contains("macos") && (a.name.contains("aarch64") || a.name.contains("arm64")) && a.name.ends_with(".tar.gz"))
-        }
-        ("macos", "x86_64") => {
-            assets.iter().find(|a| a.name.contains("macos") && a.name.contains("x86_64") && a.name.ends_with(".tar.gz"))
-        }
         // No fallback to "any archive": it would install a binary for another platform.
         _ => None,
     }

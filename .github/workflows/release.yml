@@ -100,40 +100,6 @@ jobs:
             dist/flashagent-windows-*.exe
           retention-days: 3
 
-  build-macos-arm64:
-    name: Build macOS (Apple Silicon ARM64)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build macOS Apple Silicon (ARM64)
-        env:
-          FLASHAGENT_VERSION: ${{ github.ref_name }}
-        run: cargo build --release --target aarch64-apple-darwin -p flashagent-tui
-
-      - name: Package macOS Binaries
-        run: |
-          TAG="${{ github.ref_name }}"
-          mkdir dist
-          tar -czf "dist/flashagent-macos-${TAG}-aarch64.tar.gz" -C target/aarch64-apple-darwin/release flashagent
-          tar -czf dist/flashagent-macos-aarch64.tar.gz -C target/aarch64-apple-darwin/release flashagent
-
-      - name: Upload macOS Artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-artifacts-arm64
-          path: dist/*
-          retention-days: 3
-
   build-linux-arm64:
     name: Build Linux ARM64 (Static musl, Arch/Omarchy, AppImage)
     runs-on: ubuntu-24.04-arm
@@ -308,7 +274,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [test, build-linux, build-linux-arm64, build-android-arm64, build-windows, build-macos-arm64]
+    needs: [test, build-linux, build-linux-arm64, build-android-arm64, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -360,7 +326,7 @@ jobs:
           Local-first AI coding agent in native Rust. Full change list: [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/CHANGELOG.md).
 
           ### Install
-          - **Linux / macOS / Termux**: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | ${CHANNEL_ENV}bash\`
+          - **Linux / Termux**: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | ${CHANNEL_ENV}bash\`
           - **Windows**: \`irm https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.ps1 | iex\`
           - **Already installed**: \`flashagent --update\` (downloads are verified against \`SHA256SUMS\`)
 
@@ -373,7 +339,6 @@ jobs:
           - Linux ARM64 (static musl — Arch ARM, proot-distro, chroot, SBC): \`flashagent-${VERSION}-linux-aarch64.tar.gz\`
           - Android / Termux ARM64: \`flashagent-${VERSION}-android-aarch64.tar.gz\`
           - Windows: \`flashagent-windows-${VERSION}-x86_64.zip\` (raw \`flashagent-windows-x86_64.exe\` for the updater)
-          - macOS: \`flashagent-macos-${VERSION}-aarch64.tar.gz\` (Apple Silicon)
           EOF
 
       - name: Take the stable release notes from CHANGELOG.md

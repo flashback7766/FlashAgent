@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -40,10 +40,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS is not here: its runners are not handed out often enough to gate
-        # a release, and a job that is cancelled for lack of a runner still
-        # fails the run even with `continue-on-error`. The same check runs in
-        # macos-clippy.yml, where it reports and blocks nothing.
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout code

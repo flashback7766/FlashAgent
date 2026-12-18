@@ -102,7 +102,7 @@ It stops for the same reasons as a beta build: the tag exists, the changelog
 has no section for it, or other changes are uncommitted.
 
 Pushing the tag runs `.github/workflows/release.yml`. It first runs the whole
-test suite on Linux, Windows and macOS (the CI workflow, called from the
+test suite on Linux and Windows (the CI workflow, called from the
 release) and builds nothing if any of it fails. Then it embeds the tag in
 the binary (`FLASHAGENT_VERSION`), publishes the assets to the rolling
 `beta` or `stable` release, and rejects any tag that is neither `bN` nor

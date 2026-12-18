@@ -133,19 +133,6 @@ case "${OS}" in
     fi
     EXT="tar.gz"
     ;;
-  Darwin)
-    case "${ARCH}" in
-      arm64|aarch64) ASSET_PATTERN="macos[^\"]*aarch64[^\"]*\.tar\.gz" ;;
-      x86_64)
-        echo "Error: there is no prebuilt FlashAgent for Intel Macs anymore (Apple Silicon only)."
-        echo "Build it from source instead: install Rust from https://rustup.rs, then run"
-        echo "  cargo install --git https://github.com/${REPO} flashagent-tui"
-        exit 1
-        ;;
-      *) echo "Error: Unsupported macOS architecture ${ARCH}"; exit 1 ;;
-    esac
-    EXT="tar.gz"
-    ;;
   *)
     echo "Error: Unsupported operating system ${OS}. For Windows, use PowerShell: irm https://raw.githubusercontent.com/${REPO}/main/install.ps1 | iex"
     exit 1
@@ -399,11 +386,6 @@ fi
 # The new binary is in place: the way back is no longer wanted, and the trap
 # would otherwise undo a good install on a normal exit.
 trap - EXIT HUP INT TERM
-
-# macOS Gatekeeper quarantine removal
-if [ "${OS}" = "Darwin" ]; then
-  xattr -dr com.apple.quarantine "${TARGET}" 2>/dev/null || true
-fi
 
 if ! INSTALLED_VERSION="$("${TARGET}" --version 2>/dev/null)"; then
   echo "Error: the downloaded flashagent does not run on this system (\`${TARGET} --version\` failed)."

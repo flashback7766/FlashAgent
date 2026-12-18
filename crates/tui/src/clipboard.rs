@@ -1,4 +1,4 @@
-//! Clipboard via arboard, OS tools (wl-clipboard, xclip, xsel, pbcopy/pbpaste)
+//! Clipboard via arboard, OS tools (wl-clipboard, xclip, xsel, clip, termux-clipboard)
 //! and OSC 52.
 
 use std::io::IsTerminal as _;
@@ -101,13 +101,11 @@ fn copy_with_linux_tools(text: &str) -> bool {
     pipe_to(Command::new("xsel").args(["-b", "-i"]), text)
 }
 
-/// The pasteboard of macOS and Windows takes the data itself, so the tool may
+/// The pasteboard of Windows and Android takes the data itself, so the tool may
 /// exit and arboard's object may go with it.
 #[cfg(not(target_os = "linux"))]
 fn copy_with_system_tool(text: &str) -> bool {
-    let mut command = if cfg!(target_os = "macos") {
-        Command::new("pbcopy")
-    } else if cfg!(target_os = "windows") {
+    let mut command = if cfg!(target_os = "windows") {
         Command::new("clip")
     } else if cfg!(target_os = "android") {
         Command::new("termux-clipboard-set")
@@ -205,19 +203,6 @@ fn read_via_backends() -> Option<String> {
         }
 
         if let Ok(output) = Command::new("xsel").arg("-b").arg("-o").output() {
-            if output.status.success() {
-                if let Ok(s) = String::from_utf8(output.stdout) {
-                    if !s.is_empty() {
-                        return Some(s);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = Command::new("pbpaste").output() {
             if output.status.success() {
                 if let Ok(s) = String::from_utf8(output.stdout) {
                     if !s.is_empty() {
@@ -429,9 +414,7 @@ fn read_image_backend() -> Option<ClipboardImage> {
             return Some(image);
         }
     }
-    let attempts: &[(&str, &[&str], &str)] = if cfg!(target_os = "macos") {
-        &[("pngpaste", &["-"], "image/png")]
-    } else if cfg!(target_os = "windows") {
+    let attempts: &[(&str, &[&str], &str)] = if cfg!(target_os = "windows") {
         &[]
     } else {
         &[

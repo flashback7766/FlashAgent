@@ -227,19 +227,13 @@ fn open_external(target: &str) -> Result<(), String> {
         c.arg(target);
         c
     };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut c = Command::new("open");
-        c.arg(target);
-        c
-    };
     #[cfg(target_os = "android")]
     let mut command = {
         let mut c = Command::new("termux-open");
         c.arg(target);
         c
     };
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "android")))]
     let mut command = {
         let mut c = Command::new("xdg-open");
         c.arg(target);
