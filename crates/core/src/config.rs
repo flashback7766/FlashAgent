@@ -6,6 +6,56 @@ use flashagent_llm::{ApiProtocol, Endpoint};
 use serde::{Deserialize, Serialize};
 use crate::permissions::PermissionMode;
 
+/// Shared sampling and reasoning options for terminal and mobile sessions.
+pub fn build_turn_options(
+    app_config: &AppConfig,
+    effort: &str,
+) -> flashagent_llm::TurnOptions {
+    let mut opts = flashagent_llm::TurnOptions {
+        temperature: Some(app_config.temperature),
+        top_p: app_config.top_p,
+        top_k: app_config.top_k,
+        repeat_penalty: app_config.repeat_penalty,
+        presence_penalty: app_config.presence_penalty,
+        min_p: app_config.min_p,
+        // How much the model may write, and the seed of the sampling. Both
+        // are `None` until the owner sets them, and then the server's own
+        // limits and its own choice stand.
+        max_tokens: app_config.max_tokens,
+        seed: app_config.seed,
+        ..Default::default()
+    };
+    apply_effort(&mut opts, effort);
+    opts
+}
+
+pub fn apply_effort(opts: &mut flashagent_llm::TurnOptions, effort: &str) {
+    if effort == "auto" || effort.is_empty() {
+        opts.thinking = flashagent_llm::ThinkingEffort::Auto;
+        opts.custom_effort = None;
+    } else if matches!(effort.to_ascii_lowercase().as_str(), "tgbot-auto" | "tgbot_auto") {
+        opts.thinking = flashagent_llm::ThinkingEffort::TgbotAuto;
+        opts.custom_effort = None;
+    } else if effort == "default" {
+        // The server's advertised default preset.
+        opts.thinking = flashagent_llm::ThinkingEffort::Default;
+        opts.custom_effort = None;
+    } else {
+        opts.custom_effort = Some(effort.to_string());
+        match effort.to_lowercase().as_str() {
+            "off" => opts.thinking = flashagent_llm::ThinkingEffort::Off,
+            "low" => opts.thinking = flashagent_llm::ThinkingEffort::Low,
+            "medium" => opts.thinking = flashagent_llm::ThinkingEffort::Medium,
+            "high" => opts.thinking = flashagent_llm::ThinkingEffort::High,
+            // A level this build never heard of. `custom_effort` is what the
+            // request carries, so the typed intent must not contradict it:
+            // leaving it `Auto` would let any path reading `thinking` alone
+            // quietly override the user's level.
+            _ => opts.thinking = flashagent_llm::ThinkingEffort::Default,
+        }
+    }
+}
+
 /// A known server: picking it fills in the address and how to talk to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendPreset {

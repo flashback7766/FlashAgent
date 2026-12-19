@@ -1,0 +1,65 @@
+plugins {
+    id 'com.android.application' version '9.0.1'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.2.10'
+}
+
+android {
+    namespace = 'dev.flashagent.mobile'
+    compileSdk = 36
+    buildToolsVersion = '37.0.0'
+    defaultConfig {
+        applicationId = 'dev.flashagent.mobile.preview'
+        minSdk = 28
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        targetSdk = 36
+        versionCode = 18
+        versionName = 'b800'
+        resValue "string", "app_version", versionName
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+    sourceSets.main.jniLibs.srcDir('build/native')
+    buildFeatures { compose = true; resValues = true }
+    buildTypes {
+        preview {
+            initWith release
+            signingConfig = signingConfigs.debug
+            minifyEnabled = true
+            shrinkResources = true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            matchingFallbacks = ['release']
+        }
+    }
+}
+
+dependencies {
+    implementation platform('androidx.compose:compose-bom:2025.10.01')
+    implementation 'androidx.activity:activity-compose:1.11.0'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-extended:1.7.8'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4'
+    implementation 'org.tukaani:xz:1.10'
+    implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
+    implementation 'com.github.termux.termux-app:terminal-emulator:v0.119.0-beta.3'
+    implementation 'com.github.termux.termux-app:terminal-view:v0.119.0-beta.3'
+    implementation 'org.bouncycastle:bcpkix-jdk15to18:1.81'
+    implementation 'org.conscrypt:conscrypt-android:2.5.3'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2'
+}
+
+
+def buildAgent = tasks.register('buildAgent', Exec) {
+    inputs.files(fileTree('native') { exclude 'target/**' }, 'build-native',
+                 fileTree('../crates/tui/src'), '../crates/tui/Cargo.toml',
+                 fileTree('../crates/svc/src'), '../crates/svc/Cargo.toml',
+                 fileTree('../crates/tools/src'), '../crates/tools/Cargo.toml', fileTree('../crates/core/src'), fileTree('../crates/llm/src'),
+                 '../crates/core/Cargo.toml', '../crates/llm/Cargo.toml', '../Cargo.toml')
+    outputs.dir('build/native')
+    environment 'ANDROID_HOME', androidComponents.sdkComponents.sdkDirectory.get().asFile.absolutePath
+    commandLine './build-native'
+}
+tasks.named('preBuild').configure { dependsOn buildAgent }

@@ -1,9 +1,6 @@
 use super::*;
 
-/// Marker that introduces the rolling summary inside the system message.
-pub(crate) const COMPACTED_MARK: &str = "\n\n[Compacted Conversation History]:\n";
-pub(crate) const COMPACTED_INTRO: &str = "This session is being continued after context compaction. The summary below covers the earlier conversation.\n";
-pub(crate) const ARCHIVE_MARK: &str = "\n\n[Full Earlier Transcript Archive]:\n";
+pub(crate) use flashagent_tui::session_store::{COMPACTED_MARK, COMPACTED_INTRO, ARCHIVE_MARK, summary_from_system};
 const COMPACTED_OUTRO: &str = "\nContinue the current task from this summary and the retained messages that follow. If an exact prior message or tool result is needed, read the archive in the session file named below, under its \"archive\" field, subject to normal file permissions. Verify changeable facts before acting.";
 /// The card's token counts, kept after the summary so a resumed session can
 /// draw the same footer. The model ignores it; the summary reader stops at the
@@ -813,21 +810,6 @@ pub(crate) enum Detail {
     Brief,
     /// Everything that could still matter, written out rather than pointed at.
     Exhaustive,
-}
-
-/// The summary embedded in a system message, for the card a resumed session
-/// shows, in either shape: the current one (after the marker) and the older
-/// one, where the summary was the whole system message. Older sessions
-/// stored the summary as its own system message; without this it was lost on
-/// a resume, and the model answered as if it had never been written.
-pub(crate) fn summary_from_system(content: &str) -> Option<&str> {
-    let body = match content.split_once(COMPACTED_MARK) {
-        Some((_, body)) => body.strip_prefix(COMPACTED_INTRO).unwrap_or(body),
-        None => content.strip_prefix(COMPACTED_INTRO)?,
-    };
-    let summary = body.split_once(ARCHIVE_MARK).map_or(body, |(summary, _)| summary);
-    let summary = summary.trim();
-    (!summary.is_empty()).then_some(summary)
 }
 
 /// The token counts stored with a summary, for the footer a resumed card shows.

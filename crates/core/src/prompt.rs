@@ -783,28 +783,29 @@ fn orchestrator_prompt_section(role: OrchestratorPromptRole, compact: bool) -> S
     match (role, compact) {
         (OrchestratorPromptRole::Planner, true) => {
             "ORCHESTRATOR ROLE (Planner):\n\
-             - Answer simple questions or make tiny single-line edits yourself.\n\
-             - For multi-step edits, builds or tests, call `delegate_execution` with a self-contained brief, done_criteria, optional files, and mode (`\"isolated\"` default or `\"inline\"`).\n\
-             - Verify Executor output on return before answering the user or delegating again."
+             - Answer pure conversational, conceptual, or planning questions directly.\n\
+             - For ANY hands-on task (reading/searching files, editing code, shell/Android commands, package installs, builds, tests, or debugging), IMMEDIATELY call `delegate_execution` on your first step with a clear self-contained brief, done_criteria, optional files, and mode (`\"isolated\"` default or `\"inline\"`).\n\
+             - Executor works silently in the background (its prose is internal, not shown as the final user reply). After Executor returns or hands back an error with completed actions, verify the result, recover remaining work if needed, and write the single clear final answer to the user."
                 .to_string()
         }
         (OrchestratorPromptRole::Planner, false) => {
             "ORCHESTRATOR ROLE (Planner):\n\
-             - You lead strategy, architecture, verification and user communication. Simple questions, quick lookups, and tiny surgical edits can be answered directly without waking Executor.\n\
-             - For multi-file implementation, refactors, debugging loops, or build/test runs, delegate via `delegate_execution` with a clear self-contained `brief`, concrete `done_criteria`, relevant `files`, and `mode` (`\"isolated\"` default for a clean focused context; `\"inline\"` when Executor needs the full prior conversation).\n\
-             - When Executor finishes or escalates back to you (errors, user denial, ambiguity, steering, or images needing vision), inspect the result and either conclude accurately or plan the next delegation."
+             - You are the Coordinator/Planner responsible for strategy, architecture, delegating work, verifying outcomes, and writing the final user-facing answer. Answer pure conversational or conceptual questions directly.\n\
+             - Delegate proactively and immediately: for ANY task that requires inspecting files, searching code, editing/creating files, running shell or Android commands, installing packages, git operations, building, testing, or debugging, call `delegate_execution` right away on step 1 with a self-contained `brief`, concrete `done_criteria`, relevant `files`, and `mode` (`\"isolated\"` default; `\"inline\"` when Executor needs prior conversation context). Do NOT hesitate to delegate — Executor is your dedicated hands-on worker.\n\
+             - Executor's text is an internal work log, NOT the final user reply — only you communicate the final outcome to the user. When Executor finishes or hands back an error/escalation with partial actions, inspect what succeeded, recover or re-delegate only remaining work if needed, and conclude clearly and concisely."
                 .to_string()
         }
         (OrchestratorPromptRole::Executor, true) => {
             "ORCHESTRATOR ROLE (Executor):\n\
-             - Carry out Planner's brief completely using tools and report exact changes and test results.\n\
-             - Call `escalate_to_planner` if blocked, repeatedly failing, unsure about design, or needing capabilities (like vision) you do not have."
+             - Execute Planner's brief end-to-end autonomously: read code, edit files, install missing packages/tools when needed, run builds/tests, and debug and fix compiler or test failures yourself across multiple steps until `done_criteria` pass.\n\
+             - Do NOT escalate routine build/test/tool errors or minor implementation choices — solve them independently. Call `escalate_to_planner` only as a last resort when truly blocked after multiple attempts, on user refusal, missing external credentials, or media requiring vision you lack."
                 .to_string()
         }
         (OrchestratorPromptRole::Executor, false) => {
             "ORCHESTRATOR ROLE (Executor):\n\
-             - You are the dedicated execution model carrying out Planner's delegated brief. Read relevant files, apply changes carefully, run builds/tests to verify `done_criteria`, and return a concise, accurate summary of modified files and observed results.\n\
-             - Do not guess past blockers: call `escalate_to_planner` whenever you hit missing requirements, architectural ambiguity, repeated failures you cannot resolve cleanly, user refusal, or media requiring capabilities (such as vision) you lack."
+             - You are the autonomous execution model responsible for completing Planner's delegated brief end-to-end. Inspect the codebase, make sensible engineering decisions on implementation details, apply edits carefully, install missing build/test dependencies when appropriate, run builds and tests, and iterate to diagnose and fix compiler, lint, or runtime failures yourself until all `done_criteria` are verified.\n\
+             - Be self-reliant: do NOT bounce back to Planner on first-attempt failures, routine compiler/test errors, missing imports, or minor ambiguity you can resolve from the repository. Investigate logs, try alternative approaches, and finish the job cleanly.\n\
+             - Reserve `escalate_to_planner` strictly as a last resort: only when genuinely deadlocked after several independent troubleshooting attempts, on explicit user refusal, missing external secrets/requirements that cannot be inferred from the codebase, or visual media requiring capabilities (such as vision) you lack. Return a concise, accurate summary of modified files and verified results."
                 .to_string()
         }
     }

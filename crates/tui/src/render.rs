@@ -195,6 +195,8 @@ pub(crate) struct FrameState<'a> {
     /// first token means something about the hardware. A hosted API's is a queue
     /// and a network, so the cache share is the honest thing to report there.
     pub(crate) nearby_server: bool,
+    /// Compact active orchestrator role badge (`"P"` / `"E"`) when an orchestrator preset is active.
+    pub(crate) role_badge: Option<&'a str>,
     pub(crate) background: Option<&'a str>,
     pub(crate) background_style: NoticeStyle,
     pub(crate) turn_phase: Option<&'a TurnPhase>,
@@ -922,7 +924,12 @@ fn footer_hint(shown: FooterVisibility, st: &FrameState<'_>, width: usize, t: u6
         // read the prompt. A speed of 0 before the first token reads as a stall, so
         // it waits for one.
         let dot = " \x1b[38;2;95;90;85m·\x1b[0m ";
-        let mut live = format!("  {}", anim::spinner(t));
+        let spin_rgb = if st.role_badge == Some("E") {
+            anim::pulse(t, 1400, anim::Rgb(135, 130, 125), anim::Rgb(138, 180, 248))
+        } else {
+            anim::pulse(t, 1600, anim::Rgb(135, 130, 125), anim::Rgb(225, 175, 95))
+        };
+        let mut live = format!("  {}{}\x1b[0m", spin_rgb.fg(), anim::spinner(t));
         if let Some(secs) = st.rate_limit_wait {
             live.push_str(&format!(
                 " \x1b[38;2;230;190;120m{}\x1b[0m",
@@ -1065,6 +1072,11 @@ fn footer_status(
     } else {
         String::new()
     };
+    let role_status = match st.role_badge {
+        Some("E") => format!(" \x1b[38;2;95;90;85m·\x1b[0m \x1b[1;38;2;138;180;248m[E]\x1b[0m"),
+        Some("P") => format!(" \x1b[38;2;95;90;85m·\x1b[0m \x1b[1;38;2;225;175;95m[P]\x1b[0m"),
+        _ => String::new(),
+    };
     let left_telemetry = format_status_left(
         st.running,
         st.is_goal_active,
@@ -1073,7 +1085,7 @@ fn footer_status(
         &mode_label,
         st.mode.is_yolo(),
         st.reconnecting,
-        &format!("{}{expand_status}", tasks_status(st.background_tasks)),
+        &format!("{role_status}{}{expand_status}", tasks_status(st.background_tasks)),
     );
     // The label is a control when the mode can change at all: a goal fixes it
     // to Accept All, so a press there would promise something it cannot do.
@@ -2478,6 +2490,13 @@ impl App {
                     && !self.plan_hidden
                     && self.plan.iter().any(|s| s.status != flashagent_tools::plan_tool::PlanStatus::Completed))
                 .then_some(self.plan.as_slice());
+                let role_badge = self.config.active_orchestrator_preset().map(|_| {
+                    if self.active_usage_role == flashagent_core::UsageRole::Executor {
+                        "E"
+                    } else {
+                        "P"
+                    }
+                });
                 FrameState {
                     selection,
                     hover_chat,
@@ -2518,6 +2537,7 @@ impl App {
                 prefill_status: if config.show_ttft { live_prefill.as_deref() } else { None },
                 ttft_display: if config.show_ttft { ttft_display.as_deref() } else { None },
                 cache_display: if config.show_ttft { cache_display.as_deref() } else { None },
+                role_badge,
                 nearby_server,
                 background: self.background.as_ref().map(|b| b.text.as_str()),
                 channel_prompt: channel_prompt.as_deref(),

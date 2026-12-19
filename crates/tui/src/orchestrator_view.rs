@@ -1,5 +1,7 @@
 //! Modal CRUD view for Orchestrator presets (`/orchestrator`, Settings -> 8 Orchestrator).
 
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyModifiers};
 use flashagent_core::{AppConfig, OrchestratorPreset, RoleModelSpec};
 
@@ -39,20 +41,31 @@ const FIELDS: &[Field] = &[
     Field::Save,
 ];
 
-const EFFORTS: &[&str] = &["auto", "default", "off", "low", "medium", "high"];
+const EFFORTS: &[&str] = &["auto", "default", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const LIST_WINDOW: usize = 6;
+const MODEL_PICKER_WINDOW: usize = 8;
+
+struct ModelPicker {
+    field: Field,
+    provider: String,
+    filter: crate::Composer,
+    selected: usize,
+}
 
 struct Form {
     original: String,
     draft: OrchestratorPreset,
     row: usize,
     typing: Option<crate::Composer>,
+    picker: Option<ModelPicker>,
 }
 
 pub struct OrchestratorView {
     pub presets: Vec<OrchestratorPreset>,
     pub active: Option<String>,
     pub providers: Vec<(String, String)>,
+    pub active_provider_name: String,
+    pub models_by_provider: HashMap<String, Vec<String>>,
     pub selected: usize,
     form: Option<Form>,
     confirm_delete: bool,
@@ -65,6 +78,8 @@ impl OrchestratorView {
             presets: Vec::new(),
             active: None,
             providers: Vec::new(),
+            active_provider_name: String::new(),
+            models_by_provider: HashMap::new(),
             selected: 0,
             form: None,
             confirm_delete: false,
@@ -83,14 +98,56 @@ impl OrchestratorView {
         let selected_name = self.presets.get(self.selected).map(|p| p.name.clone());
         self.presets = config.orchestrator.presets.clone();
         self.active = config.active_orchestrator.clone();
+        self.active_provider_name = config.active_profile().name.clone();
         self.providers = config
             .providers
             .iter()
             .map(|p| (p.name.clone(), p.model.clone()))
             .collect();
+        for (name, model) in &self.providers {
+            if !model.trim().is_empty() {
+                let key = name.trim().to_ascii_lowercase();
+                let entry = self.models_by_provider.entry(key).or_default();
+                if !entry.iter().any(|m| m.eq_ignore_ascii_case(model)) {
+                    entry.push(model.clone());
+                }
+            }
+        }
         self.selected = selected_name
             .and_then(|name| self.presets.iter().position(|p| p.name == name))
             .unwrap_or_else(|| self.selected.min(self.presets.len()));
+    }
+
+    pub fn set_provider_models(&mut self, provider: &str, models: Vec<String>) {
+        let key = provider.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let mut deduped: Vec<String> = Vec::new();
+        for m in models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        if let Some((_, def_model)) = self.providers.iter().find(|(n, _)| n.eq_ignore_ascii_case(provider)) {
+            if !def_model.trim().is_empty() && !deduped.iter().any(|x| x.eq_ignore_ascii_case(def_model)) {
+                deduped.push(def_model.clone());
+            }
+        }
+        if !deduped.is_empty() {
+            self.models_by_provider.insert(key, deduped);
+        }
+    }
+
+    fn models_for(&self, provider: &str, current: &str) -> Vec<String> {
+        models_for_provider(
+            &self.providers,
+            &self.models_by_provider,
+            &self.active_provider_name,
+            provider,
+            current,
+        )
     }
 
     pub fn saved(&mut self, config: &AppConfig, name: &str) {
@@ -146,6 +203,7 @@ impl OrchestratorView {
             draft,
             row: 0,
             typing: None,
+            picker: None,
         });
     }
 
@@ -158,6 +216,7 @@ impl OrchestratorView {
             draft: p,
             row: 0,
             typing: None,
+            picker: None,
         });
     }
 
@@ -166,14 +225,49 @@ impl OrchestratorView {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = cleaned.trim();
+        if let Some(picker) = self.form.as_mut().and_then(|f| f.picker.as_mut()) {
+            picker.filter.insert_str(trimmed);
+            picker.selected = 0;
+            return;
+        }
         if let Some(typing) = self.form.as_mut().and_then(|f| f.typing.as_mut()) {
-            let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
-            typing.insert_str(cleaned.trim());
+            typing.insert_str(trimmed);
         }
     }
 
     pub fn wheel(&mut self, dir: i32) -> bool {
-        if self.form.is_some() || self.confirm_delete || self.presets.is_empty() {
+        if let Some(form) = self.form.as_mut() {
+            if let Some(picker) = form.picker.as_mut() {
+                let current = match picker.field {
+                    Field::PlannerModel => form.draft.planner.model.as_str(),
+                    Field::ExecutorModel => form.draft.executor.model.as_str(),
+                    _ => "",
+                };
+                let all = models_for_provider(
+                    &self.providers,
+                    &self.models_by_provider,
+                    &self.active_provider_name,
+                    &picker.provider,
+                    current,
+                );
+                let filtered = filter_models(&all, &picker.filter.text());
+                if filtered.is_empty() {
+                    return false;
+                }
+                let was = picker.selected;
+                picker.selected = (picker.selected as isize + dir as isize).clamp(0, filtered.len() as isize - 1) as usize;
+                return picker.selected != was;
+            }
+            if form.typing.is_some() {
+                return false;
+            }
+            let was = form.row;
+            form.row = (form.row as isize + dir as isize).clamp(0, FIELDS.len() as isize - 1) as usize;
+            return form.row != was;
+        }
+        if self.confirm_delete || self.presets.is_empty() {
             return false;
         }
         let rows = self.presets.len() + 1;
@@ -233,6 +327,7 @@ impl OrchestratorView {
                     draft,
                     row: 0,
                     typing: None,
+                    picker: None,
                 });
             }
             KeyCode::Char('a' | 'A' | '\u{0444}') if plain => {
@@ -258,6 +353,7 @@ impl OrchestratorView {
                     draft,
                     row: 0,
                     typing: None,
+                    picker: None,
                 });
             }
             KeyCode::Char('e' | 'E' | '\u{0443}') if plain => self.start_edit(),
@@ -282,6 +378,9 @@ impl OrchestratorView {
 
     fn form_key(&mut self, code: KeyCode, mods: KeyModifiers) -> OrchestratorAction {
         let Some(form) = self.form.as_mut() else { return OrchestratorAction::None };
+        if form.picker.is_some() {
+            return self.picker_key(code, mods);
+        }
         let field = FIELDS[form.row];
         if let Some(typing) = form.typing.as_mut() {
             match code {
@@ -306,6 +405,20 @@ impl OrchestratorView {
             }
             return OrchestratorAction::None;
         }
+        let planner_models = models_for_provider(
+            &self.providers,
+            &self.models_by_provider,
+            &self.active_provider_name,
+            &form.draft.planner.provider,
+            &form.draft.planner.model,
+        );
+        let executor_models = models_for_provider(
+            &self.providers,
+            &self.models_by_provider,
+            &self.active_provider_name,
+            &form.draft.executor.provider,
+            &form.draft.executor.model,
+        );
         match code {
             KeyCode::Esc => {
                 self.form = None;
@@ -320,9 +433,15 @@ impl OrchestratorView {
             KeyCode::Left | KeyCode::Right => {
                 let forward = code == KeyCode::Right;
                 match field {
-                    Field::PlannerProvider => cycle_role_provider(&self.providers, &mut form.draft.planner, forward),
+                    Field::PlannerProvider => {
+                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.planner, forward);
+                    }
+                    Field::PlannerModel => cycle_role_model(&planner_models, &mut form.draft.planner, forward),
                     Field::PlannerEffort => cycle_effort(&mut form.draft.planner.thinking_effort, forward),
-                    Field::ExecutorProvider => cycle_role_provider(&self.providers, &mut form.draft.executor, forward),
+                    Field::ExecutorProvider => {
+                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.executor, forward);
+                    }
+                    Field::ExecutorModel => cycle_role_model(&executor_models, &mut form.draft.executor, forward),
                     Field::ExecutorEffort => cycle_effort(&mut form.draft.executor.thinking_effort, forward),
                     Field::DefaultMode => {
                         form.draft.default_mode = if form.draft.default_mode == "inline" {
@@ -346,19 +465,49 @@ impl OrchestratorView {
                     if self.providers.is_empty() {
                         form.typing = Some(crate::Composer::from(form.draft.planner.provider.as_str()));
                     } else {
-                        cycle_role_provider(&self.providers, &mut form.draft.planner, true);
+                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.planner, true);
                     }
                 }
-                Field::PlannerModel => form.typing = Some(crate::Composer::from(form.draft.planner.model.as_str())),
+                Field::PlannerModel => {
+                    if planner_models.len() > 1 {
+                        let sel = planner_models
+                            .iter()
+                            .position(|m| m.eq_ignore_ascii_case(&form.draft.planner.model))
+                            .unwrap_or(0);
+                        form.picker = Some(ModelPicker {
+                            field: Field::PlannerModel,
+                            provider: form.draft.planner.provider.clone(),
+                            filter: crate::Composer::new(),
+                            selected: sel,
+                        });
+                    } else {
+                        form.typing = Some(crate::Composer::from(form.draft.planner.model.as_str()));
+                    }
+                }
                 Field::PlannerEffort => cycle_effort(&mut form.draft.planner.thinking_effort, true),
                 Field::ExecutorProvider => {
                     if self.providers.is_empty() {
                         form.typing = Some(crate::Composer::from(form.draft.executor.provider.as_str()));
                     } else {
-                        cycle_role_provider(&self.providers, &mut form.draft.executor, true);
+                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.executor, true);
                     }
                 }
-                Field::ExecutorModel => form.typing = Some(crate::Composer::from(form.draft.executor.model.as_str())),
+                Field::ExecutorModel => {
+                    if executor_models.len() > 1 {
+                        let sel = executor_models
+                            .iter()
+                            .position(|m| m.eq_ignore_ascii_case(&form.draft.executor.model))
+                            .unwrap_or(0);
+                        form.picker = Some(ModelPicker {
+                            field: Field::ExecutorModel,
+                            provider: form.draft.executor.provider.clone(),
+                            filter: crate::Composer::new(),
+                            selected: sel,
+                        });
+                    } else {
+                        form.typing = Some(crate::Composer::from(form.draft.executor.model.as_str()));
+                    }
+                }
                 Field::ExecutorEffort => cycle_effort(&mut form.draft.executor.thinking_effort, true),
                 Field::DefaultMode => {
                     form.draft.default_mode = if form.draft.default_mode == "inline" {
@@ -368,6 +517,73 @@ impl OrchestratorView {
                     };
                 }
             },
+            _ => {}
+        }
+        OrchestratorAction::None
+    }
+
+    fn picker_key(&mut self, code: KeyCode, mods: KeyModifiers) -> OrchestratorAction {
+        let (field, provider, current, query) = {
+            let Some(form) = self.form.as_ref() else { return OrchestratorAction::None };
+            let Some(picker) = form.picker.as_ref() else { return OrchestratorAction::None };
+            let current = match picker.field {
+                Field::PlannerModel => form.draft.planner.model.clone(),
+                Field::ExecutorModel => form.draft.executor.model.clone(),
+                _ => String::new(),
+            };
+            (picker.field, picker.provider.clone(), current, picker.filter.text())
+        };
+        let all = self.models_for(&provider, &current);
+        let filtered = filter_models(&all, &query);
+        let Some(form) = self.form.as_mut() else { return OrchestratorAction::None };
+        let Some(picker) = form.picker.as_mut() else { return OrchestratorAction::None };
+        match code {
+            KeyCode::Esc => {
+                form.picker = None;
+            }
+            KeyCode::Up => {
+                if !filtered.is_empty() {
+                    picker.selected = (picker.selected + filtered.len() - 1) % filtered.len();
+                }
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if !filtered.is_empty() {
+                    picker.selected = (picker.selected + 1) % filtered.len();
+                }
+            }
+            KeyCode::PageUp => {
+                picker.selected = picker.selected.saturating_sub(MODEL_PICKER_WINDOW);
+            }
+            KeyCode::PageDown => {
+                if !filtered.is_empty() {
+                    picker.selected = (picker.selected + MODEL_PICKER_WINDOW).min(filtered.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                let chosen = filtered
+                    .get(picker.selected)
+                    .cloned()
+                    .or_else(|| {
+                        let typed = picker.filter.text();
+                        let trimmed = typed.trim();
+                        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+                    });
+                if let Some(model) = chosen {
+                    match field {
+                        Field::PlannerModel => form.draft.planner.model = model,
+                        Field::ExecutorModel => form.draft.executor.model = model,
+                        _ => {}
+                    }
+                }
+                form.picker = None;
+            }
+            _ if picker.filter.edit_key(code, mods) => {
+                picker.selected = 0;
+            }
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                picker.filter.insert_char(c);
+                picker.selected = 0;
+            }
             _ => {}
         }
         OrchestratorAction::None
@@ -399,7 +615,66 @@ impl OrchestratorView {
         let mut push = |row: String| lines.push((LineKind::System, row));
 
         let hints: Vec<(&str, &str)> = match &self.form {
+            Some(form) if form.picker.is_some() => {
+                let picker = form.picker.as_ref().unwrap();
+                let current_model = match picker.field {
+                    Field::PlannerModel => form.draft.planner.model.as_str(),
+                    Field::ExecutorModel => form.draft.executor.model.as_str(),
+                    _ => "",
+                };
+                let all = self.models_for(&picker.provider, current_model);
+                let query = picker.filter.text();
+                let filtered = filter_models(&all, &query);
+                let role_hdr = field_label(picker.field);
+                let prov_hdr = if picker.provider.trim().is_empty() {
+                    self.active_provider_name.as_str()
+                } else {
+                    picker.provider.as_str()
+                };
+                push(pad_row(&format!("{BRIGHT}{role_hdr}{OFF}  {DIM}{prov_hdr} ({}/{}){OFF}", filtered.len(), all.len())));
+                let filter_view = if query.is_empty() {
+                    format!("{DIM}{}{OFF}", crate::i18n::tr("Type to filter models…"))
+                } else {
+                    format!("{GOLD}{}{OFF}", picker.filter.field_view(inner_w.saturating_sub(6), str::to_string))
+                };
+                push(pad_row(&format!("  {DIM}/{OFF} {filter_view}")));
+                push(pad_row(""));
+                if filtered.is_empty() {
+                    push(pad_row(&format!("  {DIM}{}{OFF}", crate::i18n::tr("No matching models · Enter uses typed ID"))));
+                } else {
+                    let sel = picker.selected.min(filtered.len() - 1);
+                    let start = (sel + 1)
+                        .saturating_sub(MODEL_PICKER_WINDOW)
+                        .min(filtered.len().saturating_sub(MODEL_PICKER_WINDOW));
+                    if start > 0 {
+                        push(pad_row(&format!(
+                            "  {DIM}\u{25b2} {}{OFF}",
+                            crate::i18n::tr_fill("{n} more above", &[("n", &start.to_string())])
+                        )));
+                    }
+                    for (idx, model_id) in filtered.iter().enumerate().skip(start).take(MODEL_PICKER_WINDOW) {
+                        let is_sel = idx == sel;
+                        let is_cur = model_id.eq_ignore_ascii_case(current_model);
+                        let ptr = if is_sel { format!("{GOLD}\u{25b8}{OFF}") } else { " ".to_string() };
+                        let mark = if is_cur { format!("{GOLD}\u{25cf}{OFF}") } else { format!("{DIM}\u{25cb}{OFF}") };
+                        let style = if is_sel { BRIGHT } else { TEXT };
+                        push(pad_row(&format!("{ptr} {mark} {style}{model_id}{OFF}")));
+                    }
+                    if start + MODEL_PICKER_WINDOW < filtered.len() {
+                        push(pad_row(&format!(
+                            "  {DIM}\u{25bc} {}{OFF}",
+                            crate::i18n::tr_fill(
+                                "{n} more below",
+                                &[("n", &(filtered.len() - start - MODEL_PICKER_WINDOW).to_string())],
+                            )
+                        )));
+                    }
+                }
+                vec![("\u{2191}/\u{2193}", "move"), ("Enter", "select"), ("Esc", "cancel")]
+            }
             Some(form) => {
+                let planner_models = self.models_for(&form.draft.planner.provider, &form.draft.planner.model);
+                let executor_models = self.models_for(&form.draft.executor.provider, &form.draft.executor.model);
                 let label_w = FIELDS
                     .iter()
                     .filter(|f| **f != Field::Save)
@@ -414,10 +689,10 @@ impl OrchestratorView {
                         (_, Some(t)) => format!("{GOLD}{}{OFF}", t.field_view(box_w.saturating_sub(label_w + 8), str::to_string)),
                         (Field::Name, None) => form.draft.name.clone(),
                         (Field::PlannerProvider, None) => show_provider(&form.draft.planner.provider, !self.providers.is_empty()),
-                        (Field::PlannerModel, None) => show_model(&form.draft.planner.model),
+                        (Field::PlannerModel, None) => show_model(&form.draft.planner.model, &planner_models),
                         (Field::PlannerEffort, None) => format!("{}  {DIM}\u{2190}/\u{2192}{OFF}", form.draft.planner.thinking_effort),
                         (Field::ExecutorProvider, None) => show_provider(&form.draft.executor.provider, !self.providers.is_empty()),
-                        (Field::ExecutorModel, None) => show_model(&form.draft.executor.model),
+                        (Field::ExecutorModel, None) => show_model(&form.draft.executor.model, &executor_models),
                         (Field::ExecutorEffort, None) => format!("{}  {DIM}\u{2190}/\u{2192}{OFF}", form.draft.executor.thinking_effort),
                         (Field::DefaultMode, None) => format!("{}  {DIM}\u{2190}/\u{2192}{OFF}", form.draft.default_mode),
                         (Field::Save, _) => String::new(),
@@ -440,7 +715,7 @@ impl OrchestratorView {
                 if form.typing.is_some() {
                     vec![("Enter", "keep it"), ("Esc", "cancel")]
                 } else {
-                    vec![("\u{2191}/\u{2193}", "move"), ("Enter", "change"), ("Esc", "back without saving")]
+                    vec![("\u{2191}/\u{2193}", "move"), ("\u{2190}/\u{2192}", "cycle"), ("Enter", "change"), ("Esc", "back without saving")]
                 }
             }
             None => {
@@ -515,7 +790,12 @@ fn next_preset_name(existing: &[OrchestratorPreset]) -> String {
     base
 }
 
-fn cycle_role_provider(providers: &[(String, String)], spec: &mut RoleModelSpec, forward: bool) {
+fn cycle_role_provider(
+    providers: &[(String, String)],
+    models_by_provider: &HashMap<String, Vec<String>>,
+    spec: &mut RoleModelSpec,
+    forward: bool,
+) {
     if providers.is_empty() {
         return;
     }
@@ -525,14 +805,78 @@ fn cycle_role_provider(providers: &[(String, String)], spec: &mut RoleModelSpec,
         .position(|(name, _)| name.eq_ignore_ascii_case(&spec.provider))
         .map(|i| if forward { (i + 1) % n } else { (i + n - 1) % n })
         .unwrap_or(0);
+    let prev_key = spec.provider.trim().to_ascii_lowercase();
     let prev_default = providers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(&spec.provider))
         .map(|(_, model)| model.as_str());
+    let belonged_to_prev = prev_default == Some(spec.model.as_str())
+        || models_by_provider
+            .get(&prev_key)
+            .is_some_and(|list| list.iter().any(|m| m.eq_ignore_ascii_case(&spec.model)));
     spec.provider = providers[idx].0.clone();
-    if spec.model.trim().is_empty() || prev_default == Some(spec.model.as_str()) {
-        spec.model = providers[idx].1.clone();
+    let next_key = spec.provider.trim().to_ascii_lowercase();
+    if spec.model.trim().is_empty() || belonged_to_prev {
+        let next_default = providers[idx].1.clone();
+        spec.model = if !next_default.is_empty() {
+            next_default
+        } else {
+            models_by_provider
+                .get(&next_key)
+                .and_then(|v| v.first().cloned())
+                .unwrap_or_default()
+        };
     }
+}
+
+fn models_for_provider(
+    providers: &[(String, String)],
+    models_by_provider: &HashMap<String, Vec<String>>,
+    active_provider_name: &str,
+    provider: &str,
+    current: &str,
+) -> Vec<String> {
+    let resolved = if provider.trim().is_empty() {
+        active_provider_name
+    } else {
+        provider.trim()
+    };
+    let key = resolved.to_ascii_lowercase();
+    let mut out = models_by_provider.get(&key).cloned().unwrap_or_default();
+    if let Some((_, def_model)) = providers.iter().find(|(n, _)| n.eq_ignore_ascii_case(resolved)) {
+        if !def_model.trim().is_empty() && !out.iter().any(|m| m.eq_ignore_ascii_case(def_model)) {
+            out.push(def_model.clone());
+        }
+    }
+    if !current.trim().is_empty() && !out.iter().any(|m| m.eq_ignore_ascii_case(current.trim())) {
+        out.insert(0, current.trim().to_string());
+    }
+    out
+}
+
+fn cycle_role_model(models: &[String], spec: &mut RoleModelSpec, forward: bool) {
+    if models.is_empty() {
+        return;
+    }
+    let n = models.len();
+    let idx = models
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(&spec.model))
+        .map(|i| if forward { (i + 1) % n } else { (i + n - 1) % n })
+        .unwrap_or(0);
+    spec.model = models[idx].clone();
+}
+
+fn filter_models(models: &[String], query: &str) -> Vec<String> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return models.to_vec();
+    }
+    models
+        .iter()
+        .filter(|m| m.to_ascii_lowercase().contains(&q))
+        .cloned()
+        .collect()
 }
 
 fn cycle_effort(current: &mut String, forward: bool) {
@@ -572,11 +916,21 @@ fn show_provider(provider: &str, can_cycle: bool) -> String {
     }
 }
 
-fn show_model(model: &str) -> String {
-    if model.trim().is_empty() {
+fn show_model(model: &str, models: &[String]) -> String {
+    let base = if model.trim().is_empty() {
         format!("\x1b[38;2;135;130;125m{}\x1b[0m", crate::i18n::tr("provider default model"))
     } else {
         model.to_string()
+    };
+    if models.len() > 1 {
+        let pos = models
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(model))
+            .map(|i| format!(" ({}/{})", i + 1, models.len()))
+            .unwrap_or_else(|| format!(" ({})", models.len()));
+        format!("{base}  \x1b[38;2;135;130;125m\u{2190}/\u{2192}{pos}\x1b[0m")
+    } else {
+        base
     }
 }
 
@@ -650,5 +1004,62 @@ mod tests {
             OrchestratorAction::Save { preset, .. } => assert_eq!(preset.default_mode, "isolated"),
             other => panic!("expected Save, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cycles_and_picks_models_in_orchestrator_form() {
+        let cfg = sample_config();
+        let mut view = OrchestratorView::new(&cfg);
+        view.set_provider_models(
+            "Claude",
+            vec![
+                "claude-opus-4-6".into(),
+                "claude-sonnet-4-6".into(),
+                "claude-haiku-4-5".into(),
+            ],
+        );
+        view.set_provider_models(
+            "Local",
+            vec![
+                "qwen3-coder".into(),
+                "deepseek-v4.1-flash".into(),
+                "gemma-4-27b".into(),
+            ],
+        );
+
+        // Edit "Balanced" preset
+        view.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(view.is_editing());
+
+        // Move to PlannerModel (row 2) and cycle right -> claude-sonnet-4-6
+        view.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        view.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        view.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(view.form.as_ref().unwrap().draft.planner.model, "claude-sonnet-4-6");
+
+        // Cycle left -> back to claude-opus-4-6
+        view.handle_key(KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(view.form.as_ref().unwrap().draft.planner.model, "claude-opus-4-6");
+
+        // Open scrollable/filterable ModelPicker on Enter, filter for "haiku", press Enter
+        view.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(view.form.as_ref().unwrap().picker.is_some());
+        for c in "haiku".chars() {
+            view.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        view.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(view.form.as_ref().unwrap().picker.is_none());
+        assert_eq!(view.form.as_ref().unwrap().draft.planner.model, "claude-haiku-4-5");
+
+        // Move to ExecutorModel (row 5), open picker, scroll down with Down + wheel, select deepseek-v4.1-flash
+        for _ in 0..3 {
+            view.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        view.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(view.wheel(1));
+        let lines = view.render(80);
+        assert!(lines.iter().any(|(_, l)| l.contains("deepseek-v4.1-flash")));
+        view.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(view.form.as_ref().unwrap().draft.executor.model, "deepseek-v4.1-flash");
     }
 }

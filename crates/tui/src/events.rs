@@ -64,6 +64,19 @@ impl App {
                 }
                 self.renderer.request_reprint();
             }
+            UiEvent::ProviderModelsLoaded { provider, models } => {
+                match self.overlay.as_mut() {
+                    Some(Overlay::Orchestrator(view)) => {
+                        view.set_provider_models(&provider, models);
+                        self.renderer.request_reprint();
+                    }
+                    Some(Overlay::Subagents(view)) => {
+                        view.set_provider_models(&provider, models);
+                        self.renderer.request_reprint();
+                    }
+                    _ => {}
+                }
+            }
             UiEvent::ProviderReady { url, discovery } => self.provider_ready(cx, &url, discovery),
             // From a server the client has since left (a provider switch after
             // startup's first look), or overtaken by a switch under way.
@@ -287,17 +300,17 @@ impl App {
             self.last_term_size = current_term_size;
         }
         // Rebuilt only on ticks where the card actually looks different.
-        let reveal_rows = welcome_reveal_rows(cx.started_at);
+        let reveal = welcome_reveal_progress(cx.started_at);
         let mood_changed = cx.mascot_mood != self.last_mascot_mood;
         self.last_mascot_mood = cx.mascot_mood;
         if !self.running
             && !self.chat.has_user_message()
             && (term_resized
                 || mood_changed
-                || reveal_rows.is_some()
+                || reveal.is_some()
                 || flashagent_tui::mascot_needs_repaint(self.tick_n))
         {
-            self.animate_welcome(cx.source, cx.mascot_mood, Some(current_term_size.0 as usize), reveal_rows);
+            self.animate_welcome(cx.source, cx.mascot_mood, Some(current_term_size.0 as usize), reveal);
         }
         if term_resized {
             self.renderer.request_reprint();
@@ -622,7 +635,7 @@ impl App {
             let label = if model.trim().is_empty() {
                 format!("{role_title} ({eff})")
             } else {
-                format!("{role_title} \u{b7} {model} ({eff})")
+                format!("{role_title} \u{b7} {} ({eff})", flashagent_tui::prettify_model_id(model))
             };
             self.chat.push_model_notice(&label);
             self.renderer.request_reprint();
@@ -836,6 +849,7 @@ impl App {
         match button {
             // Swift is the door to Settings, same as Tab on an empty prompt.
             WelcomeButton::Mascot | WelcomeButton::Settings => self.open_settings(cx),
+            WelcomeButton::Orchestrator => self.open_orchestrator_view(cx),
             WelcomeButton::Model | WelcomeButton::ModelKey => self.open_model_menu(cx.source),
             WelcomeButton::Effort => self.open_effort_menu(cx.source),
             WelcomeButton::Palette => self.open_palette(),

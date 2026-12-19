@@ -11,15 +11,34 @@ impl App {
     /// started: the card at the top says what runs now. Before the first
     /// message it is the same card, drawn as usual.
     pub(crate) fn refresh_welcome_state(&mut self, source: &BackendSource, mood: MascotMood) {
-        let card = self.welcome_lines(source, mood, None);
+        let card = self.welcome_lines(source, mood, None, 1.0);
         self.chat.update_welcome_card_state(card);
     }
 
     /// The card as it stands now: model, provider, level and the rest.
-    fn welcome_lines(&self, source: &BackendSource, mood: MascotMood, width: Option<usize>) -> flashagent_tui::WelcomeRender {
+    fn welcome_lines(
+        &self,
+        source: &BackendSource,
+        mood: MascotMood,
+        width: Option<usize>,
+        reveal: f32,
+    ) -> flashagent_tui::WelcomeRender {
         let (w, h) = crossterm::terminal::size().unwrap_or((100, 24));
         let th_sum = thinking_summary_str(source, &self.current_effort);
         let model_display = self.model_display(source, &self.current_model);
+        let orch_label = self.config.active_orchestrator_preset().map(|p| {
+            let pm = if p.planner.model.trim().is_empty() {
+                p.planner.provider.as_str()
+            } else {
+                p.planner.model.as_str()
+            };
+            let em = if p.executor.model.trim().is_empty() {
+                p.executor.provider.as_str()
+            } else {
+                p.executor.model.as_str()
+            };
+            format!("{} \u{00b7} {} \u{2192} {}", p.name, flashagent_tui::prettify_model_id(pm), flashagent_tui::prettify_model_id(em))
+        });
         welcome_card(&WelcomeCard {
             model: &model_display,
             provider: Some(&self.config.active_profile().name),
@@ -32,51 +51,37 @@ impl App {
             tick: self.tick_n,
             show_mascot: self.config.show_mascot,
             mood,
+            orchestrator: orch_label.as_deref(),
+            reveal,
         })
     }
 
-    /// `width` overrides the terminal's; `reveal_rows` draws only that many rows
-    /// for the start-up reveal.
+    /// `width` overrides the terminal's; `reveal_progress` drives the start-up
+    /// pixel-dissolve assembly and shimmer sweep (`0.0..=1.0`).
     pub(crate) fn animate_welcome(
         &mut self,
         source: &BackendSource,
         mood: MascotMood,
         width: Option<usize>,
-        reveal_rows: Option<usize>,
+        reveal_progress: Option<f32>,
     ) {
         if self.chat.has_user_message() {
             return;
         }
-        let card = self.welcome_lines(source, mood, width);
-        let lines = match reveal_rows {
-            Some(rows) => revealed(card.lines, rows),
-            None => card.lines,
-        };
+        let card = self.welcome_lines(source, mood, width, reveal_progress.unwrap_or(1.0));
         // Only the rows that changed are drawn; nothing to ask for.
-        self.chat.update_welcome_card(flashagent_tui::WelcomeRender { lines, zones: card.zones });
+        self.chat.update_welcome_card(card);
     }
 }
 
-/// The first `rows` rows drawn, the rest held blank: the card is at its full
-/// height from the first frame, so the composer under it does not step down
-/// the screen while it appears.
-pub(crate) fn revealed(card: Vec<RenderLine>, rows: usize) -> Vec<RenderLine> {
-    card.into_iter()
-        .enumerate()
-        // A space, not nothing: an empty line wraps to no row at all.
-        .map(|(i, (kind, text))| (kind, if i < rows.max(1) { text } else { " ".to_string() }))
-        .collect()
-}
-
-/// `None` once the card is whole.
-pub(crate) fn welcome_reveal_rows(started_at: std::time::Instant) -> Option<usize> {
+/// Smooth eased start-up assembly progress (`0.0..=1.0`). `None` once settled.
+pub(crate) fn welcome_reveal_progress(started_at: std::time::Instant) -> Option<f32> {
     if !flashagent_tui::anim::enabled() {
         return None;
     }
-    const ROW_MS: u128 = 35;
-    const ROWS: u128 = 15;
-    let elapsed = started_at.elapsed().as_millis();
-    (elapsed < ROW_MS * ROWS).then(|| (elapsed / ROW_MS) as usize + 1)
+    const DURATION_MS: f32 = 850.0;
+    let elapsed = started_at.elapsed().as_millis() as f32;
+    (elapsed < DURATION_MS).then(|| flashagent_tui::anim::ease_out(elapsed / DURATION_MS))
 }
 
 /// Wrapped, never clipped; long whitespace runs are made visible so padding

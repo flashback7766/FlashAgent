@@ -1,0 +1,8 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+*.iml
+!src/main/kotlin/dev/flashagent/
+!src/test/kotlin/dev/flashagent/
+native/target/

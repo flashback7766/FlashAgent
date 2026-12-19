@@ -272,9 +272,49 @@ jobs:
           path: dist/*
           retention-days: 3
 
+  build-android-apk:
+    name: Build Android APK (Kotlin + Compose + Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build preview APK
+        env:
+          FLASHAGENT_VERSION: ${{ github.ref_name }}
+        run: |
+          cd mobile
+          gradle --no-daemon --max-workers=2 assemblePreview
+          mkdir -p ../dist
+          cp build/outputs/apk/preview/FlashAgentMobile-preview.apk "../dist/FlashAgent-${{ github.ref_name }}-android.apk"
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: dist/*.apk
+          retention-days: 3
+
   publish-release:
     name: Publish GitHub Release
-    needs: [test, build-linux, build-linux-arm64, build-android-arm64, build-windows]
+    needs: [test, build-linux, build-linux-arm64, build-android-arm64, build-android-apk, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -338,6 +378,7 @@ jobs:
           - Generic Linux (x86_64): \`flashagent-${VERSION}-linux-x86_64.tar.gz\`
           - Linux ARM64 (static musl — Arch ARM, proot-distro, chroot, SBC): \`flashagent-${VERSION}-linux-aarch64.tar.gz\`
           - Android / Termux ARM64: \`flashagent-${VERSION}-android-aarch64.tar.gz\`
+          - Android APK (FlashAgent Mobile): \`FlashAgent-${VERSION}-android.apk\`
           - Windows: \`flashagent-windows-${VERSION}-x86_64.zip\` (raw \`flashagent-windows-x86_64.exe\` for the updater)
           EOF
 

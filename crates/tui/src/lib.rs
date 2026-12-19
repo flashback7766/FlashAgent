@@ -28,6 +28,7 @@ pub mod sampling;
 pub mod screen;
 pub mod select;
 pub mod settings;
+pub mod session_store;
 pub mod startup;
 pub mod subagents_view;
 pub mod tasks_view;
@@ -117,6 +118,8 @@ pub enum UiEvent {
     ProviderReady { url: String, discovery: Option<ServerDiscovery> },
     /// Settings → "Run Tool Test".
     ToolTestResult(String),
+    /// Discovered model list for a saved provider (used by Orchestrator / Subagent pickers).
+    ProviderModelsLoaded { provider: String, models: Vec<String> },
     ImageCost { model: String, per_pixel: f32, fixed: f32 },
     /// A probe that did not answer. The model is free to be tried again later:
     /// a slot left marked in flight never retried for the whole run.
@@ -596,6 +599,11 @@ fn counts_from_diff(diff: &str) -> (usize, usize) {
 }
 
 impl ChatView {
+    /// Semantic transcript before terminal wrapping, for native frontends.
+    pub fn transcript(&self) -> &[ChatLine] {
+        &self.lines
+    }
+
     /// First still-changing line, or `lines.len()`. Everything before it is
     /// printed to the scrollback once and never touched again.
     pub fn settled_boundary(&self) -> usize {
@@ -934,6 +942,43 @@ impl ChatView {
         self.streaming = None;
         self.streaming_reasoning = None;
         self.lines.push(ChatLine::new(LineKind::System, text.to_string()));
+    }
+
+    /// Searches user prompts, assistant replies, tool outputs, and thoughts for `query`.
+    pub fn find_lines(&self, query: &str, max_hits: usize) -> Vec<(LineKind, String)> {
+        let q_low = query.trim().to_lowercase();
+        if q_low.is_empty() || max_hits == 0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for line in &self.lines {
+            if !matches!(
+                line.kind,
+                LineKind::User | LineKind::Assistant | LineKind::Tool | LineKind::ToolError | LineKind::Reasoning
+            ) {
+                continue;
+            }
+            let plain = strip_ansi(&line.text);
+            if plain.is_empty() {
+                continue;
+            }
+            if let Some(pos) = plain.to_lowercase().find(&q_low) {
+                let chars: Vec<char> = plain.chars().collect();
+                let start_c = plain[..pos].chars().count().saturating_sub(28);
+                let end_c = (start_c + 88).min(chars.len());
+                let snippet: String = chars[start_c..end_c]
+                    .iter()
+                    .map(|c| if *c == '\n' || *c == '\r' { ' ' } else { *c })
+                    .collect();
+                let prefix = if start_c > 0 { "…" } else { "" };
+                let suffix = if end_c < chars.len() { "…" } else { "" };
+                hits.push((line.kind, format!("{prefix}{snippet}{suffix}")));
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+        hits
     }
 
     /// A centred rule that says what the session runs on now. The app writes
@@ -2362,7 +2407,7 @@ mod tests {
         assert!(w120 > w80);
         assert_eq!(w80, 80);
         assert_eq!(w100, 100);
-        assert_eq!(w120, 108);
+        assert_eq!(w120, 120);
 
         let raw = "\x1b[1;38;2;255;0;0mHello World\x1b[0m";
         assert_eq!(visible_width(raw), 11);
@@ -2408,6 +2453,7 @@ mod tests {
                 crate::welcome::WelcomeButton::Help => "/help",
                 crate::welcome::WelcomeButton::Goal => "/goal",
                 crate::welcome::WelcomeButton::Model => "deepseek-v4.1-flash",
+                crate::welcome::WelcomeButton::Orchestrator => "/orchestrator",
                 crate::welcome::WelcomeButton::Mascot => continue,
             };
             let zone: String = line.chars().skip(*from).take(to - from).collect();
@@ -3743,11 +3789,10 @@ hm".into()));
         assert!(open[2].contains("255;255;255"), "open eyes are white: {}", open[2]);
         assert!(!blink[2].contains("255;255;255"), "shut eyes show no white: {}", blink[2]);
 
-        // The body is still: only the blink moves. An idle screen that
-        // breathes forever never looks finished.
+        // The crown highlight breathes smoothly across the cycle while keeping width stable.
         let still = mascot_swift_lines_mood(0, MascotMood::Happy);
         let later = mascot_swift_lines_mood(18, MascotMood::Happy);
-        assert_eq!(still[0], later[0], "the body must not breathe");
+        assert_ne!(still[0], later[0], "the crown highlight breathes");
         assert_eq!(visible_width(&still[0]), visible_width(&later[0]));
     }
 
@@ -3764,10 +3809,10 @@ hm".into()));
 
     #[test]
     fn mascot_repaints_only_when_it_changed() {
-        // At 12.5 ticks a second, rebuilding every tick would repaint for nothing.
+        // Blinks + smooth crown breathing pulse stay well below redrawing every tick.
         let repaints = (0..100).filter(|t| mascot_needs_repaint(*t)).count();
-        assert!(repaints >= 2, "the mascot must blink: {repaints}");
-        assert!(repaints <= 8, "too many card rebuilds for a still body: {repaints}");
+        assert!(repaints >= 2, "the mascot must blink and breathe: {repaints}");
+        assert!(repaints <= 35, "too many card rebuilds: {repaints}");
         assert!(mascot_needs_repaint(46), "the blink must trigger a repaint");
     }
     #[test]

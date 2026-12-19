@@ -349,11 +349,11 @@ impl App {
             }
             SettingsAction::OpenOrchestrator => {
                 self.keep_settings(cx, &settings.config, shown_mode, shown_effort);
-                self.open_orchestrator_view();
+                self.open_orchestrator_view(cx);
             }
             SettingsAction::OpenSubagents => {
                 self.keep_settings(cx, &settings.config, shown_mode, shown_effort);
-                self.open_subagents_view();
+                self.open_subagents_view(cx);
             }
             SettingsAction::RunToolTest => {
                 settings.tool_test_status = Some(format!("Probing {}…", self.current_model));

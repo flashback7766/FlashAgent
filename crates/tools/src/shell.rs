@@ -238,6 +238,60 @@ fn cmd_exe(cmd: &str) -> tokio::process::Command {
     c
 }
 
+#[cfg(not(windows))]
+fn sandbox_command(cmd: &str, cwd: &std::path::Path) -> Option<tokio::process::Command> {
+    let proot = std::env::var_os("FLASHAGENT_SANDBOX_PROOT")?;
+    let rootfs = std::env::var_os("FLASHAGENT_SANDBOX_ROOTFS")?;
+    let libdir = std::env::var_os("FLASHAGENT_SANDBOX_LIBDIR")?;
+    if !std::path::Path::new(&proot).is_file() || !std::path::Path::new(&rootfs).is_dir() {
+        return None;
+    }
+    let mut c = tokio::process::Command::new(&proot);
+    c.env("LD_LIBRARY_PATH", &libdir);
+    c.env("PROOT_LOADER", std::path::Path::new(&libdir).join("libproot_loader.so"));
+    let tmp_dir = std::env::var_os("FLASHAGENT_SANDBOX_TMP");
+    if let Some(ref tmp) = tmp_dir {
+        c.env("PROOT_TMP_DIR", tmp);
+    }
+    c.env("PROOT_NO_SECCOMP", "1");
+    c.env("HOME", "/root");
+    c.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    c.env("TERM", "xterm-256color");
+    c.env("LANG", "C.UTF-8");
+    c.env("DEBIAN_FRONTEND", "noninteractive");
+    c.arg("-0")
+        .arg("--link2symlink")
+        .arg("-r")
+        .arg(&rootfs)
+        .arg("-b")
+        .arg("/dev")
+        .arg("-b")
+        .arg("/dev/urandom:/dev/random")
+        .arg("-b")
+        .arg("/proc")
+        .arg("-b")
+        .arg("/sys");
+    if let Some(ref tmp) = tmp_dir {
+        let mut shm = std::ffi::OsString::from(tmp);
+        shm.push(":/dev/shm");
+        c.arg("-b").arg(shm);
+    }
+    if std::path::Path::new("/storage/emulated/0").is_dir() {
+        c.arg("-b").arg("/storage/emulated/0:/sdcard");
+    }
+    if !cwd.as_os_str().is_empty() {
+        let mut bind = std::ffi::OsString::from(cwd.as_os_str());
+        bind.push(":/workspace");
+        c.arg("-b").arg(bind).arg("-w").arg("/workspace");
+    } else {
+        c.arg("-w").arg("/root");
+    }
+    // Unset Android host LD_LIBRARY_PATH inside guest so Bionic libs never pollute glibc/musl tools.
+    let clean_cmd = format!("unset LD_LIBRARY_PATH; {cmd}");
+    c.args(["/bin/sh", "-c", &clean_cmd]);
+    Some(c)
+}
+
 /// Everything runs here, not in the cwd of whoever started the process: a
 /// session resumed from elsewhere, a wrapper script or the installer would
 /// otherwise put the model's commands in the wrong directory. Empty means
@@ -259,11 +313,11 @@ fn shell_command(cmd: &str, cwd: &std::path::Path) -> tokio::process::Command {
         None => cmd_exe(cmd),
     };
     #[cfg(not(windows))]
-    let mut c = {
+    let mut c = sandbox_command(cmd, cwd).unwrap_or_else(|| {
         let mut c = tokio::process::Command::new("sh");
         c.arg("-c").arg(cmd);
         c
-    };
+    });
     c.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     if !cwd.as_os_str().is_empty() {
         c.current_dir(cwd);

@@ -293,25 +293,6 @@ struct BackendStartup {
     pending_discovery: Option<tokio::task::JoinHandle<Option<flashagent_llm::ServerDiscovery>>>,
 }
 
-fn display_cwd(cwd: &std::path::Path) -> String {
-    let home_str = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
-    if !home_str.is_empty() {
-        // Both sides are read resolved: macOS hands out /var/folders/… as a
-        // home while the process cwd answers as /private/var/folders/…, and a
-        // prefix match on the written names never fires, so a home under a
-        // symlinked path showed its full spelling instead of ~.
-        let home = std::path::Path::new(&home_str);
-        let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-        cwd.strip_prefix(&home).map(|rel| {
-            let s = rel.to_string_lossy();
-            if s.is_empty() { "~".to_string() } else { format!("~/{}", s.trim_start_matches('/')) }
-        }).unwrap_or_else(|_| cwd.display().to_string())
-    } else {
-        cwd.display().to_string()
-    }
-}
-
 /// The directory the app starts in. A directory that was deleted while the
 /// terminal sat in it is not a reason to die: the home folder is, and the
 /// trust screen still asks about it.
@@ -2416,7 +2397,7 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     // reveal stops once the transcript has a user message.
     flashagent_tui::anim::set_enabled(app.config.animations);
     let reveal = resume_session_id.is_none() && app.config.animations;
-    app.animate_welcome(&w.source, MascotMood::Checking, None, reveal.then_some(1));
+    app.animate_welcome(&w.source, MascotMood::Checking, None, reveal.then_some(0.05));
     if let Some(verdict) = ctx.first_run_verdict {
         app.chat.push_system(&verdict);
     }
@@ -2570,10 +2551,10 @@ async fn event_loop(app: &mut App, w: &Wiring, mut inbox: Inbox, session_id: &mu
             Some(ev) = inbox.events.recv() => ev,
             // While something moves, frames come every 16 ms instead of the idle tick.
             _ = tokio::time::sleep(std::time::Duration::from_millis(16)),
-                if app.animating() || (welcome_reveal_rows(w.started_at).is_some() && !app.chat.has_user_message()) =>
+                if app.animating() || (welcome_reveal_progress(w.started_at).is_some() && !app.chat.has_user_message()) =>
             {
-                if let Some(rows) = welcome_reveal_rows(w.started_at).filter(|_| !app.running) {
-                    app.animate_welcome(&w.source, mascot_mood, None, Some(rows));
+                if let Some(progress) = welcome_reveal_progress(w.started_at).filter(|_| !app.running) {
+                    app.animate_welcome(&w.source, mascot_mood, None, Some(progress));
                 }
                 continue;
             }
@@ -2741,50 +2722,7 @@ fn update_context_usage(
     usage.tool_output_tokens = tool_out.max(chat_tools);
 }
 
-fn build_turn_options(
-    app_config: &flashagent_core::AppConfig,
-    effort: &str,
-) -> flashagent_llm::TurnOptions {
-    let mut opts = flashagent_llm::TurnOptions {
-        temperature: Some(app_config.temperature),
-        top_p: app_config.top_p,
-        top_k: app_config.top_k,
-        repeat_penalty: app_config.repeat_penalty,
-        presence_penalty: app_config.presence_penalty,
-        min_p: app_config.min_p,
-        // How much the model may write, and the seed of the sampling. Both
-        // are `None` until the owner sets them, and then the server's own
-        // limits and its own choice stand.
-        max_tokens: app_config.max_tokens,
-        seed: app_config.seed,
-        ..Default::default()
-    };
-    if effort == "auto" || effort.is_empty() {
-        opts.thinking = flashagent_llm::ThinkingEffort::Auto;
-        opts.custom_effort = None;
-    } else if matches!(effort.to_ascii_lowercase().as_str(), "tgbot-auto" | "tgbot_auto") {
-        opts.thinking = flashagent_llm::ThinkingEffort::TgbotAuto;
-        opts.custom_effort = None;
-    } else if effort == "default" {
-        // The server's advertised default preset.
-        opts.thinking = flashagent_llm::ThinkingEffort::Default;
-        opts.custom_effort = None;
-    } else {
-        opts.custom_effort = Some(effort.to_string());
-        match effort.to_lowercase().as_str() {
-            "off" => opts.thinking = flashagent_llm::ThinkingEffort::Off,
-            "low" => opts.thinking = flashagent_llm::ThinkingEffort::Low,
-            "medium" => opts.thinking = flashagent_llm::ThinkingEffort::Medium,
-            "high" => opts.thinking = flashagent_llm::ThinkingEffort::High,
-            // A level this build never heard of. `custom_effort` is what the
-            // request carries, so the typed intent must not contradict it:
-            // leaving it `Auto` would let any path reading `thinking` alone
-            // quietly override the user's level.
-            _ => opts.thinking = flashagent_llm::ThinkingEffort::Default,
-        }
-    }
-    opts
-}
+use flashagent_core::config::build_turn_options;
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_turn(
@@ -2865,7 +2803,8 @@ fn spawn_orchestrator_turn(
 ) -> tokio::task::JoinHandle<()> {
     cancel.store(false, Ordering::Relaxed);
     tokio::spawn(async move {
-        let runner = flashagent_core::OrchestratorRunner::new(orch_cfg);
+        let runner = flashagent_core::OrchestratorRunner::new(orch_cfg)
+            .with_planner_delegate_only(true);
         let tools: Arc<dyn flashagent_core::ToolExec> = Arc::new(StaticPermToolExec(perm));
         let tx_ev = tx.clone();
         let events: Arc<dyn Fn(LoopEvent) + Send + Sync> = Arc::new(move |event| {
@@ -2996,7 +2935,8 @@ async fn run_headless_prompt(
             max_output_tokens: None,
             time_budget: None,
         };
-        let runner = flashagent_core::OrchestratorRunner::new(orch_cfg);
+        let runner = flashagent_core::OrchestratorRunner::new(orch_cfg)
+            .with_planner_delegate_only(true);
         let tools: Arc<dyn flashagent_core::ToolExec> = Arc::new(StaticPermToolExec(perm));
         let events: Arc<dyn Fn(LoopEvent) + Send + Sync> = Arc::new(|event| match event {
             LoopEvent::TurnDelta(delta) => {
@@ -4418,11 +4358,18 @@ mod tests {
             ..Default::default()
         });
         assert!(card.lines.len() > 1);
-        // A resumed session passes no reveal rows and gets the card as it is.
-        let opening = revealed(card.lines.clone(), 1);
-        assert_eq!(opening.len(), card.lines.len(), "the card holds its height while it appears");
-        assert_eq!(opening[0], card.lines[0], "a fresh start animates it in from the top");
-        assert!(opening[1..].iter().all(|(_, text)| text.trim().is_empty()));
+        // A resumed session gets the full card (`reveal: 1.0`), while a fresh
+        // start assembles the mascot radially at the exact same height.
+        let opening = flashagent_tui::welcome_card(&flashagent_tui::WelcomeCard {
+            model: "m",
+            cwd: "/tmp",
+            width: 100,
+            height: 30,
+            reveal: 0.05,
+            ..Default::default()
+        });
+        assert_eq!(opening.lines.len(), card.lines.len(), "the card holds its height while assembling");
+        assert_ne!(opening.lines, card.lines, "a fresh start animates the mascot and shimmer in");
     }
 
     #[test]

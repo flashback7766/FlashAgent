@@ -194,6 +194,15 @@ impl McpManager {
         Ok(client)
     }
 
+    pub async fn stop_server(&self, name: &str) {
+        let gate = self.start_gate(name);
+        let _guard = gate.lock().await;
+        let client = self.clients.write().remove(name);
+        if let Some(client) = client {
+            client.kill().await;
+        }
+    }
+
     pub async fn reload(&self) -> Result<(), String> {
         let running = std::mem::take(&mut *self.clients.write());
         for c in running.into_values() {
@@ -331,6 +340,18 @@ impl McpManager {
             Err(e) => return Err(ToolError::Other(format!("Failed to connect to MCP server '{server_name}': {e}"))),
         };
 
+        self.call_connected(client, qualified_tool, args_json, server_name, tool_name).await
+    }
+
+    /// A mobile approval is valid only for an already running server.
+    pub async fn call_active(&self, qualified_tool: &str, args_json: &str) -> Result<String, ToolError> {
+        let (server_name, tool_name) = self.resolve_tool_name(qualified_tool).map_err(ToolError::Other)?;
+        let client = self.clients.read().get(&server_name).cloned()
+            .ok_or_else(|| ToolError::Other("MCP server stopped".into()))?;
+        self.call_connected(client, qualified_tool, args_json, server_name, tool_name).await
+    }
+
+    async fn call_connected(&self, client: Arc<McpClient>, qualified_tool: &str, args_json: &str, server_name: String, tool_name: String) -> Result<String, ToolError> {
         // Starting can discover a second owner of a formerly unique name.
         self.resolve_tool_name(qualified_tool).map_err(ToolError::Other)?;
 

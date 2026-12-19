@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/native"
+ndk=${ANDROID_NDK_HOME:-${ANDROID_HOME:?Set ANDROID_HOME}/ndk/27.0.12077973}
+bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
+    target=${pair%:*}
+    abi=${pair#*:}
+    name=${target//-/_}
+    export "CC_$name=$bin/${target}28-clang" "AR_$name=$bin/llvm-ar" "CARGO_TARGET_${name^^}_LINKER=$bin/${target}28-clang"
+    args=()
+    if ! test -d "$(rustc --print target-libdir --target "$target")"; then
+        # Distribution Rust with rust-src and no rustup target installed.
+        args=(-Z build-std=std,panic_abort)
+    fi
+    RUSTC_BOOTSTRAP=1 cargo build --locked -j 4 "${args[@]}" --target "$target" --lib --profile phone
+    dest="../build/native/$abi"
+    mkdir -p "$dest"
+    cp "target/$target/phone/libflashagent_mobile.so" "$dest/"
+done

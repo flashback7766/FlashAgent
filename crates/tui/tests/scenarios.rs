@@ -4429,8 +4429,8 @@ fn the_welcome_card_s_own_buttons_do_what_they_say() {
     // greeting is waited for before its place on screen means anything.
     // The mascot is the card's settings button; it sits under the cwd title.
     term.wait_for("~/work", WAIT);
-    let (row, _) = term.find_on_screen("~/work").expect("the card names the project");
-    term.click(row + 2, 3);
+    let (row, col) = term.find_on_screen("~/work").expect("the card names the project");
+    term.click(row + 2, col);
     term.wait_for("[1 General]", WAIT);
     term.send("\x1b");
     term.wait_for("Ask FlashAgent", WAIT);

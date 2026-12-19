@@ -62,11 +62,19 @@ pub struct OrchestratorConfig {
 /// Runs a dual-model Planner <-> Executor loop over shared workspace tools.
 pub struct OrchestratorRunner {
     config: OrchestratorConfig,
+    planner_delegate_only: bool,
 }
 
 impl OrchestratorRunner {
     pub fn new(config: OrchestratorConfig) -> Self {
-        Self { config }
+        Self { config, planner_delegate_only: false }
+    }
+
+    /// Restricts Planner's toolset to `delegate_execution` (plus optional web lookup),
+    /// ensuring all hands-on file, git, shell, and debugging work goes straight to Executor.
+    pub fn with_planner_delegate_only(mut self, enabled: bool) -> Self {
+        self.planner_delegate_only = enabled;
+        self
     }
 
     pub async fn run(
@@ -158,6 +166,7 @@ impl OrchestratorRunner {
             config: self.config.clone(),
             inner: tools,
             planner_history: history.clone(),
+            planner_delegate_only: self.planner_delegate_only,
             active_role,
             outer_cancel: cancel.clone(),
             planner_cancel: planner_cancel.clone(),
@@ -255,6 +264,7 @@ struct PlannerToolExec {
     config: OrchestratorConfig,
     inner: Arc<dyn ToolExec>,
     planner_history: SharedHistory,
+    planner_delegate_only: bool,
     active_role: Arc<AtomicU8>,
     outer_cancel: Arc<AtomicBool>,
     planner_cancel: Arc<AtomicBool>,
@@ -268,18 +278,36 @@ struct PlannerToolExec {
 #[async_trait]
 impl ToolExec for PlannerToolExec {
     fn specs(&self) -> Vec<ToolSpec> {
-        let mut specs: Vec<ToolSpec> = self
-            .inner
-            .specs()
-            .into_iter()
-            .filter(|s| s.name != DELEGATE_EXECUTION_TOOL && s.name != ESCALATE_TO_PLANNER_TOOL)
-            .collect();
+        let mut specs = Vec::new();
         specs.push(delegate_execution_spec());
+        for s in self.inner.specs() {
+            if s.name == DELEGATE_EXECUTION_TOOL || s.name == ESCALATE_TO_PLANNER_TOOL {
+                continue;
+            }
+            if self.planner_delegate_only
+                && !matches!(s.name.as_str(), "web_search" | "web_fetch")
+            {
+                continue;
+            }
+            specs.push(s);
+        }
         specs
     }
 
     async fn execute(&self, call: &ToolCall) -> ToolOutput {
         if call.name != DELEGATE_EXECUTION_TOOL {
+            if self.planner_delegate_only
+                && !matches!(call.name.as_str(), "web_search" | "web_fetch")
+            {
+                return ToolOutput {
+                    content: format!(
+                        "Planner cannot call `{}` directly. Delegate all file, shell, git, and workspace actions to Executor via `delegate_execution`.",
+                        call.name
+                    ),
+                    is_error: true,
+                    images: Vec::new(),
+                };
+            }
             return self.inner.execute(call).await;
         }
         self.run_delegation(call).await
@@ -582,13 +610,22 @@ impl PlannerToolExec {
                     emit_role_switch(&self.events, "planner", &self.config.planner);
                     let partial = last_assistant_text(&err_hist);
                     let mut report = format!(
-                        "[Executor LLM failed and handed back to Planner]\n\
-                         Provider: {}\nModel: {}\nError: {source}",
+                        "[Executor LLM failed and handed back to Planner for recovery]\n\
+                         Provider: {}\nModel: {}\nMode: {effective_mode}\nError: {source}",
                         self.config.executor.provider, self.config.executor.model
                     );
+                    if !watch_state.actions_summary.is_empty() {
+                        report.push_str("\nActions already completed before failure:\n");
+                        for item in &watch_state.actions_summary {
+                            report.push_str(&format!("- {item}\n"));
+                        }
+                    }
                     if !partial.trim().is_empty() {
                         report.push_str(&format!("\nPartial output before failure:\n{}", partial.trim()));
                     }
+                    report.push_str(
+                        "\nInspect what was already completed and either re-delegate only the remaining work or finish cleanly.",
+                    );
                     ToolOutput {
                         content: report,
                         is_error: true,
@@ -726,7 +763,9 @@ impl ToolExec for ExecutorToolExec {
 fn delegate_execution_spec() -> ToolSpec {
     ToolSpec {
         name: DELEGATE_EXECUTION_TOOL.to_string(),
-        description: "Delegate multi-step implementation, cross-file edits, or build/test loops to the Executor model. \
+        description: "Primary tool for ALL hands-on work: reading or searching files, editing code, git operations, \
+                      running shell or Android commands, installing packages, builds, tests, and debugging. \
+                      Call this immediately on step 1 whenever the task touches the workspace or system. \
                       Use `mode: \"isolated\"` (default) for a focused fresh context, or `\"inline\"` when Executor needs \
                       the current conversation history (auto-switches to `isolated` if >75% of Executor window)."
             .to_string(),
@@ -1496,5 +1535,59 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| matches!(e, LoopEvent::SteeringInjected(s) if s == "Actually switch to PostgreSQL")));
+    }
+
+    #[tokio::test]
+    async fn planner_delegate_only_blocks_direct_workspace_tools_and_delegates() {
+        let planner = ScriptedLlm::new(
+            "claude-opus",
+            vec![
+                // Simulate a model hallucinating a direct workspace tool call from memory.
+                tool_turn("p1", "edit", serde_json::json!({"path": "a.rs"})),
+                tool_turn("p2", DELEGATE_EXECUTION_TOOL, serde_json::json!({"brief": "Edit a.rs"})),
+                text_turn("Done via Executor."),
+            ],
+        );
+        let executor = ScriptedLlm::new(
+            "qwen3-coder",
+            vec![
+                tool_turn("e1", "edit", serde_json::json!({"path": "a.rs"})),
+                text_turn("Edited a.rs successfully."),
+            ],
+        );
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen.clone();
+        let tools: Arc<dyn ToolExec> = Arc::new(MockTools {
+            handler: Box::new(move |call| {
+                seen_clone.lock().unwrap().push(call.name.clone());
+                ToolOutput {
+                    content: "ok".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                }
+            }),
+        });
+        let runner = OrchestratorRunner::new(base_config(planner.clone(), executor.clone()))
+            .with_planner_delegate_only(true);
+        let (hist, done) = runner
+            .run(
+                tools,
+                SharedHistory::new(vec![ChatMessage::user("Edit a.rs")]),
+                Arc::new(AtomicBool::new(false)),
+                None,
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(done, DoneReason::Completed);
+        assert_eq!(executor.calls_count(), 2);
+        // Only Executor's edit call should have reached the underlying workspace tool.
+        assert_eq!(*seen.lock().unwrap(), vec!["edit".to_string()]);
+        let planner_msgs = planner.last_history();
+        assert!(planner_msgs
+            .iter()
+            .any(|m| m.role == Role::Tool && m.content.contains("Planner cannot call `edit` directly")));
+        assert_eq!(hist.snapshot().last().unwrap().content, "Done via Executor.");
     }
 }

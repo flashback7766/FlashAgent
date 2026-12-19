@@ -1,0 +1,7 @@
+<resources>
+    <style name="FlashTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#19191B</item>
+        <item name="android:windowSplashScreenBackground">#19191B</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/launcher_foreground</item>
+    </style>
+</resources>

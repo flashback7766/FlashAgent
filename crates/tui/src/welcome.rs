@@ -33,6 +33,10 @@ pub struct WelcomeCard<'a> {
     pub show_mascot: bool,
     /// Reflects the connection.
     pub mood: MascotMood,
+    /// Optional active orchestrator label, e.g. `"Balanced · opus → deepseek"`.
+    pub orchestrator: Option<&'a str>,
+    /// Start-up assembly animation progress `0.0..=1.0`. `1.0` = fully settled.
+    pub reveal: f32,
 }
 
 impl Default for WelcomeCard<'_> {
@@ -49,10 +53,13 @@ impl Default for WelcomeCard<'_> {
             tick: 0,
             show_mascot: true,
             mood: MascotMood::Checking,
+            orchestrator: None,
+            reveal: 1.0,
         }
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn pad_cell(s: &str, width: usize) -> String {
     let vis = visible_width(s);
     if vis >= width {
@@ -75,12 +82,16 @@ pub(crate) fn center_cell(s: &str, width: usize) -> String {
 }
 
 pub(crate) const M3_PRI_B: &str = "\x1b[1;38;2;232;227;218m";
+#[allow(dead_code)]
 pub(crate) const M3_PRI: &str = "\x1b[38;2;160;155;145m";
+#[allow(dead_code)]
 pub(crate) const M3_LGT: &str = "\x1b[38;2;160;155;145m";
+#[allow(dead_code)]
 pub(crate) const M3_LGT_B: &str = "\x1b[1;38;2;160;155;145m";
 pub(crate) const M3_ICE: &str = "\x1b[38;2;160;155;145m";
 pub(crate) const M3_BRD: &str = "\x1b[38;2;95;90;85m";
 pub(crate) const M3_MUT: &str = "\x1b[38;2;135;130;125m";
+#[allow(dead_code)]
 pub(crate) const M3_TXT: &str = "\x1b[38;2;232;227;218m";
 pub(crate) const M3_TXT_B: &str = "\x1b[1;38;2;232;227;218m";
 pub(crate) const RESET: &str = "\x1b[0m";
@@ -127,15 +138,22 @@ pub(crate) fn mascot_grid(blink: bool, mood: MascotMood) -> [&'static str; 12] {
     ]
 }
 
-/// Triangle wave 0..=5, one cycle per ~3 s at the 80 ms tick.
-pub(crate) fn breath_level(_tick_n: usize) -> u8 {
-    // The mascot is lit, not breathing: an idle screen where something moves
-    // forever is a screen that never looks finished. It still blinks and it
-    // still changes with the server state.
-    3
+/// Triangle wave 0..=5 for a calm living highlight pulse across Swift's crown.
+pub(crate) fn breath_level(tick_n: usize) -> u8 {
+    if !crate::anim::enabled() {
+        return 3;
+    }
+    const PHASE: usize = 48; // ~3.8 s cycle at 80 ms ticks
+    let p = tick_n % PHASE;
+    if p < PHASE / 2 {
+        (p * 6 / (PHASE / 2)).min(5) as u8
+    } else {
+        (((PHASE - 1 - p) * 6) / (PHASE / 2)).min(5) as u8
+    }
 }
 
-/// The card is rebuilt only when this says so, not 12 times a second.
+/// The card is rebuilt only when the eyes blink, the breath shifts, or the
+/// sparkle phase turns — smooth motion without redrawing on every single tick.
 pub fn mascot_needs_repaint(tick_n: usize) -> bool {
     if !crate::anim::enabled() {
         return false;
@@ -172,18 +190,38 @@ pub(crate) fn mascot_color(px: u8, breath: u8, offline: bool) -> Option<(u8, u8,
 /// Blinks every ~4 s, breathes continuously. Every line is exactly 16 columns,
 /// transparent pixels included, so centring keeps rows aligned.
 pub fn mascot_swift_lines_mood(tick_n: usize, mood: MascotMood) -> [String; 6] {
+    mascot_swift_lines_reveal(tick_n, mood, 1.0)
+}
+
+/// As above, with a radial pixel-dissolve assembly progress `reveal` in `0.0..=1.0`.
+pub fn mascot_swift_lines_reveal(tick_n: usize, mood: MascotMood, reveal: f32) -> [String; 6] {
     // Still, eyes open, with motion off.
-    let tick_n = if crate::anim::enabled() { tick_n } else { 0 };
+    let anim_on = crate::anim::enabled();
+    let tick_n = if anim_on { tick_n } else { 0 };
+    let reveal = if anim_on { reveal.clamp(0.0, 1.0) } else { 1.0 };
     let blink = (tick_n % 50 == 46) || (tick_n % 50 == 47);
     let grid = mascot_grid(blink, mood);
     let breath = breath_level(tick_n);
     let offline = mood == MascotMood::Offline;
     let mut out: Vec<String> = Vec::with_capacity(6);
-    for pair in grid.chunks(2) {
+    for (pair_idx, pair) in grid.chunks(2).enumerate() {
         let (top, bottom) = (pair[0].as_bytes(), pair[1].as_bytes());
         let mut line = String::new();
         for x in 0..16 {
-            match (mascot_color(top[x], breath, offline), mascot_color(bottom[x], breath, offline)) {
+            let show_px = |row: usize| -> bool {
+                if reveal >= 0.999 {
+                    return true;
+                }
+                // Deterministic pseudo-random radial threshold so pixels pop in crisply.
+                let dx = (x as f32 - 7.5).abs() / 7.5;
+                let dy = (row as f32 - 5.5).abs() / 5.5;
+                let dist = (dx * 0.55 + dy * 0.45).clamp(0.0, 1.0);
+                let jitter = ((x * 37 + row * 17) % 19) as f32 / 19.0 * 0.35;
+                reveal >= dist * 0.65 + jitter
+            };
+            let top_c = show_px(pair_idx * 2).then(|| mascot_color(top[x], breath, offline)).flatten();
+            let bot_c = show_px(pair_idx * 2 + 1).then(|| mascot_color(bottom[x], breath, offline)).flatten();
+            match (top_c, bot_c) {
                 (None, None) => line.push(' '),
                 (Some((r, g, b)), None) => {
                     line.push_str(&format!("\x1b[38;2;{r};{g};{b}m▀\x1b[0m"));
@@ -201,6 +239,32 @@ pub fn mascot_swift_lines_mood(tick_n: usize, mood: MascotMood) -> [String; 6] {
         out.push(line);
     }
     out.try_into().expect("12 pixel rows make exactly 6 terminal rows")
+}
+
+/// Delicate flanking sparkle dust around Swift during idle/checking states.
+fn decorate_mascot_row(core: &str, row: usize, tick_n: usize, mood: MascotMood, width: usize) -> String {
+    if !crate::anim::enabled() || width < 32 || mood == MascotMood::Offline {
+        return center_cell(core, width);
+    }
+    let b = crate::anim::breathe(tick_n as u64 * 80 + row as u64 * 420, 3200);
+    let gold = crate::anim::Rgb(95, 90, 85).mix(crate::anim::Rgb(225, 175, 95), b);
+    let sky = crate::anim::Rgb(75, 85, 105).mix(crate::anim::Rgb(138, 180, 248), b);
+    let (left, right) = match row {
+        1 => (
+            if b > 0.58 { format!("{}✦{RESET}   ", gold.fg()) } else { format!("{}·{RESET}   ", sky.fg()) },
+            if b < 0.42 { format!("   {}✦{RESET}", sky.fg()) } else { "    ".to_string() },
+        ),
+        2 => (
+            if b < 0.35 { format!("{}·{RESET}     ", sky.fg()) } else { "      ".to_string() },
+            if b > 0.62 { format!("     {}·{RESET}", gold.fg()) } else { "      ".to_string() },
+        ),
+        4 => (
+            if b > 0.48 { format!("{}·{RESET}    ", gold.fg()) } else { "     ".to_string() },
+            if b > 0.55 { format!("    {}✦{RESET}", sky.fg()) } else { format!("    {}·{RESET}", gold.fg()) },
+        ),
+        _ => (String::new(), String::new()),
+    };
+    center_cell(&format!("{left}{core}{right}"), width)
 }
 
 /// Drops whole parts instead of clipping mid-word. Parts are `(plain,
@@ -417,6 +481,7 @@ pub enum WelcomeButton {
     Mascot,
     Model,
     Effort,
+    Orchestrator,
     Goal,
     Palette,
     Context,
@@ -473,6 +538,7 @@ pub fn welcome_card(card: &WelcomeCard<'_>) -> WelcomeRender {
 /// The keys each Quick Commands row offers, in the order they are laid out.
 /// Each is styled the same way wherever it is drawn, so its position in the
 /// finished row is found by looking for the styled token.
+#[allow(dead_code)]
 fn quick_buttons(row: usize) -> &'static [(&'static str, WelcomeButton)] {
     match row {
         0 => &[("/goal <task>", WelcomeButton::Goal)],
@@ -502,24 +568,27 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
         thinking,
         context_window,
         width,
-        height: _,
+        height,
         tick: tick_n,
         show_mascot,
         mood,
+        orchestrator,
+        reveal,
     } = card;
-    let mut lines = Vec::new();
+    let mut lines: Vec<RenderLine> = Vec::new();
 
+    let card_w = width.max(width.min(20));
     let th_str = thinking.unwrap_or("auto");
-    // Nothing is made up while the server has not said.
+    let th_short = th_str.split_once(' ').map(|(first, _)| first).unwrap_or(th_str);
     let model = if model.trim().is_empty() { crate::i18n::tr("none yet (F3)") } else { model };
     let ctx_short = context_window.unwrap_or("");
     let mascot = if show_mascot {
-        mascot_swift_lines_mood(tick_n, mood)
+        mascot_swift_lines_reveal(tick_n, mood, reveal)
     } else {
         [
             "".to_string(),
+            "".to_string(),
             format!("{M3_PRI_B}FlashAgent{RESET}"),
-            format!("{M3_MUT}{}{RESET}", crate::i18n::tr("the coding agent for local models")),
             "".to_string(),
             "".to_string(),
             "".to_string(),
@@ -538,232 +607,148 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
     } else {
         format!("v{cur_ver}")
     };
+    let ver_shown = fit_version(&ver_disp, card_w.saturating_sub(18).max(4));
+
+    // OpenCode-inspired airy start screen: no heavy outer box, generous breathing
+    // room, animated mascot hero, crisp wordmark shimmer, 1-line clickable meta & hints.
+    let generous_top = shape.two_column && height >= 26;
+    if generous_top {
+        lines.push((LineKind::System, String::new()));
+    }
+
+    // Compact cwd label gently above the mascot.
+    let cwd_line = format!("{M3_MUT}{}{RESET}", truncate_middle(&cwd_clean, card_w.saturating_sub(4).max(8)));
+    lines.push((LineKind::System, center_cell(&cwd_line, card_w)));
+
+    // Animated pixel mascot hero (clickable → Settings).
+    if show_mascot && shape.mascot_rows > 0 {
+        let m_rows = shape.mascot_rows.min(6);
+        for (idx, row_art) in mascot.iter().take(m_rows).enumerate() {
+            let row = lines.len();
+            let line = decorate_mascot_row(row_art, idx, tick_n, mood, card_w);
+            lines.push((LineKind::System, line));
+            // Click zone sits squarely over the centered mascot sprite (16..24 cols wide).
+            let sprite_w = 18.min(card_w);
+            let start_col = card_w.saturating_sub(sprite_w) / 2;
+            zones.push((row, start_col, (start_col + sprite_w).min(card_w), WelcomeButton::Mascot));
+        }
+    }
 
     if shape.two_column {
-        let card_w = if width >= 76 {
-            crate::content_width(width).max(76)
-        } else {
-            width
-        };
-        let w1: usize = if card_w >= 76 {
-            ((card_w * 44) / 100).clamp(36, 46)
-        } else {
-            ((card_w * 40) / 100).clamp(24, 32).min(card_w)
-        };
-        let w2: usize = card_w.saturating_sub(w1 + 3);
+        lines.push((LineKind::System, String::new()));
+    }
 
-        let ver_shown = fit_version(&ver_disp, w1.saturating_sub(17));
-        let t_left_vis = format!(">_ FlashAgent {ver_shown}");
-        let d1 = w1.saturating_sub(t_left_vis.chars().count() + 3);
-        let t_left_colored = format!("{M3_PRI_B}>_ FlashAgent{RESET} {M3_LGT}{ver_shown}{RESET}");
-
-        let t_r1_vis = crate::i18n::tr("System & Context");
-        let d2 = w2.saturating_sub(t_r1_vis.chars().count() + 3);
-        let t_r1_colored = format!("{M3_LGT_B}{t_r1_vis}{RESET}");
-
-        let t_r2_vis = crate::i18n::tr("Quick Commands");
-        let d_mid = w2.saturating_sub(t_r2_vis.chars().count() + 3);
-        let t_r2_colored = format!("{M3_LGT_B}{t_r2_vis}{RESET}");
-
-        let top = format!("{M3_BRD}╭─{RESET} {t_left_colored} {M3_BRD}{}┬─{RESET} {t_r1_colored} {M3_BRD}{}╮{RESET}", "─".repeat(d1), "─".repeat(d2));
-        let mid_div = format!("{M3_BRD}├─{RESET} {t_r2_colored} {M3_BRD}{}┤{RESET}", "─".repeat(d_mid));
-        let bot = format!("{M3_BRD}╰{}┴{}╯{RESET}", "─".repeat(w1), "─".repeat(w2));
-
-        let th_short = if let Some((first, _)) = th_str.split_once(' ') {
-            first
-        } else {
-            th_str
-        };
-        // The model and its settings are on the right; the left says where.
-
-        let left_lines = [
-            center_cell(&format!("{M3_TXT_B}{}{RESET}", truncate_middle(&cwd_clean, w1.saturating_sub(2))), w1),
-            "".to_string(),
-            center_cell(&mascot[0], w1),
-            center_cell(&mascot[1], w1),
-            center_cell(&mascot[2], w1),
-            center_cell(&mascot[3], w1),
-            center_cell(&mascot[4], w1),
-            center_cell(&mascot[5], w1),
-            "".to_string(),
-            center_cell(&format!("{M3_MUT}{}{RESET}", crate::i18n::tr("the coding agent for local models")), w1),
-            "".to_string(),
-        ];
-
-        let model_val = truncate_middle(model, w2.saturating_sub(13));
-        // The name first; how to switch only where both fit.
-        let provider_name = provider.unwrap_or_else(|| crate::i18n::tr("not chosen yet"));
-        let provider_hint = if provider_name.chars().count() + 12 <= w2.saturating_sub(13) {
-            format!(" {M3_MUT}(/provider){RESET}")
-        } else {
-            String::new()
-        };
-        let provider_val = truncate_middle(provider_name, w2.saturating_sub(13));
-        let ctx_val = truncate_middle(context_window.unwrap_or_else(|| crate::i18n::tr("not known yet")), w2.saturating_sub(13));
-        let memory_val = match memory_docs {
-            0 => format!("{M3_MUT}{}{RESET}", crate::i18n::tr("no rule files yet")),
-            1 => format!("{M3_TXT}1{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("rule file")),
-            n => format!("{M3_TXT}{n}{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("rule files")),
-        };
-
-        // The labels are a column of their own, so the values line up whatever
-        // the language calls them.
-        let field = |text: &str| format!("{:<11}", crate::i18n::tr(text));
-        let right_top = [
-            format!(" {M3_MUT}{}{RESET} {M3_TXT_B}{model_val}{RESET}", field("Model:")),
-            format!(" {M3_MUT}{}{RESET} {M3_LGT}{provider_val}{RESET}{provider_hint}", field("Provider:")),
-            format!(" {M3_MUT}{}{RESET} {M3_ICE}{ctx_val}{RESET}", field("Context:")),
-            // The mode is on the status line under the prompt.
-            format!(" {M3_MUT}{}{RESET} {M3_LGT}{th_short}{RESET} {M3_MUT}(F4){RESET}", field("Effort:")),
-            format!(" {M3_MUT}{}{RESET} {memory_val}", field("Memory:")),
-        ];
-
-        // A narrow card drops whole hints rather than cutting one mid-word.
-        let key = |k: &str, what: &str| {
-            let what = crate::i18n::tr(what);
-            (format!("{k} {what}"), format!("{M3_ICE}{k}{RESET} {M3_MUT}{what}{RESET}"))
-        };
-        let sep = format!(" {M3_MUT}\u{b7}{RESET} ");
-        let fit = |parts: &[(String, String)]| format!(" {}", fit_parts(parts, &sep, w2.saturating_sub(1)));
-        let right_bot = [
-            format!(" {M3_PRI_B}/goal <task>{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("for autonomy")),
-            fit(&[key("Ctrl+K", "commands"), key("Ctrl+D", "quit")]),
-            fit(&[key("F1", "context"), key("F2", "verbose"), key("F3", "model")]),
-            fit(&[key("F4", "effort"), key("Tab", "settings"), key("Ctrl+V", "paste image")]),
-            fit(&[key("Ctrl+R", "regen"), key("/help", "for more")]),
-        ];
-
-        lines.push((LineKind::System, top));
-        for i in 0..5 {
-            let l = pad_cell(&left_lines[i], w1);
-            let r = pad_cell(&right_top[i], w2);
-            let row = lines.len();
-            lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{l}{M3_BRD}│{RESET}{r}{M3_BRD}│{RESET}")));
-            // The mascot occupies the left column of its rows; the model and
-            // the effort speak for the menus that change them.
-            if (2..5).contains(&i) {
-                zones.push((row, 1, w1 + 1, WelcomeButton::Mascot));
-            }
-            if i == 0 {
-                if let Some((from, to)) = span_of(&r, &format!("{M3_TXT_B}{model_val}{RESET}")) {
-                    zones.push((row, w1 + 2 + from, w1 + 2 + to, WelcomeButton::Model));
-                }
-            }
-            if i == 3 {
-                if let Some((from, to)) = span_of(&r, &format!("{M3_LGT}{th_short}{RESET} {M3_MUT}(F4){RESET}")) {
-                    zones.push((row, w1 + 2 + from, w1 + 2 + to, WelcomeButton::Effort));
-                }
-            }
-        }
-
-        let l5 = pad_cell(&left_lines[5], w1);
-        let mid_row = lines.len();
-        lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{l5}{mid_div}")));
-        zones.push((mid_row, 1, w1 + 1, WelcomeButton::Mascot));
-
-        for i in 6..11 {
-            let l = pad_cell(&left_lines[i], w1);
-            let r = pad_cell(&right_bot[i - 6], w2);
-            let row = lines.len();
-            lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{l}{M3_BRD}│{RESET}{r}{M3_BRD}│{RESET}")));
-            if (6..8).contains(&i) {
-                zones.push((row, 1, w1 + 1, WelcomeButton::Mascot));
-            }
-            for (key, button) in quick_buttons(i - 6) {
-                if let Some((from, to)) = span_of(&r, &styled_key(key)) {
-                    zones.push((row, w1 + 2 + from, w1 + 2 + to, *button));
-                }
-            }
-        }
-        lines.push((LineKind::System, bot));
+    // Wordmark line with smooth golden shimmer on startup / checking.
+    let brand = concat!(">_ ", "FlashAgent");
+    let title_styled = if crate::anim::enabled() && (reveal < 0.999 || mood == MascotMood::Checking) {
+        let base = crate::anim::Rgb(232, 227, 218);
+        let glow = crate::anim::Rgb(225, 175, 95);
+        let t_ms = if reveal < 0.999 { (reveal * 1400.0) as u64 } else { (tick_n as u64) * 80 };
+        format!(
+            "{} {M3_MUT}{ver_shown}{RESET}",
+            crate::anim::shimmer(brand, t_ms, 1800, base, glow)
+        )
     } else {
-        // Narrow or short screens (< 56 cols or < 18 rows).
-        let inner_w = width.saturating_sub(2).min(74);
-        let ver_shown = fit_version(&ver_disp, inner_w.saturating_sub(17));
-        let t_left_vis = format!(">_ FlashAgent {ver_shown}");
-        let d1 = inner_w.saturating_sub(t_left_vis.chars().count() + 3);
-        let t_left_colored = format!("{M3_PRI_B}>_ FlashAgent{RESET} {M3_LGT}{ver_shown}{RESET}");
-        let top = format!("{M3_BRD}╭─{RESET} {t_left_colored} {M3_BRD}{}╮{RESET}", "─".repeat(d1));
-        let bot = format!("{M3_BRD}╰{}╯{RESET}", "─".repeat(inner_w));
+        format!("{M3_PRI_B}{brand}{RESET} {M3_MUT}{ver_shown}{RESET}")
+    };
+    lines.push((LineKind::System, center_cell(&title_styled, card_w)));
 
-        // Whatever no longer fits is dropped whole.
-        let model_meta = truncate_middle(model, inner_w.saturating_sub(4).min(28));
-        let provider_meta = truncate_middle(provider.unwrap_or_default(), 20);
-        let parts: Vec<(String, String)> = [
-            (model_meta.clone(), format!("{M3_PRI}{model_meta}{RESET}")),
-            (provider_meta.clone(), format!("{M3_LGT}{provider_meta}{RESET}")),
-            (th_str.to_string(), format!("{M3_LGT}{th_str}{RESET}")),
-            (ctx_short.to_string(), format!("{M3_ICE}{ctx_short}{RESET}")),
-        ]
-        .into_iter()
-        .filter(|(plain, _)| !plain.is_empty())
-        .collect();
-        let left_meta = fit_parts(
-            &parts,
-            &format!(" {M3_MUT}\u{b7}{RESET} "),
-            inner_w.saturating_sub(2),
-        );
-        let cwd_meta = format!("{M3_MUT}{}{RESET}", crate::i18n::tr("the coding agent for local models"));
+    // Subtle subtitle (kept for identity & continuity above the conversation).
+    let tagline = format!("{M3_MUT}{}{RESET}", crate::i18n::tr("the coding agent for local models"));
+    lines.push((LineKind::System, center_cell(&tagline, card_w)));
 
-        lines.push((LineKind::System, top));
-        lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{}{M3_BRD}│{RESET}", center_cell(&format!("{M3_TXT_B}{}{RESET}", truncate_middle(&cwd_clean, inner_w.saturating_sub(2))), inner_w))));
-
-        // The top of the same sprite; an old hand-drawn "mini" version changed
-        // species when the window got short.
-        if show_mascot {
-            for m in mascot.iter().take(shape.mascot_rows) {
-                let row = lines.len();
-                lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{}{M3_BRD}│{RESET}", center_cell(m, inner_w))));
-                zones.push((row, 1, inner_w + 1, WelcomeButton::Mascot));
+    // Clean 1-line clickable status strip (model · provider · ctx · effort · rules).
+    let show_meta = reveal >= 0.45 || !crate::anim::enabled();
+    if show_meta {
+        let dot = format!(" {M3_BRD}·{RESET} ");
+        let model_shown = truncate_middle(model, (card_w / 2).max(16).min(38));
+        let model_token = format!("{M3_TXT_B}{model_shown}{RESET}");
+        let mut meta_parts: Vec<(String, String)> = Vec::new();
+        if let Some(orch) = orchestrator.filter(|s| !s.trim().is_empty()) {
+            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).max(18).min(40));
+            meta_parts.push((orch_clean.clone(), format!("\x1b[1;38;2;225;175;95m{orch_clean}{RESET}")));
+        } else {
+            meta_parts.push((model_shown.clone(), model_token.clone()));
+            if let Some(prov) = provider.filter(|p| !p.trim().is_empty()) {
+                let p_clean = truncate_middle(prov.trim(), 20);
+                meta_parts.push((p_clean.clone(), format!("{M3_MUT}{p_clean}{RESET}")));
             }
         }
+        if !ctx_short.is_empty() {
+            meta_parts.push((ctx_short.to_string(), format!("{M3_ICE}{ctx_short}{RESET}")));
+        }
+        let effort_plain = format!("{th_short} (F4)");
+        let effort_token = format!("{M3_LGT}{th_short}{RESET} {M3_MUT}(F4){RESET}");
+        meta_parts.push((effort_plain, effort_token.clone()));
+        if memory_docs > 0 && shape.two_column {
+            let mem_plain = if memory_docs == 1 {
+                format!("1 {}", crate::i18n::tr("rule file"))
+            } else {
+                format!("{memory_docs} {}", crate::i18n::tr("rule files"))
+            };
+            meta_parts.push((mem_plain.clone(), format!("{M3_MUT}{mem_plain}{RESET}")));
+        }
+        let meta_joined = fit_parts(&meta_parts, &dot, card_w.saturating_sub(2).max(8));
+        let meta_line = center_cell(&meta_joined, card_w);
+        let meta_row = lines.len();
+        lines.push((LineKind::System, meta_line.clone()));
 
-        lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{}{M3_BRD}│{RESET}", center_cell(&left_meta, inner_w))));
-        lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{}{M3_BRD}│{RESET}", center_cell(&cwd_meta, inner_w))));
-
-        if shape.quick_commands {
-            let q_title = crate::i18n::tr("Quick Commands");
-    let div_cmd = format!("{M3_BRD}├─{RESET} {M3_LGT_B}{q_title}{RESET} {M3_BRD}{}┤{RESET}", "─".repeat(inner_w.saturating_sub(visible_width(q_title) + 3)));
-            lines.push((LineKind::System, div_cmd));
-            let goal_row = lines.len();
-            let goal_cell = pad_cell(&format!(" {M3_PRI_B}/goal <task>{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("for autonomy")), inner_w);
-            lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{goal_cell}{M3_BRD}│{RESET}")));
-            if let Some((from, to)) = span_of(&goal_cell, &styled_key("/goal <task>")) {
-                zones.push((goal_row, 1 + from, 1 + to, WelcomeButton::Goal));
+        if let Some(orch) = orchestrator.filter(|s| !s.trim().is_empty()) {
+            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).max(18).min(40));
+            let orch_token = format!("\x1b[1;38;2;225;175;95m{orch_clean}{RESET}");
+            if let Some((from, to)) = span_of(&meta_line, &orch_token) {
+                zones.push((meta_row, from, to, WelcomeButton::Orchestrator));
             }
-            let hints = fit_parts(
-                &[
-                    (format!("Tab {}", crate::i18n::tr("settings")), format!("{M3_ICE}Tab{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("settings"))),
-                    (format!("Ctrl+K {}", crate::i18n::tr("commands")), format!("{M3_ICE}Ctrl+K{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("commands"))),
-                    (format!("Ctrl+D {}", crate::i18n::tr("quit")), format!("{M3_ICE}Ctrl+D{RESET} {M3_MUT}{}{RESET}", crate::i18n::tr("quit"))),
-                ],
-                &format!(" {M3_MUT}\u{b7}{RESET} "),
-                inner_w.saturating_sub(2),
-            );
+        } else if let Some((from, to)) = span_of(&meta_line, &model_token) {
+            zones.push((meta_row, from, to, WelcomeButton::Model));
+        }
+        if let Some((from, to)) = span_of(&meta_line, &effort_token) {
+            zones.push((meta_row, from, to, WelcomeButton::Effort));
+        }
+    } else {
+        lines.push((LineKind::System, " ".to_string()));
+    }
+
+    // Minimal airy 1-line Quick Actions strip (instead of a heavy 5-row F-key table).
+    if shape.quick_commands {
+        let sep = format!("  {M3_BRD}·{RESET}  ");
+        let show_hints = reveal >= 0.72 || !crate::anim::enabled();
+        if show_hints {
+            let goal_tok = styled_key("/goal");
+            let orch_tok = styled_key("/orchestrator");
+            let cmd_tok = styled_key("Ctrl+K");
+            let tab_tok = styled_key("Tab");
+            let help_tok = styled_key("/help");
+            let hint_parts = vec![
+                ("/goal".to_string(), format!("{goal_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("autonomy"))),
+                ("/orchestrator".to_string(), format!("{orch_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("roles"))),
+                ("Ctrl+K".to_string(), format!("{cmd_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("commands"))),
+                ("Tab".to_string(), format!("{tab_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("settings"))),
+                ("/help".to_string(), help_tok.clone()),
+            ];
+            let hint_plain_pairs: Vec<(String, String)> = hint_parts
+                .iter()
+                .map(|(_, styled)| (strip_ansi(styled), styled.clone()))
+                .collect();
+            let hints_line = center_cell(&fit_parts(&hint_plain_pairs, &sep, card_w.saturating_sub(2).max(8)), card_w);
             let hints_row = lines.len();
-            let hints_cell = pad_cell(&format!(" {hints}"), inner_w);
-            lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{hints_cell}{M3_BRD}│{RESET}")));
-            for (key, button) in [("Tab", WelcomeButton::Settings), ("Ctrl+K", WelcomeButton::Palette)] {
-                if let Some((from, to)) = span_of(&hints_cell, &styled_key(key)) {
-                    zones.push((hints_row, 1 + from, 1 + to, button));
+            lines.push((LineKind::System, " ".to_string()));
+            lines.push((LineKind::System, hints_line.clone()));
+            for (token, btn) in [
+                (&goal_tok, WelcomeButton::Goal),
+                (&orch_tok, WelcomeButton::Orchestrator),
+                (&cmd_tok, WelcomeButton::Palette),
+                (&tab_tok, WelcomeButton::Settings),
+                (&help_tok, WelcomeButton::Help),
+            ] {
+                if let Some((from, to)) = span_of(&hints_line, token) {
+                    zones.push((hints_row + 1, from, to, btn));
                 }
             }
         } else {
-            let line = format!(
-                " {M3_PRI_B}/goal{RESET} {M3_MUT}·{RESET} {M3_ICE}Ctrl+K{RESET} {M3_MUT}{}{RESET} {M3_MUT}·{RESET} {M3_ICE}Ctrl+D{RESET} {M3_MUT}{}{RESET}",
-                crate::i18n::tr("commands"),
-                crate::i18n::tr("quit")
-            );
-            let one_line_row = lines.len();
-            let one_line_cell = pad_cell(&line, inner_w);
-            lines.push((LineKind::System, format!("{M3_BRD}│{RESET}{one_line_cell}{M3_BRD}│{RESET}")));
-            for (key, button) in [("/goal", WelcomeButton::Goal), ("Ctrl+K", WelcomeButton::Palette)] {
-                if let Some((from, to)) = span_of(&one_line_cell, &styled_key(key)) {
-                    zones.push((one_line_row, 1 + from, 1 + to, button));
-                }
-            }
+            lines.push((LineKind::System, " ".to_string()));
+            lines.push((LineKind::System, " ".to_string()));
         }
-        lines.push((LineKind::System, bot));
     }
 
     WelcomeRender { lines, zones }

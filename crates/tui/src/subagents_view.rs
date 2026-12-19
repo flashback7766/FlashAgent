@@ -1,5 +1,7 @@
 //! Modal CRUD view for built-in and custom subagent profiles (Settings -> 9 Subagents).
 
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyModifiers};
 use flashagent_core::subagents::{KNOWN_ROLES, READ_ONLY_TOOLS, RESEARCH_TOOLS};
 use flashagent_core::{AppConfig, RoleModelSpec, SubagentModelTarget, SubagentProfile};
@@ -30,7 +32,14 @@ enum Field {
 }
 
 const LIST_WINDOW: usize = 6;
-const EFFORTS: &[&str] = &["auto", "default", "off", "low", "medium", "high"];
+const MODEL_PICKER_WINDOW: usize = 8;
+const EFFORTS: &[&str] = &["auto", "default", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+struct ModelPicker {
+    provider: String,
+    filter: crate::Composer,
+    selected: usize,
+}
 
 struct Entry {
     profile: SubagentProfile,
@@ -44,11 +53,14 @@ struct Form {
     draft: SubagentProfile,
     row: usize,
     typing: Option<crate::Composer>,
+    picker: Option<ModelPicker>,
 }
 
 pub struct SubagentsView {
     entries: Vec<Entry>,
     providers: Vec<(String, String)>,
+    active_provider_name: String,
+    models_by_provider: HashMap<String, Vec<String>>,
     pub selected: usize,
     form: Option<Form>,
     confirm_delete: bool,
@@ -60,6 +72,8 @@ impl SubagentsView {
         let mut view = Self {
             entries: Vec::new(),
             providers: Vec::new(),
+            active_provider_name: String::new(),
+            models_by_provider: HashMap::new(),
             selected: 0,
             form: None,
             confirm_delete: false,
@@ -69,13 +83,45 @@ impl SubagentsView {
         view
     }
 
+    pub fn set_provider_models(&mut self, provider: &str, models: Vec<String>) {
+        let key = provider.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let mut deduped: Vec<String> = Vec::new();
+        for m in models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        if let Some((_, def_model)) = self.providers.iter().find(|(n, _)| n.eq_ignore_ascii_case(provider)) {
+            if !def_model.trim().is_empty() && !deduped.iter().any(|x| x.eq_ignore_ascii_case(def_model)) {
+                deduped.push(def_model.clone());
+            }
+        }
+        if !deduped.is_empty() {
+            self.models_by_provider.insert(key, deduped);
+        }
+    }
+
     pub fn refresh(&mut self, config: &AppConfig) {
         let selected_name = self.entries.get(self.selected).map(|e| e.profile.name.clone());
+        self.active_provider_name = config.active_profile().name.clone();
         self.providers = config
             .providers
             .iter()
             .map(|p| (p.name.clone(), p.model.clone()))
             .collect();
+        for (name, model) in &self.providers {
+            if !model.trim().is_empty() {
+                let key = name.trim().to_ascii_lowercase();
+                let entry = self.models_by_provider.entry(key).or_default();
+                if !entry.iter().any(|m| m.eq_ignore_ascii_case(model)) {
+                    entry.push(model.clone());
+                }
+            }
+        }
 
         let mut entries = Vec::new();
         for &builtin in KNOWN_ROLES {
@@ -180,6 +226,7 @@ impl SubagentsView {
                     draft: entry.profile.clone(),
                     row: 0,
                     typing: None,
+                    picker: None,
                 });
                 if let Some(form) = next_form {
                     self.status = None;
@@ -191,6 +238,59 @@ impl SubagentsView {
             KeyCode::Char('a' | 'A' | '\u{0444}') if plain => self.start_add(),
             KeyCode::Delete => self.ask_delete(),
             KeyCode::Char('d' | 'D' | '\u{0432}') if plain => self.ask_delete(),
+            _ => {}
+        }
+        SubagentsAction::None
+    }
+
+    fn picker_key(&mut self, code: KeyCode, mods: KeyModifiers) -> SubagentsAction {
+        let Some(form) = self.form.as_mut() else { return SubagentsAction::None };
+        let Some(picker) = form.picker.as_mut() else { return SubagentsAction::None };
+        let current = match &form.draft.model_target {
+            SubagentModelTarget::Custom(spec) => spec.model.as_str(),
+            _ => "",
+        };
+        let all = subagent_models_for(
+            &self.providers,
+            &self.models_by_provider,
+            &self.active_provider_name,
+            &picker.provider,
+            current,
+        );
+        let q = picker.filter.text();
+        let ql = q.trim().to_ascii_lowercase();
+        let filtered: Vec<String> = if ql.is_empty() {
+            all
+        } else {
+            all.into_iter().filter(|m| m.to_ascii_lowercase().contains(&ql)).collect()
+        };
+        match code {
+            KeyCode::Esc => form.picker = None,
+            KeyCode::Up if !filtered.is_empty() => {
+                picker.selected = (picker.selected + filtered.len() - 1) % filtered.len();
+            }
+            KeyCode::Down | KeyCode::Tab if !filtered.is_empty() => {
+                picker.selected = (picker.selected + 1) % filtered.len();
+            }
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(MODEL_PICKER_WINDOW),
+            KeyCode::PageDown if !filtered.is_empty() => {
+                picker.selected = (picker.selected + MODEL_PICKER_WINDOW).min(filtered.len() - 1);
+            }
+            KeyCode::Enter => {
+                let chosen = filtered.get(picker.selected).cloned().or_else(|| {
+                    let t = q.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                });
+                if let (Some(model), SubagentModelTarget::Custom(ref mut spec)) = (chosen, &mut form.draft.model_target) {
+                    spec.model = model;
+                }
+                form.picker = None;
+            }
+            _ if picker.filter.edit_key(code, mods) => picker.selected = 0,
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                picker.filter.insert_char(c);
+                picker.selected = 0;
+            }
             _ => {}
         }
         SubagentsAction::None
@@ -220,6 +320,7 @@ impl SubagentsView {
             draft,
             row: 0,
             typing: None,
+            picker: None,
         });
     }
 
@@ -238,6 +339,9 @@ impl SubagentsView {
 
     fn form_key(&mut self, code: KeyCode, mods: KeyModifiers) -> SubagentsAction {
         let Some(form) = self.form.as_mut() else { return SubagentsAction::None };
+        if form.picker.is_some() {
+            return self.picker_key(code, mods);
+        }
         let fields = form_fields(&form.draft, form.is_builtin);
         let field = fields[form.row.min(fields.len() - 1)];
         if let Some(typing) = form.typing.as_mut() {
@@ -305,6 +409,25 @@ impl SubagentsView {
                             cycle_custom_provider(&self.providers, spec, forward);
                         }
                     }
+                    Field::CustomModel => {
+                        if let SubagentModelTarget::Custom(ref mut spec) = form.draft.model_target {
+                            let models = subagent_models_for(
+                                &self.providers,
+                                &self.models_by_provider,
+                                &self.active_provider_name,
+                                &spec.provider,
+                                &spec.model,
+                            );
+                            if !models.is_empty() {
+                                let idx = models
+                                    .iter()
+                                    .position(|m| m.eq_ignore_ascii_case(&spec.model))
+                                    .map(|i| if forward { (i + 1) % models.len() } else { (i + models.len() - 1) % models.len() })
+                                    .unwrap_or(0);
+                                spec.model = models[idx].clone();
+                            }
+                        }
+                    }
                     Field::CustomEffort => {
                         if let SubagentModelTarget::Custom(ref mut spec) = form.draft.model_target {
                             cycle_effort(&mut spec.thinking_effort, forward);
@@ -340,7 +463,26 @@ impl SubagentsView {
                 }
                 Field::CustomModel => {
                     if let SubagentModelTarget::Custom(ref spec) = form.draft.model_target {
-                        form.typing = Some(crate::Composer::from(spec.model.as_str()));
+                        let models = subagent_models_for(
+                            &self.providers,
+                            &self.models_by_provider,
+                            &self.active_provider_name,
+                            &spec.provider,
+                            &spec.model,
+                        );
+                        if models.len() > 1 {
+                            let sel = models
+                                .iter()
+                                .position(|m| m.eq_ignore_ascii_case(&spec.model))
+                                .unwrap_or(0);
+                            form.picker = Some(ModelPicker {
+                                provider: spec.provider.clone(),
+                                filter: crate::Composer::new(),
+                                selected: sel,
+                            });
+                        } else {
+                            form.typing = Some(crate::Composer::from(spec.model.as_str()));
+                        }
                     }
                 }
                 Field::CustomEffort => {
@@ -389,6 +531,57 @@ impl SubagentsView {
         let mut push = |row: String| lines.push((LineKind::System, row));
 
         let hints: Vec<(&str, &str)> = match &self.form {
+            Some(form) if form.picker.is_some() => {
+                let picker = form.picker.as_ref().unwrap();
+                let current_model = match &form.draft.model_target {
+                    SubagentModelTarget::Custom(spec) => spec.model.as_str(),
+                    _ => "",
+                };
+                let all = subagent_models_for(
+                    &self.providers,
+                    &self.models_by_provider,
+                    &self.active_provider_name,
+                    &picker.provider,
+                    current_model,
+                );
+                let q = picker.filter.text();
+                let ql = q.trim().to_ascii_lowercase();
+                let filtered: Vec<String> = if ql.is_empty() {
+                    all.clone()
+                } else {
+                    all.iter().filter(|m| m.to_ascii_lowercase().contains(&ql)).cloned().collect()
+                };
+                let prov_hdr = if picker.provider.trim().is_empty() {
+                    self.active_provider_name.as_str()
+                } else {
+                    picker.provider.as_str()
+                };
+                push(pad_row(&format!("{BRIGHT}{}{OFF}  {DIM}{prov_hdr} ({}/{}){OFF}", field_label(Field::CustomModel), filtered.len(), all.len())));
+                let filter_view = if q.is_empty() {
+                    format!("{DIM}{}{OFF}", crate::i18n::tr("Type to filter models…"))
+                } else {
+                    format!("{GOLD}{}{OFF}", picker.filter.field_view(inner_w.saturating_sub(6), str::to_string))
+                };
+                push(pad_row(&format!("  {DIM}/{OFF} {filter_view}")));
+                push(pad_row(""));
+                if filtered.is_empty() {
+                    push(pad_row(&format!("  {DIM}{}{OFF}", crate::i18n::tr("No matching models · Enter uses typed ID"))));
+                } else {
+                    let sel = picker.selected.min(filtered.len() - 1);
+                    let start = (sel + 1)
+                        .saturating_sub(MODEL_PICKER_WINDOW)
+                        .min(filtered.len().saturating_sub(MODEL_PICKER_WINDOW));
+                    for (idx, model_id) in filtered.iter().enumerate().skip(start).take(MODEL_PICKER_WINDOW) {
+                        let is_sel = idx == sel;
+                        let is_cur = model_id.eq_ignore_ascii_case(current_model);
+                        let ptr = if is_sel { format!("{GOLD}\u{25b8}{OFF}") } else { " ".to_string() };
+                        let mark = if is_cur { format!("{GOLD}\u{25cf}{OFF}") } else { format!("{DIM}\u{25cb}{OFF}") };
+                        let style = if is_sel { BRIGHT } else { TEXT };
+                        push(pad_row(&format!("{ptr} {mark} {style}{model_id}{OFF}")));
+                    }
+                }
+                vec![("\u{2191}/\u{2193}", "move"), ("Enter", "select"), ("Esc", "cancel")]
+            }
             Some(form) => {
                 let fields = form_fields(&form.draft, form.is_builtin);
                 let label_w = fields
@@ -420,7 +613,30 @@ impl SubagentsView {
                             _ => String::new(),
                         },
                         (Field::CustomModel, None) => match &form.draft.model_target {
-                            SubagentModelTarget::Custom(spec) if !spec.model.is_empty() => spec.model.clone(),
+                            SubagentModelTarget::Custom(spec) => {
+                                let models = subagent_models_for(
+                                    &self.providers,
+                                    &self.models_by_provider,
+                                    &self.active_provider_name,
+                                    &spec.provider,
+                                    &spec.model,
+                                );
+                                let base = if spec.model.is_empty() {
+                                    format!("{DIM}{}{OFF}", crate::i18n::tr("provider default model"))
+                                } else {
+                                    spec.model.clone()
+                                };
+                                if models.len() > 1 {
+                                    let pos = models
+                                        .iter()
+                                        .position(|m| m.eq_ignore_ascii_case(&spec.model))
+                                        .map(|i| format!(" ({}/{})", i + 1, models.len()))
+                                        .unwrap_or_else(|| format!(" ({})", models.len()));
+                                    format!("{base}  {DIM}\u{2190}/\u{2192}{pos}{OFF}")
+                                } else {
+                                    base
+                                }
+                            }
                             _ => format!("{DIM}{}{OFF}", crate::i18n::tr("provider default model")),
                         },
                         (Field::CustomEffort, None) => match &form.draft.model_target {
@@ -612,6 +828,31 @@ fn cycle_custom_provider(providers: &[(String, String)], spec: &mut RoleModelSpe
     if spec.model.trim().is_empty() {
         spec.model = providers[idx].1.clone();
     }
+}
+
+fn subagent_models_for(
+    providers: &[(String, String)],
+    models_by_provider: &HashMap<String, Vec<String>>,
+    active_provider_name: &str,
+    provider: &str,
+    current: &str,
+) -> Vec<String> {
+    let resolved = if provider.trim().is_empty() {
+        active_provider_name
+    } else {
+        provider.trim()
+    };
+    let key = resolved.to_ascii_lowercase();
+    let mut out = models_by_provider.get(&key).cloned().unwrap_or_default();
+    if let Some((_, def_model)) = providers.iter().find(|(n, _)| n.eq_ignore_ascii_case(resolved)) {
+        if !def_model.trim().is_empty() && !out.iter().any(|m| m.eq_ignore_ascii_case(def_model)) {
+            out.push(def_model.clone());
+        }
+    }
+    if !current.trim().is_empty() && !out.iter().any(|m| m.eq_ignore_ascii_case(current.trim())) {
+        out.insert(0, current.trim().to_string());
+    }
+    out
 }
 
 fn cycle_effort(current: &mut String, forward: bool) {

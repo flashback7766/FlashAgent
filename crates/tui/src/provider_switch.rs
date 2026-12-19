@@ -79,18 +79,55 @@ impl App {
         self.connect_active(cx);
     }
 
-    pub(crate) fn open_orchestrator_view(&mut self) {
-        self.open_overlay(Overlay::Orchestrator(Box::new(OrchestratorView::new(&self.config))));
+    fn discover_models_for_pickers(&self, cx: &LoopCtx<'_>) {
+        let active_name = self.config.active_profile().name.clone();
+        let retries = self.config.network_retries;
+        for profile in self.config.providers.clone() {
+            let is_active = profile.name.eq_ignore_ascii_case(&active_name);
+            if is_active && !self.available_models.is_empty() {
+                continue;
+            }
+            let tx_bg = cx.tx.clone();
+            tokio::spawn(async move {
+                let client = flashagent_llm::Client::new(profile.endpoint(), &profile.model);
+                client.set_max_retries(retries.min(1));
+                if let Some(disc) = client.discover_server().await {
+                    let models = providers::offered_models(&disc);
+                    if !models.is_empty() {
+                        let _ = tx_bg.send(UiEvent::ProviderModelsLoaded {
+                            provider: profile.name,
+                            models,
+                        });
+                    }
+                }
+            });
+        }
     }
 
-    pub(crate) fn open_subagents_view(&mut self) {
-        self.open_overlay(Overlay::Subagents(Box::new(SubagentsView::new(&self.config))));
+    pub(crate) fn open_orchestrator_view(&mut self, cx: &LoopCtx<'_>) {
+        let mut view = OrchestratorView::new(&self.config);
+        let active_name = self.config.active_profile().name.clone();
+        if !self.available_models.is_empty() {
+            view.set_provider_models(&active_name, self.available_models.clone());
+        }
+        self.discover_models_for_pickers(cx);
+        self.open_overlay(Overlay::Orchestrator(Box::new(view)));
+    }
+
+    pub(crate) fn open_subagents_view(&mut self, cx: &LoopCtx<'_>) {
+        let mut view = SubagentsView::new(&self.config);
+        let active_name = self.config.active_profile().name.clone();
+        if !self.available_models.is_empty() {
+            view.set_provider_models(&active_name, self.available_models.clone());
+        }
+        self.discover_models_for_pickers(cx);
+        self.open_overlay(Overlay::Subagents(Box::new(view)));
     }
 
     pub(crate) fn orchestrator_command(&mut self, cx: &LoopCtx<'_>, arg: &str) {
         let trimmed = arg.trim();
         if trimmed.is_empty() {
-            self.open_orchestrator_view();
+            self.open_orchestrator_view(cx);
         } else if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
             self.activate_orchestrator(cx, None);
         } else {

@@ -3,6 +3,8 @@ use flashagent_tui::i18n::{tr, tr_fill};
 
 const HELP_COMMANDS: &[(&str, &str)] = &[
     ("/goal <task>", "an autonomous run; its limits are in Settings \u{2192} Goal"),
+    ("/continue", "continue from where the last stopped or failed turn left off"),
+    ("/find <query>", "search messages and tool outputs in the current chat"),
     ("/resume", "pick a saved session from this folder and continue it"),
     ("/settings, Tab", "settings"),
     ("/theme [name]", "preview a color theme; Enter saves, Esc cancels"),
@@ -142,11 +144,11 @@ fn while_running(name: &str) -> WhileRunning {
     match name {
         "help" | "?" | "whatsnew" | "changelog" | "agents" | "memory" | "memories" | "context" | "verbose" | "expand" | "think"
         | "o" | "diff" | "commit" | "settings" | "config" | "sampling" | "params" | "effort" | "thinking" | "t"
-        | "model" | "models" | "m" | "mode" | "prompt" | "skills" | "tools" | "notices" | "log" | "safe" | "rules" | "usage" | "theme" => {
+        | "model" | "models" | "m" | "mode" | "prompt" | "skills" | "tools" | "notices" | "log" | "safe" | "rules" | "usage" | "theme" | "find" => {
             WhileRunning::Now
         }
         "compact" | "clear" | "export" | "rewind" => WhileRunning::AfterTurn,
-        "goal" | "resume" | "regenerate" | "retry" | "update" | "channel" | "mcp" | "editor" | "exit" | "quit" | "q"
+        "goal" | "resume" | "regenerate" | "retry" | "continue" | "update" | "channel" | "mcp" | "editor" | "exit" | "quit" | "q"
         | "uninstall" | "migrate-memory" => WhileRunning::Refuse,
         _ if name.starts_with("skill:") => WhileRunning::Refuse,
         _ if name.is_empty() || name.contains(['/', '\\', '.']) => WhileRunning::Text,
@@ -209,7 +211,7 @@ fn export_target(path: &str, default_name: &str) -> String {
 /// nothing.
 fn starts_a_turn(name: &str, arg: &str) -> bool {
     (name == "goal" && !arg.is_empty())
-        || matches!(name, "regenerate" | "retry")
+        || matches!(name, "regenerate" | "retry" | "continue")
         || name.starts_with("skill:")
         || skill_text(name).is_some()
 }
@@ -416,6 +418,12 @@ impl App {
                     self.notice(tr("No previous turn to regenerate"));
                 }
             }
+            "continue" => {
+                if !self.resume_failed_turn(cx) {
+                    self.notice(tr("No previous turn to continue"));
+                }
+            }
+            "find" => self.find_in_chat(arg),
             "effort" | "thinking" | "t" if arg.is_empty() => self.open_effort_menu(cx.source),
             "effort" | "thinking" | "t" => self.set_effort(cx, arg),
             "model" | "models" | "m" => {
@@ -1101,6 +1109,45 @@ impl App {
     }
 
     /// The changed lines, not only their count, and the files git does not track yet.
+    fn find_in_chat(&mut self, raw_query: &str) {
+        let query = raw_query.trim();
+        if query.is_empty() {
+            self.notice(tr("Usage: /find <query>"));
+            return;
+        }
+        let hits: Vec<String> = self
+            .chat
+            .find_lines(query, 12)
+            .into_iter()
+            .map(|(kind, snippet)| {
+                let role = match kind {
+                    LineKind::User => tr("You"),
+                    LineKind::Assistant => tr("Assistant"),
+                    LineKind::Tool | LineKind::ToolError => tr("Tool"),
+                    LineKind::Reasoning => tr("Thought"),
+                    _ => tr("System"),
+                };
+                format!("  \x1b[38;2;225;175;95m{role}\x1b[0m: {snippet}")
+            })
+            .collect();
+        if hits.is_empty() {
+            self.notice(tr_fill("No matches for \"{q}\"", &[("q", query)]));
+        } else {
+            let header = format!(
+                "\x1b[1;38;2;232;227;218m{}\x1b[0m",
+                tr_fill("Matches for \"{q}\" ({n}):", &[("q", query), ("n", &hits.len().to_string())])
+            );
+            let mut msg = header;
+            for h in hits {
+                msg.push('\n');
+                msg.push_str(&h);
+            }
+            self.chat.push_system(&msg);
+            self.renderer.scroll_to_bottom();
+            self.renderer.request_reprint();
+        }
+    }
+
     fn git_diff_summary(&mut self) {
         const SHOWN: usize = 60;
         let git = |args: &[&str]| -> Result<String, std::io::Error> {

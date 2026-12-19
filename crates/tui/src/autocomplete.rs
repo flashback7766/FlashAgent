@@ -119,6 +119,8 @@ pub fn builtin_commands() -> Vec<AutocompleteItem> {
         AutocompleteItem::new("/safe", tr("The safe mode: reading and editing inside the project, nothing else"), AutocompleteCategory::Command),
         AutocompleteItem::new("/tasks", tr("Background commands: see their output, stop one"), AutocompleteCategory::Command),
         AutocompleteItem::new("/compact", tr("Compact conversation context (optional: /compact <focus instructions>)"), AutocompleteCategory::Command),
+        AutocompleteItem::new("/continue", tr("Continue from where the last stopped or failed turn left off"), AutocompleteCategory::Command),
+        AutocompleteItem::new("/find", tr("Search messages and tool outputs in the current chat"), AutocompleteCategory::Command),
         AutocompleteItem::new("/regenerate", tr("Regenerate the last assistant response from scratch (or press Ctrl+R)"), AutocompleteCategory::Command),
         AutocompleteItem::new("/update", tr("Check and apply FlashAgent updates in-place"), AutocompleteCategory::Command),
         AutocompleteItem::new("/channel", tr("Switch release channel: /channel <stable|beta>"), AutocompleteCategory::Command),

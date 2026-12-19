@@ -1,5 +1,33 @@
 # Changelog
 
+## b800 — Airy animated TUI start screen, decisive Orchestrator, model pickers, and Android APK
+
+- **Refreshed TUI start screen & richer animations.** Replaced the heavy rigid
+  two-column startup box with an OpenCode-inspired airy centered hero while
+  keeping FlashAgent's warm dark palette, pixel mascot, and rounded composer:
+  radial pixel-dissolve mascot assembly on startup, breathing crown highlight,
+  twinkling flanking sparkles, golden shimmer wordmark, 1-line clickable status
+  strip (including active `Planner → Executor` orchestrator presets), and a
+  minimal quick-action row.
+- **Orchestrator & subagent upgrades.** Added `←/→` model cycling and a
+  searchable, scrollable model picker in both `/orchestrator` and `/subagents`
+  (with background provider discovery and expanded `minimal`/`xhigh`/`max`
+  effort options). Enabled decisive step-1 delegation (`planner_delegate_only`)
+  so Planner hands all hands-on workspace, shell, git, and Android work
+  straight to Executor, plus `[P]`/`[E]` role badges in the status bar and
+  calm prettified role handoff dividers in the transcript.
+- **New TUI commands.** Added `/find <query>` to search messages and tool
+  outputs in the current chat, and `/continue` to resume cleanly from where a
+  stopped or failed turn left off without repeating completed tool calls.
+- **FlashAgent Mobile APK (standalone Android app).** Added the native Jetpack
+  Compose + Rust (`libflashagent_mobile.so`) Android app featuring the live
+  status-aware docked mascot in the context ring and active work blocks,
+  multi-distro `proot` Linux sandbox (Alpine, Debian, Ubuntu, Arch, Kali,
+  Fedora), full-screen Termux PTY terminal, Wireless ADB `android_sh` bridge,
+  complete RU/EN localization, per-block `Worked for` timing, virtual path
+  mapping (`/workspace`, `/sdcard`, `~`, sandbox rootfs), and calm non-red
+  tool error badges. Added the `build-android-apk` job to the release workflow.
+
 ## b780 — Dual-model orchestrator, parallel tools, plan tool fixes, and Omarchy/ARM64 packaging
 
 - **Virtual dual-model orchestrator.** Configure presets pairing a stronger
