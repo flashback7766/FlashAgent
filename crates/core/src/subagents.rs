@@ -67,7 +67,7 @@ fn apply_thinking_effort(options: &mut flashagent_llm::TurnOptions, effort: &str
             options.custom_effort = None;
         }
         _ => {
-            options.thinking = flashagent_llm::ThinkingEffort::Auto;
+            options.thinking = flashagent_llm::ThinkingEffort::Default;
             options.custom_effort = Some(trimmed.to_string());
         }
     }

@@ -300,7 +300,13 @@ internal fun ReplyText(
     }
     val visibleRaw =
         if (!streaming && revealed >= raw.length) raw
-        else raw.substring(0, revealed.toInt().coerceIn(0, raw.length))
+        else {
+            val end = revealed.toInt().coerceIn(0, raw.length)
+            val safeEnd =
+                if (end < raw.length && end > 0 && Character.isHighSurrogate(raw[end - 1])) end - 1
+                else end
+            raw.substring(0, safeEnd)
+        }
     val stillRevealing = (streaming || revealed < raw.length) && visibleRaw.isNotEmpty()
     val blocks = remember(visibleRaw) { replyBlocks(visibleRaw) }
     val codeBg = elevated

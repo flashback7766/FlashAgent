@@ -405,7 +405,7 @@ class DemoTest {
             assertEquals("Продолжение задачи", contRu.title)
 
             appLanguageEnglish = true
-            val contEn = Turn("$CONTINUATION_PREFIX\n\nИсходный запрос:\nтест", null, "m", Mode.Yolo)
+            val contEn = Turn("$CONTINUATION_PREFIX_EN\n\nOriginal request:\ntest", null, "m", Mode.Yolo)
             assertTrue(contEn.isContinuation)
             assertEquals("Continued task", contEn.title)
         } finally {

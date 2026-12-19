@@ -144,7 +144,7 @@ fn while_running(name: &str) -> WhileRunning {
     match name {
         "help" | "?" | "whatsnew" | "changelog" | "agents" | "memory" | "memories" | "context" | "verbose" | "expand" | "think"
         | "o" | "diff" | "commit" | "settings" | "config" | "sampling" | "params" | "effort" | "thinking" | "t"
-        | "model" | "models" | "m" | "mode" | "prompt" | "skills" | "tools" | "notices" | "log" | "safe" | "rules" | "usage" | "theme" | "find" => {
+        | "model" | "models" | "m" | "mode" | "prompt" | "skills" | "tools" | "notices" | "log" | "safe" | "rules" | "usage" | "theme" | "find" | "orchestrator" | "orch" => {
             WhileRunning::Now
         }
         "compact" | "clear" | "export" | "rewind" => WhileRunning::AfterTurn,
@@ -419,7 +419,7 @@ impl App {
                 }
             }
             "continue" => {
-                if !self.resume_failed_turn(cx) {
+                if !self.continue_last_turn(cx) {
                     self.notice(tr("No previous turn to continue"));
                 }
             }
@@ -1614,14 +1614,14 @@ mod tests {
 
     #[test]
     fn a_command_typed_during_a_turn_runs_waits_or_is_refused_by_what_it_touches() {
-        for name in ["help", "verbose", "diff", "mode", "prompt", "effort", "model", "agents", "memory", "context", "usage", "theme"] {
+        for name in ["help", "verbose", "diff", "mode", "prompt", "effort", "model", "agents", "memory", "context", "usage", "theme", "find", "orchestrator", "orch"] {
             assert_eq!(while_running(name), WhileRunning::Now, "{name}");
         }
         // The conversation belongs to the turn until it ends.
         for name in ["compact", "clear", "export", "rewind"] {
             assert_eq!(while_running(name), WhileRunning::AfterTurn, "{name}");
         }
-        for name in ["goal", "resume", "regenerate", "exit", "uninstall", "skill:review", "update", "migrate-memory"] {
+        for name in ["goal", "resume", "regenerate", "continue", "exit", "uninstall", "skill:review", "update", "migrate-memory"] {
             assert_eq!(while_running(name), WhileRunning::Refuse, "{name}");
         }
         // A path is for the model; a misspelt command is not.

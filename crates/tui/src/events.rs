@@ -1171,13 +1171,21 @@ impl App {
         // it always has.
         if self.renderer.status_provider_press(m.row, m.column) {
             self.zone_flash = self.renderer.status_provider_zone().map(|(row, from, to)| (row, from, to, flashagent_tui::anim::now_ms()));
-            self.open_overlay(Overlay::Provider(flashagent_tui::providers::provider_menu(&self.config)));
+            if self.config.active_orchestrator_preset().is_some() {
+                self.open_orchestrator_view(cx);
+            } else {
+                self.open_overlay(Overlay::Provider(flashagent_tui::providers::provider_menu(&self.config)));
+            }
             self.renderer.request_reprint();
             return;
         }
         if self.renderer.status_model_press(m.row, m.column) {
             self.zone_flash = self.renderer.status_model_zone().map(|(row, from, to)| (row, from, to, flashagent_tui::anim::now_ms()));
-            self.open_model_menu(cx.source);
+            if self.config.active_orchestrator_preset().is_some() {
+                self.open_orchestrator_view(cx);
+            } else {
+                self.open_model_menu(cx.source);
+            }
             self.renderer.request_reprint();
             return;
         }

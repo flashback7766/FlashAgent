@@ -397,6 +397,15 @@ internal fun ToolCard(vm: Demo, turn: Turn, item: AgentAction, tap: () -> Unit) 
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (edit && parsedFiles.isNotEmpty()) {
+                    if (item.diff.startsWith("outside the project: ")) {
+                        val extPath = item.diff.lineSequence().firstOrNull().orEmpty().removePrefix("outside the project: ")
+                        Text(
+                            tr(en, "Вне проекта · ", "Outside project · ") + extPath,
+                            color = warn,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                     parsedFiles.forEach { file ->
                         CodexDiffCard(file)
                     }
@@ -839,23 +848,29 @@ internal fun diffStats(diff: String): Pair<Int, Int> {
     return add to remove
 }
 
-private fun localizeToolCaption(raw: String, en: Boolean): String {
+internal fun localizeToolCaption(raw: String, en: Boolean): String {
     if (en || raw.isBlank()) return raw
     val t = raw.trim()
     val rules =
         listOf(
             "Read " to "Чтение · ",
+            "Reading " to "Чтение · ",
             "Edited " to "Правка · ",
             "Edit " to "Правка · ",
             "Created " to "Создан · ",
+            "Writing " to "Запись · ",
             "Deleted " to "Удалён · ",
             "Searched " to "Поиск · ",
             "Search " to "Поиск · ",
+            "Checking " to "Проверка · ",
+            "Inspecting " to "Осмотр · ",
             "Listed " to "Список · ",
             "List " to "Список · ",
             "Explored " to "Изучено · ",
             "Web search " to "Поиск в сети · ",
             "Fetched " to "Страница · ",
+            "Running " to "Команда · ",
+            "Run " to "Команда · ",
             "Ran " to "Команда · ",
         )
     for ((prefix, ruPrefix) in rules) {

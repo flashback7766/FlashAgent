@@ -252,7 +252,7 @@ impl OrchestratorView {
                     &picker.provider,
                     current,
                 );
-                let filtered = filter_models(&all, &picker.filter.text());
+                let filtered = filter_models(&all, picker.filter.text());
                 if filtered.is_empty() {
                     return false;
                 }
@@ -305,57 +305,9 @@ impl OrchestratorView {
                     let is_active = self.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
                     return OrchestratorAction::Activate(if is_active { None } else { Some(p.name.clone()) });
                 }
-                let default_prov = self.providers.first().cloned().unwrap_or_default();
-                let draft = OrchestratorPreset {
-                    name: next_preset_name(&self.presets),
-                    planner: RoleModelSpec {
-                        provider: default_prov.0.clone(),
-                        model: default_prov.1.clone(),
-                        thinking_effort: "high".to_string(),
-                        context_window: None,
-                    },
-                    executor: RoleModelSpec {
-                        provider: default_prov.0,
-                        model: default_prov.1,
-                        thinking_effort: "auto".to_string(),
-                        context_window: None,
-                    },
-                    default_mode: "isolated".to_string(),
-                };
-                self.form = Some(Form {
-                    original: String::new(),
-                    draft,
-                    row: 0,
-                    typing: None,
-                    picker: None,
-                });
+                self.open_add_form();
             }
-            KeyCode::Char('a' | 'A' | '\u{0444}') if plain => {
-                let first = self.providers.first().cloned().unwrap_or_default();
-                let draft = OrchestratorPreset {
-                    name: next_preset_name(&self.presets),
-                    planner: RoleModelSpec {
-                        provider: first.0.clone(),
-                        model: first.1.clone(),
-                        thinking_effort: "high".to_string(),
-                        context_window: None,
-                    },
-                    executor: RoleModelSpec {
-                        provider: first.0,
-                        model: first.1,
-                        thinking_effort: "auto".to_string(),
-                        context_window: None,
-                    },
-                    default_mode: "isolated".to_string(),
-                };
-                self.form = Some(Form {
-                    original: String::new(),
-                    draft,
-                    row: 0,
-                    typing: None,
-                    picker: None,
-                });
-            }
+            KeyCode::Char('a' | 'A' | '\u{0444}') if plain => self.open_add_form(),
             KeyCode::Char('e' | 'E' | '\u{0443}') if plain => self.start_edit(),
             KeyCode::Delete => self.ask_delete(),
             KeyCode::Char('d' | 'D' | '\u{0432}') if plain => self.ask_delete(),
@@ -365,6 +317,36 @@ impl OrchestratorView {
             _ => {}
         }
         OrchestratorAction::None
+    }
+
+    fn open_add_form(&mut self) {
+        self.status = None;
+        self.confirm_delete = false;
+        let first_provider = self.providers.first().cloned().unwrap_or_default();
+        let second_provider = self.providers.get(1).cloned().unwrap_or_else(|| first_provider.clone());
+        let draft = OrchestratorPreset {
+            name: next_preset_name(&self.presets),
+            planner: RoleModelSpec {
+                provider: first_provider.0,
+                model: first_provider.1,
+                thinking_effort: "high".to_string(),
+                context_window: None,
+            },
+            executor: RoleModelSpec {
+                provider: second_provider.0,
+                model: second_provider.1,
+                thinking_effort: "auto".to_string(),
+                context_window: None,
+            },
+            default_mode: "isolated".to_string(),
+        };
+        self.form = Some(Form {
+            original: String::new(),
+            draft,
+            row: 0,
+            typing: None,
+            picker: None,
+        });
     }
 
     fn ask_delete(&mut self) {
@@ -434,12 +416,24 @@ impl OrchestratorView {
                 let forward = code == KeyCode::Right;
                 match field {
                     Field::PlannerProvider => {
-                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.planner, forward);
+                        cycle_role_provider(
+                    &self.providers,
+                    &self.models_by_provider,
+                    &self.active_provider_name,
+                    &mut form.draft.planner,
+                    forward,
+                );
                     }
                     Field::PlannerModel => cycle_role_model(&planner_models, &mut form.draft.planner, forward),
                     Field::PlannerEffort => cycle_effort(&mut form.draft.planner.thinking_effort, forward),
                     Field::ExecutorProvider => {
-                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.executor, forward);
+                        cycle_role_provider(
+                    &self.providers,
+                    &self.models_by_provider,
+                    &self.active_provider_name,
+                    &mut form.draft.executor,
+                    forward,
+                );
                     }
                     Field::ExecutorModel => cycle_role_model(&executor_models, &mut form.draft.executor, forward),
                     Field::ExecutorEffort => cycle_effort(&mut form.draft.executor.thinking_effort, forward),
@@ -465,7 +459,13 @@ impl OrchestratorView {
                     if self.providers.is_empty() {
                         form.typing = Some(crate::Composer::from(form.draft.planner.provider.as_str()));
                     } else {
-                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.planner, true);
+                        cycle_role_provider(
+                            &self.providers,
+                            &self.models_by_provider,
+                            &self.active_provider_name,
+                            &mut form.draft.planner,
+                            true,
+                        );
                     }
                 }
                 Field::PlannerModel => {
@@ -489,7 +489,13 @@ impl OrchestratorView {
                     if self.providers.is_empty() {
                         form.typing = Some(crate::Composer::from(form.draft.executor.provider.as_str()));
                     } else {
-                        cycle_role_provider(&self.providers, &self.models_by_provider, &mut form.draft.executor, true);
+                        cycle_role_provider(
+                            &self.providers,
+                            &self.models_by_provider,
+                            &self.active_provider_name,
+                            &mut form.draft.executor,
+                            true,
+                        );
                     }
                 }
                 Field::ExecutorModel => {
@@ -534,7 +540,7 @@ impl OrchestratorView {
             (picker.field, picker.provider.clone(), current, picker.filter.text())
         };
         let all = self.models_for(&provider, &current);
-        let filtered = filter_models(&all, &query);
+        let filtered = filter_models(&all, query);
         let Some(form) = self.form.as_mut() else { return OrchestratorAction::None };
         let Some(picker) = form.picker.as_mut() else { return OrchestratorAction::None };
         match code {
@@ -624,7 +630,7 @@ impl OrchestratorView {
                 };
                 let all = self.models_for(&picker.provider, current_model);
                 let query = picker.filter.text();
-                let filtered = filter_models(&all, &query);
+                let filtered = filter_models(&all, query);
                 let role_hdr = field_label(picker.field);
                 let prov_hdr = if picker.provider.trim().is_empty() {
                     self.active_provider_name.as_str()
@@ -793,22 +799,28 @@ fn next_preset_name(existing: &[OrchestratorPreset]) -> String {
 fn cycle_role_provider(
     providers: &[(String, String)],
     models_by_provider: &HashMap<String, Vec<String>>,
+    active_provider_name: &str,
     spec: &mut RoleModelSpec,
     forward: bool,
 ) {
     if providers.is_empty() {
         return;
     }
+    let resolved_prev = if spec.provider.trim().is_empty() {
+        active_provider_name
+    } else {
+        spec.provider.trim()
+    };
     let n = providers.len();
     let idx = providers
         .iter()
-        .position(|(name, _)| name.eq_ignore_ascii_case(&spec.provider))
+        .position(|(name, _)| name.eq_ignore_ascii_case(resolved_prev))
         .map(|i| if forward { (i + 1) % n } else { (i + n - 1) % n })
         .unwrap_or(0);
-    let prev_key = spec.provider.trim().to_ascii_lowercase();
+    let prev_key = resolved_prev.to_ascii_lowercase();
     let prev_default = providers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(&spec.provider))
+        .find(|(name, _)| name.eq_ignore_ascii_case(resolved_prev))
         .map(|(_, model)| model.as_str());
     let belonged_to_prev = prev_default == Some(spec.model.as_str())
         || models_by_provider

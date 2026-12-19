@@ -924,10 +924,15 @@ fn footer_hint(shown: FooterVisibility, st: &FrameState<'_>, width: usize, t: u6
         // read the prompt. A speed of 0 before the first token reads as a stall, so
         // it waits for one.
         let dot = " \x1b[38;2;95;90;85m·\x1b[0m ";
-        let spin_rgb = if st.role_badge == Some("E") {
-            anim::pulse(t, 1400, anim::Rgb(135, 130, 125), anim::Rgb(138, 180, 248))
+        let role_rgb = if st.role_badge == Some("E") {
+            anim::Rgb(138, 180, 248)
         } else {
-            anim::pulse(t, 1600, anim::Rgb(135, 130, 125), anim::Rgb(225, 175, 95))
+            anim::Rgb(225, 175, 95)
+        };
+        let spin_rgb = if anim::enabled() {
+            anim::pulse(t, 1500, anim::Rgb(135, 130, 125), role_rgb)
+        } else {
+            role_rgb
         };
         let mut live = format!("  {}{}\x1b[0m", spin_rgb.fg(), anim::spinner(t));
         if let Some(secs) = st.rate_limit_wait {
@@ -1073,8 +1078,8 @@ fn footer_status(
         String::new()
     };
     let role_status = match st.role_badge {
-        Some("E") => format!(" \x1b[38;2;95;90;85m·\x1b[0m \x1b[1;38;2;138;180;248m[E]\x1b[0m"),
-        Some("P") => format!(" \x1b[38;2;95;90;85m·\x1b[0m \x1b[1;38;2;225;175;95m[P]\x1b[0m"),
+        Some("E") => " \x1b[38;2;95;90;85m·\x1b[0m \x1b[1;38;2;138;180;248m[E]\x1b[0m".to_string(),
+        Some("P") => " \x1b[38;2;95;90;85m·\x1b[0m \x1b[1;38;2;225;175;95m[P]\x1b[0m".to_string(),
         _ => String::new(),
     };
     let left_telemetry = format_status_left(
@@ -2430,14 +2435,14 @@ impl App {
             .collect();
         let expanded: Vec<&str> = self.expanded_agents.iter().map(String::as_str).collect();
         let (status_prov, status_model) = if let Some(preset) = self.config.active_orchestrator_preset() {
-            let prov_label = format!("Orchestrator: {}", preset.name);
+            let prov_label = flashagent_tui::i18n::tr_fill("Orchestrator: {name}", &[("name", &preset.name)]);
+            let p_m = if preset.planner.model.trim().is_empty() { preset.planner.provider.as_str() } else { preset.planner.model.as_str() };
+            let e_m = if preset.executor.model.trim().is_empty() { preset.executor.provider.as_str() } else { preset.executor.model.as_str() };
             let mut m_label = if self.running && self.active_usage_role == flashagent_core::UsageRole::Executor {
-                format!("E: {}", preset.executor.model)
+                format!("E: {e_m}")
             } else if self.running && self.active_usage_role == flashagent_core::UsageRole::Planner {
-                format!("P: {}", preset.planner.model)
+                format!("P: {p_m}")
             } else {
-                let p_m = if preset.planner.model.trim().is_empty() { preset.planner.provider.as_str() } else { preset.planner.model.as_str() };
-                let e_m = if preset.executor.model.trim().is_empty() { preset.executor.provider.as_str() } else { preset.executor.model.as_str() };
                 format!("{p_m} \u{2192} {e_m}")
             };
             if let Some(ec) = &self.executor_context {

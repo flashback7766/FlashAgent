@@ -179,14 +179,47 @@ impl SubagentsView {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+        if let Some(picker) = self.form.as_mut().and_then(|f| f.picker.as_mut()) {
+            picker.filter.insert_str(cleaned.trim());
+            picker.selected = 0;
+            return;
+        }
         if let Some(typing) = self.form.as_mut().and_then(|f| f.typing.as_mut()) {
-            let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
             typing.insert_str(&cleaned);
         }
     }
 
     pub fn wheel(&mut self, dir: i32) -> bool {
-        if self.form.is_some() || self.confirm_delete || self.entries.is_empty() {
+        if let Some(form) = self.form.as_mut() {
+            if let Some(picker) = form.picker.as_mut() {
+                let current = match &form.draft.model_target {
+                    SubagentModelTarget::Custom(spec) => spec.model.as_str(),
+                    _ => "",
+                };
+                let all = subagent_models_for(
+                    &self.providers,
+                    &self.models_by_provider,
+                    &self.active_provider_name,
+                    &picker.provider,
+                    current,
+                );
+                let ql = picker.filter.text().trim().to_ascii_lowercase();
+                let count = if ql.is_empty() {
+                    all.len()
+                } else {
+                    all.iter().filter(|m| m.to_ascii_lowercase().contains(&ql)).count()
+                };
+                if count == 0 {
+                    return false;
+                }
+                let was = picker.selected;
+                picker.selected = (picker.selected as isize + dir as isize).clamp(0, count as isize - 1) as usize;
+                return picker.selected != was;
+            }
+            return false;
+        }
+        if self.confirm_delete || self.entries.is_empty() {
             return false;
         }
         let rows = self.entries.len() + 1;
@@ -406,7 +439,13 @@ impl SubagentsView {
                     Field::ModelTarget => cycle_model_target(&self.providers, &mut form.draft.model_target, forward),
                     Field::CustomProvider => {
                         if let SubagentModelTarget::Custom(ref mut spec) = form.draft.model_target {
-                            cycle_custom_provider(&self.providers, spec, forward);
+                            cycle_custom_provider(
+                                &self.providers,
+                                &self.models_by_provider,
+                                &self.active_provider_name,
+                                spec,
+                                forward,
+                            );
                         }
                     }
                     Field::CustomModel => {
@@ -457,7 +496,13 @@ impl SubagentsView {
                         if self.providers.is_empty() {
                             form.typing = Some(crate::Composer::from(spec.provider.as_str()));
                         } else {
-                            cycle_custom_provider(&self.providers, spec, true);
+                            cycle_custom_provider(
+                                &self.providers,
+                                &self.models_by_provider,
+                                &self.active_provider_name,
+                                spec,
+                                true,
+                            );
                         }
                     }
                 }
@@ -814,19 +859,47 @@ fn cycle_model_target(providers: &[(String, String)], target: &mut SubagentModel
     };
 }
 
-fn cycle_custom_provider(providers: &[(String, String)], spec: &mut RoleModelSpec, forward: bool) {
+fn cycle_custom_provider(
+    providers: &[(String, String)],
+    models_by_provider: &HashMap<String, Vec<String>>,
+    active_provider_name: &str,
+    spec: &mut RoleModelSpec,
+    forward: bool,
+) {
     if providers.is_empty() {
         return;
     }
+    let resolved_prev = if spec.provider.trim().is_empty() {
+        active_provider_name
+    } else {
+        spec.provider.trim()
+    };
     let n = providers.len();
     let idx = providers
         .iter()
-        .position(|(name, _)| name.eq_ignore_ascii_case(&spec.provider))
+        .position(|(name, _)| name.eq_ignore_ascii_case(resolved_prev))
         .map(|i| if forward { (i + 1) % n } else { (i + n - 1) % n })
         .unwrap_or(0);
+    let prev_key = resolved_prev.to_ascii_lowercase();
+    let prev_default = providers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(resolved_prev))
+        .map(|(_, model)| model.as_str());
+    let belonged_to_prev = prev_default == Some(spec.model.as_str())
+        || models_by_provider
+            .get(&prev_key)
+            .is_some_and(|list| list.iter().any(|m| m.eq_ignore_ascii_case(&spec.model)));
     spec.provider = providers[idx].0.clone();
-    if spec.model.trim().is_empty() {
-        spec.model = providers[idx].1.clone();
+    if spec.model.trim().is_empty() || belonged_to_prev {
+        let next_key = spec.provider.trim().to_ascii_lowercase();
+        spec.model = if !providers[idx].1.is_empty() {
+            providers[idx].1.clone()
+        } else {
+            models_by_provider
+                .get(&next_key)
+                .and_then(|v| v.first().cloned())
+                .unwrap_or_default()
+        };
     }
 }
 

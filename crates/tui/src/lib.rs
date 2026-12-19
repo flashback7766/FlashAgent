@@ -962,9 +962,10 @@ impl ChatView {
             if plain.is_empty() {
                 continue;
             }
-            if let Some(pos) = plain.to_lowercase().find(&q_low) {
+            let low = plain.to_lowercase();
+            if let Some(pos) = low.find(&q_low) {
                 let chars: Vec<char> = plain.chars().collect();
-                let start_c = plain[..pos].chars().count().saturating_sub(28);
+                let start_c = low[..pos].chars().count().saturating_sub(28);
                 let end_c = (start_c + 88).min(chars.len());
                 let snippet: String = chars[start_c..end_c]
                     .iter()

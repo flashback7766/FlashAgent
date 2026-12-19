@@ -279,11 +279,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
+
+      - name: Install Android SDK components
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK}" >> "$GITHUB_ENV"
+          yes | "${SDK}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${SDK}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;37.0.0" \
+            "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=${SDK}/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -292,16 +304,20 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mobile/native
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: wrapper
 
       - name: Build preview APK
         env:
           FLASHAGENT_VERSION: ${{ github.ref_name }}
         run: |
           cd mobile
-          gradle --no-daemon --max-workers=2 assemblePreview
+          ./gradlew --no-daemon --max-workers=2 assemblePreview
           mkdir -p ../dist
           cp build/outputs/apk/preview/FlashAgentMobile-preview.apk "../dist/FlashAgent-${{ github.ref_name }}-android.apk"
 

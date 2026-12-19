@@ -241,8 +241,8 @@ internal fun rememberMascotMood(vm: Demo): MascotMood {
     val active = vm.active
     val compacting = vm.compacting
     val lastTurn = vm.chat.turns.lastOrNull()
-    val warnPct = (vm.config?.contextWarnThreshold ?: 80).let { if (it in 50..95) it else 80 }
-    val contextWarn = vm.contextFill >= warnPct / 100f
+    val warnPct = (vm.config?.contextWarnThreshold ?: 80).let { if (it in 50..95) it else 0 }
+    val contextWarn = warnPct > 0 && vm.contextFill >= warnPct / 100f
 
     var celebrateDone by remember(vm.chat.session) { mutableStateOf(false) }
     var trackedActiveId by remember(vm.chat.session) { mutableStateOf<String?>(null) }
@@ -348,7 +348,7 @@ internal fun MascotMini(
                             else -> sin(t) * 0.65f
                         }
                     val h = hop.value
-                    translationY = (bobDp - 3.6f * h).dp.toPx()
+                    translationY = (bobDp - 2.0f * h).dp.toPx()
                     rotationZ =
                         when (mood) {
                             MascotMood.Thinking -> sin(t) * 4.5f

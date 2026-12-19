@@ -446,7 +446,7 @@ internal fun SettingsSheet(
                                     runCatching {
                                         val conn =
                                             (java.net.URL(
-                                                    "https://api.github.com/repos/Flashback1234/FlashAgent/releases?per_page=3"
+                                                    "https://api.github.com/repos/flashback7766/FlashAgent/releases?per_page=3"
                                                 )
                                                 .openConnection() as java.net.HttpURLConnection)
                                                 .apply {

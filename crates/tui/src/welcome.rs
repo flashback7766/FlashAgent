@@ -274,7 +274,7 @@ pub fn fit_parts(parts: &[(String, String)], separator: &str, width: usize) -> S
     let mut out = String::new();
     let mut used = 0usize;
     for (plain, styled) in parts {
-        let cost = plain.chars().count() + if out.is_empty() { 0 } else { sep_w };
+        let cost = visible_width(plain) + if out.is_empty() { 0 } else { sep_w };
         // Stops at the first that does not fit: parts are in priority order, and
         // "64k" without its model says nothing.
         if used + cost > width {
@@ -300,9 +300,9 @@ pub fn fit_hints(parts: &[(String, String)], separator: &str, width: usize) -> S
     }
     // Keep the way out, then as many of the others from the front as fit.
     let mut kept: Vec<&(String, String)> = Vec::new();
-    let mut used = last_plain.chars().count();
+    let mut used = visible_width(last_plain);
     for part in &parts[..parts.len() - 1] {
-        let cost = part.0.chars().count() + sep_w;
+        let cost = visible_width(&part.0) + sep_w;
         if used + cost > width {
             break;
         }
@@ -661,11 +661,11 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
     let show_meta = reveal >= 0.45 || !crate::anim::enabled();
     if show_meta {
         let dot = format!(" {M3_BRD}·{RESET} ");
-        let model_shown = truncate_middle(model, (card_w / 2).max(16).min(38));
+        let model_shown = truncate_middle(model, (card_w / 2).clamp(16, 38));
         let model_token = format!("{M3_TXT_B}{model_shown}{RESET}");
         let mut meta_parts: Vec<(String, String)> = Vec::new();
         if let Some(orch) = orchestrator.filter(|s| !s.trim().is_empty()) {
-            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).max(18).min(40));
+            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).clamp(18, 40));
             meta_parts.push((orch_clean.clone(), format!("\x1b[1;38;2;225;175;95m{orch_clean}{RESET}")));
         } else {
             meta_parts.push((model_shown.clone(), model_token.clone()));
@@ -694,7 +694,7 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
         lines.push((LineKind::System, meta_line.clone()));
 
         if let Some(orch) = orchestrator.filter(|s| !s.trim().is_empty()) {
-            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).max(18).min(40));
+            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).clamp(18, 40));
             let orch_token = format!("\x1b[1;38;2;225;175;95m{orch_clean}{RESET}");
             if let Some((from, to)) = span_of(&meta_line, &orch_token) {
                 zones.push((meta_row, from, to, WelcomeButton::Orchestrator));
@@ -719,7 +719,7 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
             let cmd_tok = styled_key("Ctrl+K");
             let tab_tok = styled_key("Tab");
             let help_tok = styled_key("/help");
-            let hint_parts = vec![
+            let hint_parts = [
                 ("/goal".to_string(), format!("{goal_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("autonomy"))),
                 ("/orchestrator".to_string(), format!("{orch_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("roles"))),
                 ("Ctrl+K".to_string(), format!("{cmd_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("commands"))),

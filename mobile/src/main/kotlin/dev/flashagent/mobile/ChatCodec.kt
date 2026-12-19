@@ -106,7 +106,11 @@ internal object ChatCodec {
             str(a.answer)
         }
         val starts =
-            t.feed.filterIsInstance<Inspections>().mapNotNull { it.items.firstOrNull()?.id }.toSet()
+            java.util.Collections.newSetFromMap(java.util.IdentityHashMap<AgentAction, Boolean>()).apply {
+                t.feed.filterIsInstance<Inspections>().forEach { grp ->
+                    grp.items.firstOrNull()?.let { add(it) }
+                }
+            }
         val parts = t.feed.flatMap { if (it is Inspections) it.items else listOf(it) }
         writeInt(parts.size)
         for (part in parts) when (part) {
@@ -125,7 +129,7 @@ internal object ChatCodec {
                 writeLong(part.finishedAtMs)
             }
             is AgentAction -> {
-                writeByte(if (part.id in starts) 5 else 3)
+                writeByte(if (part in starts) 5 else 3)
                 writeLong(part.id)
                 str(part.tool)
                 str(part.details)
@@ -188,7 +192,6 @@ internal object ChatCodec {
                 }
                 3,
                 5 -> {
-                    if (tag == 5) t.receive(AgentEvent.Caption("", "", false))
                     val actionId = readLong()
                     val tool = str()
                     val details = str()

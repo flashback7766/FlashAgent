@@ -298,10 +298,16 @@ class Turn(
                 is ReasoningBlock -> if (part.startedAtMs > 0L && part.finishedAtMs <= 0L) part.finishedAtMs = now
                 is AgentAction -> if (part.startedAtMs > 0L && part.finishedAtMs <= 0L) part.finishedAtMs = now
                 is Inspections -> {
+                    var sealedAny = false
                     for (item in part.items) {
-                        if (item.startedAtMs > 0L && item.finishedAtMs <= 0L) item.finishedAtMs = now
+                        if (item.startedAtMs > 0L && item.finishedAtMs <= 0L) {
+                            item.finishedAtMs = now
+                            sealedAny = true
+                        }
                     }
-                    if (part.startedAtMs > 0L && part.finishedAtMs <= 0L) part.finishedAtMs = now
+                    if (part.startedAtMs > 0L && (part.finishedAtMs <= 0L || (sealedAny && now > part.finishedAtMs))) {
+                        part.finishedAtMs = now
+                    }
                 }
                 else -> Unit
             }
@@ -779,10 +785,18 @@ class Demo : ViewModel() {
     }
 
     fun stop() {
-        active?.let { recoverPending(chat, it) }
-        active?.detach()
+        val cur = active
+        val now = System.currentTimeMillis()
+        cur?.let {
+            it.sealWork(now)
+            if (it.startedAtMs > 0L) {
+                it.durationMs = (now - it.startedAtMs).coerceAtLeast(1L)
+            }
+            recoverPending(chat, it)
+            it.detach()
+        }
         job?.cancel()
-        active?.stage = Stage.Stopped
+        cur?.stage = Stage.Stopped
         if (compacting) {
             compactJob?.cancel()
             compactJob = null
@@ -1143,7 +1157,7 @@ class Demo : ViewModel() {
             turn.actions.filter { it.output != null || it.declined }.takeLast(8)
         val partial = turn.text.trim()
         val continuation = buildString {
-            append(CONTINUATION_PREFIX).append(
+            append(if (isEnglish) CONTINUATION_PREFIX_EN else CONTINUATION_PREFIX).append(
                 if (isEnglish) " Do not repeat steps already completed.\n"
                 else " Не повторяй уже выполненные шаги.\n"
             )

@@ -112,14 +112,14 @@ internal fun ThemeMode.localizedTitle(en: Boolean): String =
 
 internal fun formatEffortLabel(effort: String, en: Boolean = true): String =
     when (effort.trim().lowercase()) {
-        "auto", "" -> "Auto"
-        "off", "none", "disabled" -> "Off"
-        "minimal", "min" -> "Minimal"
-        "low" -> "Low"
-        "medium", "med", "mid" -> "Medium"
-        "high" -> "High"
-        "xhigh", "x-high", "extra_high", "extrahigh" -> "Extra High"
-        "max" -> "Max"
+        "auto", "" -> tr(en, "Авто", "Auto")
+        "off", "none", "disabled" -> tr(en, "Выкл", "Off")
+        "minimal", "min" -> tr(en, "Мин.", "Minimal")
+        "low" -> tr(en, "Низкое", "Low")
+        "medium", "med", "mid" -> tr(en, "Среднее", "Medium")
+        "high" -> tr(en, "Высокое", "High")
+        "xhigh", "x-high", "extra_high", "extrahigh" -> tr(en, "Экстра", "Extra High")
+        "max" -> tr(en, "Макс.", "Max")
         else -> effort.trim().replaceFirstChar { it.uppercaseChar() }
     }
 

@@ -471,7 +471,7 @@ fun ComposeBar(vm: Demo, show: (Panel) -> Unit, send: (String) -> Unit, tap: () 
                 ) {
                     Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp), tint = warn)
                     Text(
-                        act.caption.ifBlank { act.details }.ifBlank { act.tool },
+                        localizeToolCaption(act.caption, en).ifBlank { act.details }.ifBlank { act.tool },
                         Modifier.weight(1f),
                         fontSize = 12.5.sp,
                         color = ink,
@@ -895,7 +895,7 @@ private fun ContextRing(vm: Demo, onClick: () -> Unit, onLongClick: () -> Unit) 
     val en = LocalEnglish.current
     val haptic = LocalHapticFeedback.current
     val showDockedMascot = vm.showMascot && vm.chat.turns.isNotEmpty()
-    val mood = if (showDockedMascot) rememberMascotMood(vm) else MascotMood.Idle
+    val mood = rememberMascotMood(vm)
     val fill by animateFloatAsState(vm.contextFill, tween(220), label = "ContextFill")
     val warnPct = (vm.config?.contextWarnThreshold ?: 80).let { if (it in 50..95) it else 0 }
     val warnRatio = if (warnPct > 0) warnPct / 100f else Float.POSITIVE_INFINITY
@@ -960,7 +960,7 @@ private fun ContextRing(vm: Demo, onClick: () -> Unit, onLongClick: () -> Unit) 
             enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.55f, animationSpec = tween(220)),
             exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.55f, animationSpec = tween(140)),
         ) {
-            MascotMini(vm = vm, mood = mood, width = 16.dp)
+            MascotMini(vm = vm, mood = mood, width = 14.dp)
         }
     }
 }

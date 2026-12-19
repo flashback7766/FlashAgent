@@ -660,14 +660,7 @@ fun Conversation(
                                     }
                                     turn.tokensPerSecond?.let { add(tr(en, "$it т/с", "$it t/s")) }
                                     if (turn.durationMs >= 1000L) {
-                                        val sec = turn.durationMs / 1000f
-                                        add(
-                                            if (en) {
-                                                if (sec >= 10f) "${sec.toInt()}s" else "%.1fs".format(sec)
-                                            } else {
-                                                if (sec >= 10f) "${sec.toInt()}с" else "%.1fс".format(sec)
-                                            }
-                                        )
+                                        add(formatWorkDuration(turn.durationMs, en))
                                     }
                                     if (turn.actions.isNotEmpty()) {
                                         add(tr(en, "${turn.actions.size} действ.", "${turn.actions.size} actions"))
@@ -1164,13 +1157,13 @@ private fun WorkedCluster(
         } else if (wasActive) {
             finishedMs =
                 if (blockStartMs > 0L && blockEndMs > blockStartMs) {
-                    (blockEndMs - blockStartMs).coerceAtLeast(1000L)
+                    blockEndMs - blockStartMs
                 } else {
-                    (System.currentTimeMillis() - liveStartMs).coerceAtLeast(1000L)
+                    (System.currentTimeMillis() - liveStartMs).coerceAtLeast(0L)
                 }
             wasActive = false
-            // Auto-collapse when work finishes or text interrupts it
-            userToggled = false
+            // Auto-collapse when work finishes only if the user didn't explicitly pin it open
+            if (userToggled == null) userToggled = false
         }
     }
 

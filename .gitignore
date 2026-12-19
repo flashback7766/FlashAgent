@@ -8,6 +8,7 @@ flashagent
 *.exe
 *.dll
 *.so
+!mobile/src/main/jniLibs/**/*.so
 *.dylib
 dist/
 packaging/arch/src/

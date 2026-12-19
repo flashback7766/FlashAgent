@@ -283,7 +283,7 @@ impl MobileTools {
             return self.root.to_string_lossy().into_owned();
         }
         if let Some(rest) = trimmed.strip_prefix("/workspace/") {
-            return self.root.join(rest).to_string_lossy().into_owned();
+            return self.root.join(rest.trim_start_matches('/')).to_string_lossy().into_owned();
         }
         let shared_storage = Path::new("/storage/emulated/0");
         if shared_storage.is_dir() {
@@ -291,11 +291,11 @@ impl MobileTools {
                 return shared_storage.to_string_lossy().into_owned();
             }
             if let Some(rest) = trimmed.strip_prefix("/sdcard/") {
-                return shared_storage.join(rest).to_string_lossy().into_owned();
+                return shared_storage.join(rest.trim_start_matches('/')).to_string_lossy().into_owned();
             }
         }
         if trimmed == "~" || trimmed.starts_with("~/") {
-            let rest = trimmed.strip_prefix("~/").unwrap_or("");
+            let rest = trimmed.strip_prefix("~/").unwrap_or("").trim_start_matches('/');
             if let Some(rootfs) = &self.sandbox_rootfs {
                 let sb_home = rootfs.join("root");
                 let candidate = if rest.is_empty() {
@@ -306,11 +306,7 @@ impl MobileTools {
                 let storage_has = shared_storage.is_dir()
                     && !rest.is_empty()
                     && shared_storage.join(rest).exists();
-                if !rest.is_empty()
-                    && !storage_has
-                    && (candidate.exists()
-                        || candidate.parent().is_some_and(|p| p != sb_home && p.exists()))
-                {
+                if !rest.is_empty() && !storage_has {
                     return candidate.to_string_lossy().into_owned();
                 }
             }
@@ -563,6 +559,27 @@ impl MobileTools {
                     );
                 };
                 originals.push((name.to_owned(), hash));
+            }
+        }
+        if call.name == "search"
+            && effective_args["mode"]
+                .as_str()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("files"))
+        {
+            if let Some(pat) = effective_args["pattern"].as_str() {
+                if pat.chars().any(char::is_control) {
+                    return fail("Path contains disallowed control characters.");
+                }
+                let fixed = pat.split(['*', '?', '[', '{']).next().unwrap_or("").trim();
+                if !fixed.is_empty() {
+                    let check_target = match effective_args["path"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                        Some(base) => format!("{}/{}", base.trim_end_matches('/'), fixed.trim_start_matches('/')),
+                        None => fixed.to_string(),
+                    };
+                    if !self.is_inside_root_or_sandbox(&check_target) {
+                        has_external_path = true;
+                    }
+                }
             }
         }
         if call.name == "edit" && originals.is_empty() {

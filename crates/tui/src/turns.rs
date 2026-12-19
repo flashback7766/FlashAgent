@@ -442,6 +442,28 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         true
     }
 
+    /// `/continue`: resumes after an error, manual stop, or partial turn without
+    /// misreporting a stopped turn as a connection failure.
+    pub(crate) fn continue_last_turn(&mut self, cx: &LoopCtx<'_>) -> bool {
+        if self.running || self.compacting || self.history.is_empty() {
+            return false;
+        }
+        if self.retry_after_error {
+            return self.resume_failed_turn(cx);
+        }
+        self.retry_generation = self.retry_generation.wrapping_add(1);
+        self.reconnecting = None;
+        self.history.push(flashagent_llm::ChatMessage::user(
+            "[Continue the task from where you stopped. Do not repeat tool calls whose results are already above; build on them and complete the remaining work.]"
+        ));
+        self.chat.push_system(tr("Continuing from where the turn stopped"));
+        self.flush_switch_notice(cx.source);
+        self.renderer.scroll_to_bottom();
+        self.last_expanded = false;
+        self.start_turn(cx, GoalBudgets::steps_only(self.max_steps));
+        true
+    }
+
     /// Ctrl+R and /regenerate. False when there is no prompt to answer again.
     pub(crate) fn regenerate(&mut self, cx: &LoopCtx<'_>) -> bool {
         if !self.may_regenerate() {

@@ -51,6 +51,10 @@ const ENGLISH_ON_PURPOSE: &[(&str, &str)] = &[
         "the model reads it",
     ),
     (
+        "[Continue the task from where you stopped. Do not repeat tool calls whose results are already above; build on them and complete the remaining work.]",
+        "the model reads it",
+    ),
+    (
         "This session is being continued after context compaction. The summary below covers the earlier conversation.\n",
         "the model reads it",
     ),
