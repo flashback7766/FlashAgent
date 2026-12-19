@@ -13,9 +13,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.*
@@ -542,10 +544,53 @@ internal fun ActivityLine(vm: Demo, label: String) {
     }
 }
 
+internal const val REASONING_PREVIEW_LINES = 8
+internal const val REASONING_PREVIEW_MAX_CHARS = 1200
+
+internal data class ReasoningPreview(val text: String, val truncated: Boolean)
+
+internal fun tailReasoningPreview(
+    raw: String,
+    maxLines: Int = REASONING_PREVIEW_LINES,
+    maxChars: Int = REASONING_PREVIEW_MAX_CHARS,
+): ReasoningPreview {
+    if (raw.isEmpty()) return ReasoningPreview("", false)
+    val normalized = raw.replace("\r\n", "\n").replace('\r', '\n').trimEnd('\n')
+    if (normalized.isEmpty()) return ReasoningPreview("", false)
+    val charCut = normalized.length > maxChars
+    var slice =
+        if (charCut) {
+            var start = normalized.length - maxChars
+            if (start in 1 until normalized.length && normalized[start].isLowSurrogate()) {
+                start++
+            }
+            val nl = normalized.indexOf('\n', start)
+            val sp = normalized.indexOf(' ', start)
+            val snap =
+                when {
+                    nl != -1 && nl - start < 160 -> nl + 1
+                    sp != -1 && sp - start < 60 -> sp + 1
+                    else -> start
+                }
+            normalized.substring(snap.coerceIn(0, normalized.length))
+        } else {
+            normalized
+        }
+    val lines = slice.split('\n')
+    val lineCut = lines.size > maxLines
+    if (lineCut) {
+        slice = lines.takeLast(maxLines).joinToString("\n")
+    }
+    val trimmed = slice.trimStart('\n')
+    val actuallyTruncated = charCut || lineCut || trimmed.length < normalized.length
+    return ReasoningPreview(trimmed, actuallyTruncated)
+}
+
 @Composable
 internal fun ProviderReasoning(block: ReasoningBlock, streaming: Boolean, tap: () -> Unit) {
     val en = LocalEnglish.current
-    var expanded by remember(block) { mutableStateOf<Boolean?>(null) }
+    var expanded by remember(block) { mutableStateOf(false) }
+    var lineOverflow by remember(block) { mutableStateOf(false) }
     var nowMs by remember(block) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(block, streaming) {
         if (!streaming) return@LaunchedEffect
@@ -562,10 +607,15 @@ internal fun ProviderReasoning(block: ReasoningBlock, streaming: Boolean, tap: (
         } else {
             0
         }
-    val open = expanded ?: streaming
+    val preview =
+        remember(block.value) {
+            tailReasoningPreview(block.value)
+        }
+    val hasMore = preview.truncated || lineOverflow
+    val maxPreviewHeight = with(LocalDensity.current) { (20.sp * REASONING_PREVIEW_LINES).toDp() }
     val chevronAngle by
         androidx.compose.animation.core.animateFloatAsState(
-            if (open) 180f else 0f,
+            if (expanded) 180f else 0f,
             FlashMotion.ChevronSpec,
             label = "ReasonChevron",
         )
@@ -576,13 +626,14 @@ internal fun ProviderReasoning(block: ReasoningBlock, streaming: Boolean, tap: (
                 tr(en, " · ${block.value.length} симв.", " · ${block.value.length} chars")
             else -> ""
         }
+    val showBody = expanded || (streaming && block.value.isNotEmpty())
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .clickable {
                     tap()
-                    expanded = !open
+                    expanded = !expanded
                 }
                 .padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -609,7 +660,7 @@ internal fun ProviderReasoning(block: ReasoningBlock, streaming: Boolean, tap: (
             )
         }
         AnimatedVisibility(
-            visible = open,
+            visible = showBody,
             enter = FlashMotion.BlockEnter,
             exit = FlashMotion.BlockExit,
         ) {
@@ -619,14 +670,47 @@ internal fun ProviderReasoning(block: ReasoningBlock, streaming: Boolean, tap: (
                     .padding(start = 6.dp, bottom = 8.dp)
             ) {
                 Box(Modifier.width(1.5.dp).fillMaxHeight().background(edge))
-                SelectionContainer {
-                    Text(
-                        block.value,
-                        Modifier.padding(start = 13.dp),
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp,
-                        color = muted,
-                    )
+                val isPreview = !expanded && streaming
+                val textBoxModifier =
+                    if (isPreview) {
+                        Modifier.weight(1f)
+                            .padding(start = 13.dp)
+                            .heightIn(max = maxPreviewHeight)
+                            .clipToBounds()
+                            .verticalFadeMask(
+                                topFade = 28.dp,
+                                bottomFade = 0.dp,
+                                showTop = hasMore,
+                                showBottom = false,
+                            )
+                    } else {
+                        Modifier.weight(1f).padding(start = 13.dp)
+                    }
+                Box(
+                    textBoxModifier,
+                    contentAlignment = if (isPreview) Alignment.BottomStart else Alignment.TopStart,
+                ) {
+                    SelectionContainer {
+                        Text(
+                            if (isPreview) preview.text else block.value,
+                            if (isPreview) {
+                                Modifier.fillMaxWidth().wrapContentHeight(
+                                    align = Alignment.Bottom,
+                                    unbounded = true,
+                                )
+                            } else {
+                                Modifier.fillMaxWidth()
+                            },
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp,
+                            color = muted,
+                            onTextLayout = { layout ->
+                                if (isPreview) {
+                                    lineOverflow = layout.lineCount > REASONING_PREVIEW_LINES
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }

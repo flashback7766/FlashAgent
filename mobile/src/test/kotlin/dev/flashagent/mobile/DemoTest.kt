@@ -568,4 +568,29 @@ class DemoTest {
         assertEquals(3_000L, vm.archivedStats.durationMs)
         assertEquals(vm.archivedStats, persisted)
     }
+
+    @Test
+    fun tailReasoningPreviewKeepsLastLinesAndHandlesLongText() {
+        val empty = tailReasoningPreview("")
+        assertEquals("", empty.text)
+        assertFalse(empty.truncated)
+
+        val short = tailReasoningPreview("Line 1\nLine 2\nLine 3")
+        assertEquals("Line 1\nLine 2\nLine 3", short.text)
+        assertFalse(short.truncated)
+
+        val manyLines = (1..20).joinToString("\n") { "Step $it" }
+        val capped = tailReasoningPreview(manyLines)
+        assertTrue(capped.truncated)
+        val outLines = capped.text.split('\n')
+        assertEquals(REASONING_PREVIEW_LINES, outLines.size)
+        assertEquals("Step ${20 - REASONING_PREVIEW_LINES + 1}", outLines.first())
+        assertEquals("Step 20", outLines.last())
+
+        val hugeSingle = "word ".repeat(500) + "tail_end"
+        val charCapped = tailReasoningPreview(hugeSingle)
+        assertTrue(charCapped.truncated)
+        assertTrue(charCapped.text.length <= REASONING_PREVIEW_MAX_CHARS)
+        assertTrue(charCapped.text.endsWith("tail_end"))
+    }
 }
