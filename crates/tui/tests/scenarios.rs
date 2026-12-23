@@ -599,7 +599,7 @@ fn ctrl_k_finds_a_command_by_what_it_is_called_or_its_key() {
     let term = ready(&home, &server);
 
     term.send("\x0b");
-    term.wait_for("Commands", WAIT);
+    term.wait_for("Command palette", WAIT);
     // "f1" is the key of /context; typing it narrows the list to that.
     term.type_text("f1");
     term.send(ENTER);
@@ -609,7 +609,7 @@ fn ctrl_k_finds_a_command_by_what_it_is_called_or_its_key() {
 
     // A command that needs an argument waits in the prompt for it.
     term.send("\x0b");
-    term.wait_for("Commands", WAIT);
+    term.wait_for("Command palette", WAIT);
     term.type_text("goal");
     term.send(ENTER);
     term.wait_for("\u{203a} /goal", WAIT);
@@ -5676,13 +5676,17 @@ fn the_plan_shows_as_a_box_in_the_corner_and_leaves_when_it_is_done() {
     let home = Home::new();
     let mut term = ready(&home, &server);
     term.type_text("please plan this");
+    term.send("\x1b\r");
+    term.type_text("step by step");
+    term.send("\x1b\r");
+    term.type_text("right now");
     term.send(ENTER);
-    term.wait_for("Plan · 0/2", WAIT);
+    term.wait_for("Plan · 1/2", WAIT);
     let screen = term.screen();
     assert!(screen.contains("read the notes") && screen.contains("fix the bug"), "the checklist is in the box:\n{screen}");
     // The card keeps the top of the screen: the box stands under it.
     let (card_row, _) = term.find_on_screen("the coding agent for local models").expect("the welcome card is on screen");
-    let (box_row, _) = term.find_on_screen("Plan · 0/2").expect("the box header is on screen");
+    let (box_row, _) = term.find_on_screen("Plan · 1/2").expect("the box header is on screen");
     assert!(box_row > card_row, "the box covers the welcome card:\n{screen}");
     assert!(screen.contains("plan:"), "the transcript names the plan:\n{screen}");
     assert!(screen.contains("2 step(s)"), "the transcript keeps a short line while the box shows:\n{screen}");
@@ -5690,10 +5694,9 @@ fn the_plan_shows_as_a_box_in_the_corner_and_leaves_when_it_is_done() {
     // A click sends the box away; the next call brings it back. The wait is a
     // clock, not a fixed pause: a loaded runner may take its time to process
     // the press while the turn keeps streaming.
-    let (row, col) = term.find_on_screen("Plan · 0/2").expect("the box header is on screen");
+    let (row, col) = term.find_on_screen("Plan · 1/2").expect("the box header is on screen");
     term.click(row, col);
-    term.wait_gone("Plan · 0/2", WAIT);
-    term.wait_for("Plan · 1/2", WAIT);
+    term.wait_gone("Plan · 1/2", WAIT);
 
     // Everything done: the box goes, the short line stays with the count.
     term.wait_for("All done.", WAIT);
@@ -5730,7 +5733,7 @@ fn esc_sends_the_plan_box_away_and_the_next_call_brings_it_back() {
     let mut term = ready(&home, &server);
     term.type_text("plan it");
     term.send(ENTER);
-    term.wait_for("Plan · 0/2", WAIT);
+    term.wait_for("Plan · 1/2", WAIT);
     term.wait_for("Half done for now.", WAIT);
     std::thread::sleep(std::time::Duration::from_millis(400));
     // The turn is over and the plan is unfinished: the box stands, and Esc —
@@ -5754,11 +5757,11 @@ fn a_click_on_the_status_names_opens_their_menus() {
     let server = MockServer::start(Vec::new());
     let home = Home::new();
     let mut term = ready(&home, &server);
-    // The welcome card names both too; the status row's copies sit between
-    // the mode and the gauge, which only the row's own text matches.
-    let (row, col) = term.find_on_screen("· Default ·").expect("the provider is on the status row");
-    // The needle starts at the separator; the name begins three cells in.
-    term.click(row, col + 3);
+    // The welcome card names both too; the status row's copies sit after
+    // "Ready", which only the row's own text matches.
+    let (row, col) = term.find_on_screen("Ready · Default ·").expect("the provider is on the status row");
+    // The needle starts at "Ready"; "Default" begins 8 cells in.
+    term.click(row, col + 8);
     term.wait_for("Switch provider", WAIT);
     term.send(ESC);
     term.wait_for("Ask FlashAgent", WAIT);
