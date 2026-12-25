@@ -251,8 +251,8 @@ fn decorate_mascot_row(core: &str, row: usize, tick_n: usize, mood: MascotMood, 
     let sky = crate::anim::Rgb(75, 85, 105).mix(crate::anim::Rgb(138, 180, 248), b);
     let (left, right) = match row {
         1 => (
-            if b > 0.58 { format!("{}✦{RESET}   ", gold.fg()) } else { format!("{}·{RESET}   ", sky.fg()) },
-            if b < 0.42 { format!("   {}✦{RESET}", sky.fg()) } else { "    ".to_string() },
+            if b > 0.58 { format!("{}◊{RESET}   ", gold.fg()) } else { format!("{}·{RESET}   ", sky.fg()) },
+            if b < 0.42 { format!("   {}◊{RESET}", sky.fg()) } else { "    ".to_string() },
         ),
         2 => (
             if b < 0.35 { format!("{}·{RESET}     ", sky.fg()) } else { "      ".to_string() },
@@ -260,7 +260,7 @@ fn decorate_mascot_row(core: &str, row: usize, tick_n: usize, mood: MascotMood, 
         ),
         4 => (
             if b > 0.48 { format!("{}·{RESET}    ", gold.fg()) } else { "     ".to_string() },
-            if b > 0.55 { format!("    {}✦{RESET}", sky.fg()) } else { format!("    {}·{RESET}", gold.fg()) },
+            if b > 0.55 { format!("    {}◊{RESET}", sky.fg()) } else { format!("    {}·{RESET}", gold.fg()) },
         ),
         _ => (String::new(), String::new()),
     };
