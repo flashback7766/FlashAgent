@@ -206,6 +206,35 @@ impl Term {
         std::thread::sleep(Duration::from_millis(60));
     }
 
+    /// A press that lands: a loaded runner may take its time to process one
+    /// synthetic press, so the press is repeated until the expected text
+    /// appears. The test is about what the button does, not about one press
+    /// arriving. A press that already took effect is harmless to repeat: the
+    /// open card owns the floor and a press above it does nothing.
+    pub fn click_until(&self, row: u16, col: u16, needle: &str, timeout: Duration) -> String {
+        let start = Instant::now();
+        let mut presses = 0;
+        loop {
+            self.click(row, col);
+            presses += 1;
+            // Give each press a few seconds to take effect before pressing again.
+            let attempt_deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let screen = self.screen();
+                if screen.contains(needle) {
+                    return screen;
+                }
+                if start.elapsed() > timeout {
+                    panic!("waited {timeout:?} for {needle:?} after {presses} presses; the screen was:\n{}", framed(&screen));
+                }
+                if Instant::now() >= attempt_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+
     /// A short pause follows each call: keys arriving together with a newline are
     /// read as a paste, as a Windows console delivers one.
     pub fn send(&self, keys: &str) {

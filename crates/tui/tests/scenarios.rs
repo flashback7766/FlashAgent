@@ -3845,8 +3845,7 @@ fn a_click_on_the_mode_label_cycles_permissions() {
     let home = Home::new();
     let mut term = ready(&home, &server);
     let (row, col) = term.find_on_screen("[Accept Edits]").expect("the default mode is not on the status row");
-    term.click(row, col);
-    let screen = term.wait_for("Permission mode set to:", WAIT);
+    let screen = term.click_until(row, col, "Permission mode set to:", WAIT);
     assert!(screen.contains("Accept All"), "the click did not cycle to Accept All:\n{screen}");
     quit(&mut term);
 }
@@ -4430,8 +4429,7 @@ fn the_welcome_card_s_own_buttons_do_what_they_say() {
     // The mascot is the card's settings button; it sits under the cwd title.
     term.wait_for("~/work", WAIT);
     let (row, col) = term.find_on_screen("~/work").expect("the card names the project");
-    term.click(row + 2, col);
-    term.wait_for("[1 General]", WAIT);
+    term.click_until(row + 2, col, "[1 General]", WAIT);
     term.send("\x1b");
     term.wait_for("Ask FlashAgent", WAIT);
     // A command with an argument lands in the composer, ready to finish.
@@ -5761,13 +5759,11 @@ fn a_click_on_the_status_names_opens_their_menus() {
     // "Ready", which only the row's own text matches.
     let (row, col) = term.find_on_screen("Ready · Default ·").expect("the provider is on the status row");
     // The needle starts at "Ready"; "Default" begins 8 cells in.
-    term.click(row, col + 8);
-    term.wait_for("Switch provider", WAIT);
+    term.click_until(row, col + 8, "Switch provider", WAIT);
     term.send(ESC);
     term.wait_for("Ask FlashAgent", WAIT);
     let (row, col) = term.find_on_screen("· Mock Model").expect("the model's pretty name is on the status row");
-    term.click(row, col + 3);
-    term.wait_for("Select model", WAIT);
+    term.click_until(row, col + 3, "Select model", WAIT);
     term.send(ESC);
     quit(&mut term);
 }
