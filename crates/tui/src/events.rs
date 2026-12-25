@@ -384,11 +384,11 @@ impl App {
         cx: &LoopCtx<'_>,
         session: &str,
         history: Vec<ChatMessage>,
-        card: Option<CompactionResult>,
+        card: Result<CompactionResult, String>,
     ) {
         // The compaction task outlives the screen it was started from: a result
         // for a session that is no longer open is not this conversation's.
-        let window_after = card.as_ref().map(|card| card.window_after).filter(|after| *after > 0);
+        let window_after = card.as_ref().ok().map(|card| card.window_after).filter(|after| *after > 0);
         if !self.apply_compaction_result(session, cx.session_id, history, card, cx.cwd_display) {
             return;
         }
@@ -413,7 +413,7 @@ impl App {
         produced_for: &str,
         open: &str,
         history: Vec<ChatMessage>,
-        card: Option<CompactionResult>,
+        card: Result<CompactionResult, String>,
         cwd_display: &str,
     ) -> bool {
         if produced_for != open {
@@ -423,8 +423,8 @@ impl App {
         self.compacting = false;
         self.compaction_cancel = None;
         match card {
-            Some(result) => self.record_compaction(result),
-            None => self.chat.fail_compaction_card(flashagent_tui::i18n::tr("the conversation is unchanged")),
+            Ok(result) => self.record_compaction(result),
+            Err(reason) => self.chat.fail_compaction_card(&reason),
         }
         // On disk now, not at the next turn or at the exit: a machine that
         // loses power here used to lose the compaction with it, and the
@@ -789,7 +789,8 @@ impl App {
                     .as_ref()
                     .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()));
                 match report {
-                    Some(result) => self.record_compaction(result),
+                    Some(Ok(result)) => self.record_compaction(result),
+                    Some(Err(reason)) => self.chat.fail_compaction_card(&reason),
                     None if *saved == 0 => self.chat.fail_compaction_card(flashagent_tui::i18n::tr("the conversation is unchanged and the window is still full")),
                     None => self.chat.fail_compaction_card(flashagent_tui::i18n::tr("the summary was not kept")),
                 }
@@ -1473,7 +1474,7 @@ mod tests {
             "another-session",
             "the-open-one",
             vec![ChatMessage::user("the stale result")],
-            None,
+            Err("stale failure".into()),
             "~/work",
         );
         assert!(!applied, "a result for another session was applied");
@@ -1481,16 +1482,18 @@ mod tests {
         assert!(app.compacting, "the open session's card was closed by someone else's result");
 
         // The same result, for the session it was made for, lands.
+        app.chat.start_compaction_card();
         let applied = app.apply_compaction_result(
             "the-open-one",
             "the-open-one",
             vec![ChatMessage::user("the new conversation")],
-            None,
+            Err("stream stalled after 300s".into()),
             "~/work",
         );
         assert!(applied);
         assert_eq!(app.history[0].content, "the new conversation");
         assert!(!app.compacting);
+        assert!(app.chat.render(120).iter().any(|(_, row)| row.contains("stream stalled after 300s")));
     }
 
     #[test]
@@ -1509,11 +1512,11 @@ mod tests {
             } else {
                 original
             }));
-            app.mid_turn_report = Some(Arc::new(std::sync::Mutex::new(kept.then(|| CompactionResult {
+            app.mid_turn_report = Some(Arc::new(std::sync::Mutex::new(kept.then(|| Ok(CompactionResult {
                 saved: 0, window_before: 0, window_after: 0,
                 summary: "kept summary".into(), input_tokens: 26_000, output_tokens: 300,
                 archive: vec![ChatMessage::assistant("answer")],
-            }))));
+            })))));
 
             let event = LoopEvent::Compacted { saved: 0 };
             app.track_turn(&event);

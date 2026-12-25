@@ -163,7 +163,7 @@ pub enum UiEvent {
         /// would otherwise be written into the conversation on screen.
         session: String,
         history: Vec<ChatMessage>,
-        card: Option<CompactionResult>,
+        card: Result<CompactionResult, String>,
     },
 }
 

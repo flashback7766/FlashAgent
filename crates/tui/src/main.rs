@@ -1121,7 +1121,7 @@ struct App {
     turn_history: Option<flashagent_core::loop_::SharedHistory>,
     /// The mid-turn compactor's last result, shared with the turn. The core
     /// event says how much was saved; the card needs the summary too.
-    mid_turn_report: Option<Arc<std::sync::Mutex<Option<flashagent_tui::CompactionResult>>>>,
+    mid_turn_report: Option<Arc<std::sync::Mutex<Option<Result<flashagent_tui::CompactionResult, String>>>>>,
     active_steer_tx: Option<tokio::sync::mpsc::UnboundedSender<flashagent_core::Steer>>,
     pending_steers: Vec<(String, Vec<Attachment>)>,
     compacted_messages: Vec<(String, Vec<Attachment>)>,
@@ -3197,7 +3197,10 @@ mod tests {
                 real_used: None,
                 room: None,
                 allow_growth: true,
-                    model: "test-model",
+                model: "test-model",
+                tools: &[],
+                thinking: flashagent_llm::ThinkingEffort::Off,
+                custom_effort: None,
             },
             None,
         )
@@ -3298,7 +3301,10 @@ mod tests {
                 real_used: None,
                 room: None,
                 allow_growth: true,
-                    model: "test-model",
+                model: "test-model",
+                tools: &[],
+                thinking: flashagent_llm::ThinkingEffort::Off,
+                custom_effort: None,
             },
             Some(&sink),
         )
@@ -3387,7 +3393,10 @@ mod tests {
                 real_used: None,
                 room: Some(4_000),
                 allow_growth: true,
-                    model: "test-model",
+                model: "test-model",
+                tools: &[],
+                thinking: flashagent_llm::ThinkingEffort::Off,
+                custom_effort: None,
             },
             None,
         )
@@ -3434,7 +3443,10 @@ mod tests {
                 real_used: None,
                 room: Some(room),
                 allow_growth: true,
-                    model: "test-model",
+                model: "test-model",
+                tools: &[],
+                thinking: flashagent_llm::ThinkingEffort::Off,
+                custom_effort: None,
             },
             None,
         )
@@ -3470,7 +3482,10 @@ mod tests {
                 real_used: None,
                 room: Some(room),
                 allow_growth: true,
-                    model: "test-model",
+                model: "test-model",
+                tools: &[],
+                thinking: flashagent_llm::ThinkingEffort::Off,
+                custom_effort: None,
             },
             None,
         )
@@ -3670,13 +3685,16 @@ mod tests {
             threshold_pct: 50,
             report: report.clone(),
             sink: None,
+            tools: Vec::new(),
+            thinking: flashagent_llm::ThinkingEffort::Off,
+            custom_effort: None,
         };
         let mut history = running_turn(8);
         let prompt_tokens = Some(30_000);
         assert!(compactor.will_compact(&history, prompt_tokens), "the window is past the threshold");
         let done = compactor.compact(&mut history, prompt_tokens).await;
         assert!(matches!(done, flashagent_core::Compaction::Saved(_)));
-        let slot = report.lock().unwrap().take().expect("the app gets the result");
+        let slot = report.lock().unwrap().take().expect("the app gets the result").expect("compaction succeeded");
         assert!(slot.saved > 0);
         assert!(slot.summary.contains("## Objective"), "{}", slot.summary);
         assert!(slot.input_tokens > 0 && slot.output_tokens > 0);
@@ -4591,6 +4609,9 @@ mod tests {
                 room: Some(4_000),
                 allow_growth: true,
                 model: "test-model",
+                tools: &[],
+                thinking: flashagent_llm::ThinkingEffort::Off,
+                custom_effort: None,
             },
             None,
         )
@@ -4607,6 +4628,254 @@ mod tests {
             result.input_tokens, expected
         );
         assert_eq!(result.output_tokens, calls * 10, "the words of every call are counted");
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_tools_and_thinking_options_for_prefix_cache() {
+        struct CaptureOptions {
+            seen: std::sync::Mutex<Vec<(Vec<String>, flashagent_llm::ThinkingEffort, Option<String>)>>,
+        }
+        #[async_trait::async_trait]
+        impl LlmSource for CaptureOptions {
+            async fn turn(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[flashagent_llm::ToolSpec],
+            ) -> Result<futures::stream::BoxStream<'static, Result<flashagent_llm::LlmEvent, flashagent_llm::LlmError>>, flashagent_llm::LlmError> {
+                unreachable!("compaction must use turn_with_options");
+            }
+
+            async fn turn_with_options(
+                &self,
+                _messages: &[ChatMessage],
+                tools: &[flashagent_llm::ToolSpec],
+                options: &flashagent_llm::TurnOptions,
+            ) -> Result<futures::stream::BoxStream<'static, Result<flashagent_llm::LlmEvent, flashagent_llm::LlmError>>, flashagent_llm::LlmError> {
+                self.seen.lock().unwrap().push((
+                    tools.iter().map(|t| t.name.clone()).collect(),
+                    options.thinking,
+                    options.custom_effort.clone(),
+                ));
+                let events = vec![
+                    Ok(flashagent_llm::LlmEvent::TextDelta(SHAPED_SUMMARY.into())),
+                    Ok(flashagent_llm::LlmEvent::Done(flashagent_llm::FinishReason::Stop)),
+                ];
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("c.jsonl");
+        let tools = vec![
+            flashagent_llm::ToolSpec {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters_json: r#"{"type":"object"}"#.into(),
+            },
+            flashagent_llm::ToolSpec {
+                name: "edit_file".into(),
+                description: "edit".into(),
+                parameters_json: r#"{"type":"object"}"#.into(),
+            },
+        ];
+
+        // Single-shot compaction.
+        let src = CaptureOptions { seen: std::sync::Mutex::new(Vec::new()) };
+        let mut history = long_history();
+        let result = compact_context_with_sink(
+            &src,
+            &mut history,
+            crate::compact::Compaction {
+                focus_prompt: None,
+                archive_path: &archive,
+                real_used: None,
+                room: None,
+                allow_growth: true,
+                model: "test-model",
+                tools: &tools,
+                thinking: flashagent_llm::ThinkingEffort::High,
+                custom_effort: Some("xhigh"),
+            },
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "compaction failed: {result:?}");
+        let seen = src.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, vec!["read_file".to_string(), "edit_file".to_string()]);
+        assert_eq!(seen[0].1, flashagent_llm::ThinkingEffort::High);
+        assert_eq!(seen[0].2.as_deref(), Some("xhigh"));
+
+        // Multi-part compaction also forwards tools + thinking options.
+        let src = CaptureOptions { seen: std::sync::Mutex::new(Vec::new()) };
+        let mut history = long_history();
+        history.push(ChatMessage::assistant("a long middle ".repeat(4000)));
+        history.push(ChatMessage::user("second question"));
+        let result = compact_context_with_sink(
+            &src,
+            &mut history,
+            crate::compact::Compaction {
+                focus_prompt: None,
+                archive_path: &archive,
+                real_used: None,
+                room: Some(4_000),
+                allow_growth: true,
+                model: "test-model",
+                tools: &tools,
+                thinking: flashagent_llm::ThinkingEffort::Medium,
+                custom_effort: Some("medium"),
+            },
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "multi-part compaction failed: {result:?}");
+        let seen = src.seen.lock().unwrap().clone();
+        assert!(seen.len() >= 3);
+        for (names, thinking, custom) in seen {
+            assert_eq!(names, vec!["read_file".to_string(), "edit_file".to_string()]);
+            assert_eq!(thinking, flashagent_llm::ThinkingEffort::Medium);
+            assert_eq!(custom.as_deref(), Some("medium"));
+        }
+    }
+
+    #[test]
+    fn compaction_timeouts_support_large_contexts() {
+        assert_eq!(crate::compact::COMPACT_START_TIMEOUT, std::time::Duration::from_secs(900));
+        assert_eq!(crate::compact::COMPACT_EVENT_TIMEOUT, std::time::Duration::from_secs(300));
+        assert_eq!(crate::compact::COMPACT_OVERALL_TIMEOUT, std::time::Duration::from_secs(1800));
+    }
+
+    #[tokio::test]
+    async fn compaction_reports_real_failure_reasons() {
+        struct StartErr;
+        #[async_trait::async_trait]
+        impl LlmSource for StartErr {
+            async fn turn(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[flashagent_llm::ToolSpec],
+            ) -> Result<futures::stream::BoxStream<'static, Result<flashagent_llm::LlmEvent, flashagent_llm::LlmError>>, flashagent_llm::LlmError> {
+                Err(flashagent_llm::LlmError::Status { status: 503, body: "slot busy".into() })
+            }
+        }
+
+        struct StreamErr;
+        #[async_trait::async_trait]
+        impl LlmSource for StreamErr {
+            async fn turn(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[flashagent_llm::ToolSpec],
+            ) -> Result<futures::stream::BoxStream<'static, Result<flashagent_llm::LlmEvent, flashagent_llm::LlmError>>, flashagent_llm::LlmError> {
+                let events = vec![
+                    Ok(flashagent_llm::LlmEvent::TextDelta("partial".into())),
+                    Err(flashagent_llm::LlmError::Stream("reset by peer".into())),
+                ];
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        struct AbruptClose;
+        #[async_trait::async_trait]
+        impl LlmSource for AbruptClose {
+            async fn turn(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[flashagent_llm::ToolSpec],
+            ) -> Result<futures::stream::BoxStream<'static, Result<flashagent_llm::LlmEvent, flashagent_llm::LlmError>>, flashagent_llm::LlmError> {
+                let events = vec![Ok(flashagent_llm::LlmEvent::TextDelta("partial".into()))];
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        struct EmptySummary;
+        #[async_trait::async_trait]
+        impl LlmSource for EmptySummary {
+            async fn turn(
+                &self,
+                _messages: &[ChatMessage],
+                _tools: &[flashagent_llm::ToolSpec],
+            ) -> Result<futures::stream::BoxStream<'static, Result<flashagent_llm::LlmEvent, flashagent_llm::LlmError>>, flashagent_llm::LlmError> {
+                let events = vec![
+                    Ok(flashagent_llm::LlmEvent::TextDelta("   \n ".into())),
+                    Ok(flashagent_llm::LlmEvent::Done(flashagent_llm::FinishReason::Stop)),
+                ];
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("c.jsonl");
+        let ask = crate::compact::Compaction {
+            focus_prompt: None,
+            archive_path: &archive,
+            real_used: None,
+            room: None,
+            allow_growth: false,
+            model: "test-model",
+            tools: &[],
+            thinking: flashagent_llm::ThinkingEffort::Off,
+            custom_effort: None,
+        };
+
+        let err = compact_context_with_sink(&StartErr, &mut long_history(), ask, None).await.unwrap_err();
+        assert!(err.contains("503") && err.contains("slot busy"), "got: {err}");
+
+        let err = compact_context_with_sink(&StreamErr, &mut long_history(), ask, None).await.unwrap_err();
+        assert!(err.contains("reset by peer"), "got: {err}");
+
+        let err = compact_context_with_sink(&AbruptClose, &mut long_history(), ask, None).await.unwrap_err();
+        assert_eq!(err, "connection closed before completion");
+
+        let err = compact_context_with_sink(&EmptySummary, &mut long_history(), ask, None).await.unwrap_err();
+        assert_eq!(err, "model returned an empty summary");
+
+        let err = compact_context_with_sink(
+            &ScriptedCompaction(flashagent_llm::FinishReason::ToolUse),
+            &mut long_history(),
+            ask,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "model called a tool instead of writing a summary");
+
+        // Summary longer than the replaced exchange when growth is disallowed.
+        let mut tiny = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("ok"),
+        ];
+        let err = compact_context_with_sink(
+            &ScriptedCompaction(flashagent_llm::FinishReason::Stop),
+            &mut tiny,
+            ask,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "summary did not shrink context");
+
+        // TurnCompactor publishes the failure reason into its shared report slot.
+        let report = Arc::new(std::sync::Mutex::new(None));
+        let compactor = TurnCompactor {
+            model: "test-model".to_string(),
+            source: Arc::new(StartErr),
+            archive: Some(archive),
+            capacity: 40_000,
+            fixed: 0,
+            threshold_pct: 50,
+            report: report.clone(),
+            sink: None,
+            tools: Vec::new(),
+            thinking: flashagent_llm::ThinkingEffort::Off,
+            custom_effort: None,
+        };
+        let mut running = running_turn(8);
+        let done = compactor.compact(&mut running, Some(30_000)).await;
+        assert!(matches!(done, flashagent_core::Compaction::Failed));
+        let slot = report.lock().unwrap().take().expect("failure stored").unwrap_err();
+        assert!(slot.contains("503") && slot.contains("slot busy"), "got: {slot}");
     }
 }
 

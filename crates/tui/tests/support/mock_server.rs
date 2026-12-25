@@ -36,7 +36,24 @@ pub struct Request {
 impl Request {
     /// As opposed to a side request.
     pub fn is_turn(&self) -> bool {
-        self.method == "POST" && self.body["tools"].as_array().is_some_and(|t| !t.is_empty()) && !self.is_warm_up()
+        self.method == "POST"
+            && self.body["tools"].as_array().is_some_and(|t| !t.is_empty())
+            && !self.is_warm_up()
+            && !self.is_compaction()
+    }
+
+    /// Compaction carries the active tool schemas to preserve the KV cache
+    /// prefix, so it is identified by its trailing summary instruction.
+    pub fn is_compaction(&self) -> bool {
+        self.method == "POST"
+            && self.body["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|c| {
+                    c.contains("Summarize the conversation above")
+                        || c.contains("The summaries above are the parts of one conversation")
+                })
     }
 
     /// The cache warm-up (`warm.rs`): it asks for one token.

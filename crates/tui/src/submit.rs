@@ -1029,7 +1029,7 @@ impl App {
             return;
         }
         let Some(archive) = session_path(cx.session_id) else {
-            self.chat.push_system("Compaction failed or saved no space · conversation unchanged");
+            self.chat.push_system("Compaction failed: no session archive path · conversation unchanged");
             return;
         };
         // One exchange is enough: the person asked for a compaction, and the
@@ -1065,6 +1065,9 @@ impl App {
         // own counter, and the compaction decides on the same numbers the bar
         // shows.
         let model = self.current_model.clone();
+        let mut tools = cx.perm.specs();
+        flashagent_core::registry::ordered_specs(&mut tools);
+        let turn_opts = build_turn_options(&self.config, &self.current_effort);
         let session = cx.session_id.clone();
         let tx = cx.tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1075,8 +1078,15 @@ impl App {
                 source.as_ref(),
                 &mut history,
                 crate::compact::Compaction {
-                    focus_prompt: focus.as_deref(), archive_path: &archive, real_used: Some(used),
-                    room: Some(room), allow_growth, model: &model,
+                    focus_prompt: focus.as_deref(),
+                    archive_path: &archive,
+                    real_used: Some(used),
+                    room: Some(room),
+                    allow_growth,
+                    model: &model,
+                    tools: &tools,
+                    thinking: turn_opts.thinking,
+                    custom_effort: turn_opts.custom_effort.as_deref(),
                 },
                 Some(&sink),
             );
@@ -1084,7 +1094,7 @@ impl App {
                 result = work => result,
                 _ = async {
                     while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(25)).await; }
-                } => None,
+                } => Err("compaction cancelled".to_string()),
             };
             let _ = tx.send(UiEvent::Compacted { session, history, card: result });
         });

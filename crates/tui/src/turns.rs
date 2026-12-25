@@ -244,6 +244,8 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         self.cancel_recap();
         // A long task fills the window between its own steps; the same threshold
         // that summarizes between prompts summarizes here.
+        let mut compact_tools = cx.perm.specs();
+        flashagent_core::registry::ordered_specs(&mut compact_tools);
         let report = Arc::new(std::sync::Mutex::new(None));
         let compactor = (self.config.auto_compact_context && self.context_usage.total_capacity > 0).then(|| {
             Arc::new(TurnCompactor {
@@ -258,6 +260,9 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                 report: report.clone(),
                 sink: Some(SummarySink::ui(cx.tx.clone())),
                 model: self.current_model.clone(),
+                tools: compact_tools.clone(),
+                thinking: turn_opts.thinking,
+                custom_effort: turn_opts.custom_effort.clone(),
             })
         });
         self.mid_turn_report = compactor.is_some().then_some(report);
@@ -316,6 +321,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
             }
             let exec_compactor: Option<Arc<dyn flashagent_core::Compactor>> =
                 (self.config.auto_compact_context && exec_cap > 0).then(|| {
+                    let exec_turn_opts = build_turn_options(&self.config, &preset.executor.thinking_effort);
                     Arc::new(TurnCompactor {
                         source: exec_source.clone(),
                         archive: None,
@@ -328,6 +334,9 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                         report: Arc::new(std::sync::Mutex::new(None)),
                         sink: Some(SummarySink::ui(cx.tx.clone())),
                         model: exec_model.clone(),
+                        tools: compact_tools.clone(),
+                        thinking: exec_turn_opts.thinking,
+                        custom_effort: exec_turn_opts.custom_effort,
                     }) as Arc<dyn flashagent_core::Compactor>
                 });
             let planner_compactor: Option<Arc<dyn flashagent_core::Compactor>> = compactor

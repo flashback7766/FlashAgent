@@ -6,7 +6,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use support::mock_server::{MockServer, Reply, MODEL};
+use support::mock_server::{MockServer, Reply, Request, MODEL};
 use support::term::{version, Home, Term, ENTER, ESC};
 
 const COLS: u16 = 120;
@@ -2199,6 +2199,20 @@ fn compaction_refreshes_the_gauge_before_another_prompt() {
     assert!(!screen.contains("Context compacted:"), "the summary card has a second, yellow success message:\n{screen}");
     assert!(screen.contains("/33k"), "the context gauge disappeared:\n{screen}");
     assert_eq!(server.turns().len(), 2, "the gauge must refresh without another model turn");
+    let compact_req = server
+        .requests()
+        .into_iter()
+        .find(Request::is_compaction)
+        .expect("compaction request reached mock server");
+    assert!(
+        compact_req.body["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "compaction must keep active tool schemas for prefix cache reuse"
+    );
+    assert_ne!(
+        compact_req.body.get("reasoning_effort").and_then(|v| v.as_str()),
+        Some("none"),
+        "compaction must not force thinking off when session uses auto/default"
+    );
 }
 
 #[test]
@@ -2247,6 +2261,10 @@ fn failed_compaction_keeps_the_previous_gauge() {
     term.type_text("/compact");
     term.send(ENTER);
     let screen = term.wait_for("Session compaction failed", WAIT);
+    assert!(
+        screen.contains("model returned an empty summary"),
+        "the real compaction failure reason must be shown:\n{screen}"
+    );
     assert!(screen.contains("26k/33k"), "a failed summary must not lower the unchanged window:\n{screen}");
     let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&session).unwrap()).unwrap();
     assert_eq!(after["messages"], before["messages"], "an empty summary must not replace the conversation");

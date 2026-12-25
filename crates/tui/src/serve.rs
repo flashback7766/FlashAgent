@@ -383,14 +383,19 @@ async fn compact_between_prompts(
             )),
             allow_growth: false,
             model: &compactor.model,
+            tools: &compactor.tools,
+            thinking: compactor.thinking,
+            custom_effort: compactor.custom_effort.as_deref(),
         },
         None,
     )
     .await;
-    if result.is_some() {
-        work
-    } else {
-        history
+    match result {
+        Ok(_) => work,
+        Err(reason) => {
+            eprintln!("[serve] compaction failed: {reason}");
+            history
+        }
     }
 }
 
@@ -400,8 +405,11 @@ async fn compact_now(
     compactor: Arc<crate::compact::TurnCompactor>,
     history: Vec<ChatMessage>,
     used: usize,
-) -> Option<(Vec<ChatMessage>, usize)> {
-    let archive = compactor.archive.clone()?;
+) -> Result<(Vec<ChatMessage>, usize), String> {
+    let archive = compactor
+        .archive
+        .clone()
+        .ok_or_else(|| "no session archive path".to_string())?;
     let mut work = history;
     let result = crate::compact::compact_context_with_sink(
         compactor.source.as_ref(),
@@ -418,11 +426,14 @@ async fn compact_now(
             // smaller: the person asked for a smaller window.
             allow_growth: true,
             model: &compactor.model,
+            tools: &compactor.tools,
+            thinking: compactor.thinking,
+            custom_effort: compactor.custom_effort.as_deref(),
         },
         None,
     )
     .await?;
-    Some((work, result.saved))
+    Ok((work, result.saved))
 }
 
 /// The map from a loop event to what the client polls.
@@ -740,6 +751,9 @@ impl ServeApp {
         session_key: String,
     ) -> Self {
         let compactor = base.compactor.map(|(capacity, fixed, threshold_pct)| {
+            let mut tools = base.perm.specs();
+            flashagent_core::registry::ordered_specs(&mut tools);
+            let turn_opts = flashagent_core::config::build_turn_options(&base.config, &base.effort);
             Arc::new(crate::compact::TurnCompactor {
                 source: base.source_dyn.clone(),
                 archive: crate::sessions::session_path(&session_id),
@@ -749,6 +763,9 @@ impl ServeApp {
                 report: Arc::new(Mutex::new(None)),
                 sink: None,
                 model: base.model.clone(),
+                tools,
+                thinking: turn_opts.thinking,
+                custom_effort: turn_opts.custom_effort,
             })
         });
         Self {
@@ -1359,6 +1376,9 @@ async fn handle(
                             .expect("serve app")
                             .session_id
                             .clone();
+                        let mut compact_tools = base.perm.specs();
+                        flashagent_core::registry::ordered_specs(&mut compact_tools);
+                        let compact_opts = flashagent_core::config::build_turn_options(&base.config, &base.effort);
                         let compactor = Arc::new(crate::compact::TurnCompactor {
                             source: base.source_dyn.clone(),
                             archive: crate::sessions::session_path(&session_id),
@@ -1368,9 +1388,12 @@ async fn handle(
                             report: Arc::new(Mutex::new(None)),
                             sink: None,
                             model: base.model.clone(),
+                            tools: compact_tools,
+                            thinking: compact_opts.thinking,
+                            custom_effort: compact_opts.custom_effort,
                         });
                         match compact_now(compactor, history, used).await {
-                            Some((work, saved)) => {
+                            Ok((work, saved)) => {
                                 let applied = {
                                     let mut st = session.state.lock().expect("serve state");
                                     // A turn that started meanwhile owns the
@@ -1424,9 +1447,9 @@ async fn handle(
                                     }),
                                 )
                             }
-                            None => (
+                            Err(reason) => (
                                 500u16,
-                                serde_json::json!({"error": "compaction failed"}),
+                                serde_json::json!({"error": format!("compaction failed: {reason}")}),
                             ),
                         }
                     }
