@@ -1121,6 +1121,7 @@ struct App {
     turn_history: Option<flashagent_core::loop_::SharedHistory>,
     /// The mid-turn compactor's last result, shared with the turn. The core
     /// event says how much was saved; the card needs the summary too.
+    #[allow(clippy::type_complexity)]
     mid_turn_report: Option<Arc<std::sync::Mutex<Option<Result<flashagent_tui::CompactionResult, String>>>>>,
     active_steer_tx: Option<tokio::sync::mpsc::UnboundedSender<flashagent_core::Steer>>,
     pending_steers: Vec<(String, Vec<Attachment>)>,
@@ -4632,8 +4633,9 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_preserves_tools_and_thinking_options_for_prefix_cache() {
+        type CapturedCall = (Vec<String>, flashagent_llm::ThinkingEffort, Option<String>);
         struct CaptureOptions {
-            seen: std::sync::Mutex<Vec<(Vec<String>, flashagent_llm::ThinkingEffort, Option<String>)>>,
+            seen: std::sync::Mutex<Vec<CapturedCall>>,
         }
         #[async_trait::async_trait]
         impl LlmSource for CaptureOptions {
