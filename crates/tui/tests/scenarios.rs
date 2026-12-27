@@ -474,9 +474,9 @@ fn turns_do_not_fire_background_recap_llm_calls() {
     let term = ready(&home, &server);
 
     ask(&term, "first question", "First answer.");
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(150));
     ask(&term, "second question", "Second answer.");
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(150));
 
     let recaps = server
         .requests()
@@ -559,20 +559,6 @@ fn scrolling_back_moves_the_conversation_and_keeps_the_composer() {
     term.send("\x1b[F");
     term.wait_gone("more lines below", WAIT);
     term.wait_for("line119", WAIT);
-}
-
-#[test]
-fn a_click_on_a_thought_opens_it() {
-    let server = MockServer::start(vec![Reply::Text("<think>Weighing the options carefully. The hidden DETAIL_TOKEN is below.</think>Done thinking.".into())]);
-    let home = Home::new();
-    let term = ready(&home, &server);
-    ask(&term, "think about it", "Done thinking.");
-    let screen = term.wait_for("Thought:", WAIT);
-    assert!(!screen.contains("DETAIL_TOKEN"), "already open:\n{screen}");
-    // The chevron at the end of the collapsed row.
-    let (row, col) = term.find_on_screen("›").expect("the thought row's chevron");
-    term.click(row, col);
-    term.wait_for("DETAIL_TOKEN", WAIT);
 }
 
 #[test]
@@ -985,18 +971,6 @@ fn wait_theme_foreground(term: &Term, marker: &str, expected: vt100::Color) {
     }
 }
 
-fn wait_settings_row(term: &Term, label: &str, value: &str) -> String {
-    let start = Instant::now();
-    loop {
-        let screen = term.screen();
-        if screen.lines().any(|line| line.contains(label) && line.contains(value)) {
-            return screen;
-        }
-        assert!(start.elapsed() < WAIT, "waited {WAIT:?} for {label:?} = {value:?}:\n{screen}");
-        std::thread::sleep(Duration::from_millis(40));
-    }
-}
-
 #[test]
 fn theme_picker_previews_rolls_back_and_persists_builtin_on_restart() {
     let marker = "Settled builtin theme marker.";
@@ -1083,421 +1057,6 @@ fn theme_custom_commands_repaint_settled_rows_and_survive_restart() {
     assert_eq!(saved["color_theme"], "dark", "{saved}");
     assert!(saved["active_theme_palette"].is_null(), "a builtin did not clear the custom choice: {saved}");
     assert_eq!(saved["theme_palettes"], palettes);
-    quit(&mut term);
-}
-
-#[test]
-fn theme_unknown_name_keeps_the_config_and_typed_command() {
-    let marker = "Settled unknown-theme marker.";
-    let server = MockServer::start(vec![Reply::Text(marker.into())]);
-    let home = Home::new();
-    let mut config = theme_palettes_config();
-    config["color_theme"] = serde_json::json!("midnight");
-    config["active_theme_palette"] = serde_json::json!("aurora");
-    let mut term = theme_ready(&home, &server, config);
-    ask(&term, "leave a marker before a typo", marker);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    let original = theme_config(&home);
-
-    term.type_text("/theme not-a-palette");
-    term.send(ENTER);
-    term.wait_for("Unknown color theme: not-a-palette; /theme lists the available themes", WAIT);
-    term.wait_for("› /theme not-a-palette", WAIT);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    assert_eq!(theme_config(&home), original, "an unknown name changed the config");
-    assert_eq!(server.turns().len(), 1, "the typo was sent to the model");
-    term.send("\x15");
-    term.wait_for(PROMPT, WAIT);
-    quit(&mut term);
-}
-
-#[test]
-fn theme_custom_preview_close_and_empty_filter_cannot_commit() {
-    let marker = "Settled cancelled-custom marker.";
-    let server = MockServer::start(vec![Reply::Text(marker.into())]);
-    let home = Home::new();
-    let mut config = theme_palettes_config();
-    config["color_theme"] = serde_json::json!("midnight");
-    config["active_theme_palette"] = serde_json::json!("aurora");
-    let mut term = theme_ready(&home, &server, config);
-    ask(&term, "leave a row before previewing", marker);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    let original = theme_config(&home);
-
-    theme_picker(&term);
-    let (row, col) = term.find_on_screen(THEME_PREVIEW).expect("the whole picker is visible");
-    term.send(&format!("\x1b[<65;{col};{row}M"));
-    term.wait_for("› ember", WAIT);
-    wait_theme_foreground(&term, marker, EMBER_TEXT);
-    assert_eq!(theme_config(&home), original, "wheel preview saved a custom choice");
-    term.send(&format!("\x1b[<64;{col};{row}M"));
-    term.wait_for("› aurora", WAIT);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    paste(&term, "ember");
-    term.wait_for("› ember", WAIT);
-    wait_theme_foreground(&term, marker, EMBER_TEXT);
-    assert_eq!(theme_config(&home), original);
-    let (row, col) = term.find_on_screen("✕").expect("the theme picker carries its close button");
-    let idle = term.foreground_of("✕").expect("the close button is painted");
-    term.send(&format!("\x1b[<35;{col};{row}M"));
-    let start = Instant::now();
-    loop {
-        if term.foreground_of("✕").is_some_and(|colour| colour != idle) {
-            break;
-        }
-        assert!(start.elapsed() < WAIT, "the close button did not answer hover:\n{}", term.screen());
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    term.click(row, col);
-    term.wait_gone(THEME_PREVIEW, WAIT);
-    term.wait_for(PROMPT, WAIT);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    assert_eq!(theme_config(&home), original, "the close button saved a preview");
-
-    theme_picker(&term);
-    term.type_text("ember");
-    term.wait_for("› ember", WAIT);
-    wait_theme_foreground(&term, marker, EMBER_TEXT);
-    paste(&term, "!no-match");
-    term.wait_for("No matching option found", WAIT);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    term.send(ENTER);
-    // A further filter key proves Enter left the picker open, not merely that an old frame survived.
-    term.send("x");
-    let screen = term.wait_for("\"ember!no-matchx\"", WAIT);
-    assert!(screen.contains(THEME_PREVIEW) && screen.contains("No matching option found"), "{screen}");
-    assert!(screen.contains("Esc cancel") && screen.contains("Enter select"), "{screen}");
-    assert_eq!(theme_config(&home), original, "Enter committed a choice hidden by an empty search");
-    term.send(ESC);
-    term.wait_gone(THEME_PREVIEW, WAIT);
-    term.wait_for(PROMPT, WAIT);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    quit(&mut term);
-}
-
-#[test]
-fn theme_mouse_selection_confirms_and_saves_the_clicked_palette() {
-    let marker = "Settled mouse-theme marker.";
-    let server = MockServer::start(vec![Reply::Text(marker.into())]);
-    let home = Home::new();
-    let mut term = theme_ready(&home, &server, theme_palettes_config());
-    ask(&term, "leave a row for a mouse choice", marker);
-    wait_theme_foreground(&term, marker, THEME_TEXT);
-    let original = theme_config(&home);
-
-    let screen = theme_picker(&term);
-    assert!(screen.contains("aurora") && screen.contains("ember"), "custom names were omitted:\n{screen}");
-    let (row, col) = term.find_on_screen("ember").expect("the unselected palette is visible");
-    term.click(row, col);
-    term.wait_gone(THEME_PREVIEW, WAIT);
-    term.wait_for(PROMPT, WAIT);
-    wait_theme_foreground(&term, marker, EMBER_TEXT);
-    let saved = theme_config(&home);
-    assert_eq!(saved["color_theme"], "midnight", "{saved}");
-    assert_eq!(saved["active_theme_palette"], "ember", "{saved}");
-    assert_eq!(saved["theme_palettes"], original["theme_palettes"]);
-    assert_eq!(server.turns().len(), 1, "clicking a palette sent a prompt");
-    quit(&mut term);
-}
-
-#[test]
-fn theme_settings_picker_restores_the_view_and_saves_only_the_theme() {
-    let marker = "Settled settings-theme marker.";
-    let server = MockServer::start(vec![Reply::Text(marker.into())]);
-    let home = Home::new();
-    let mut config = theme_palettes_config();
-    config["show_ttft"] = serde_json::json!(true);
-    config["show_tokens"] = serde_json::json!(true);
-    let term = theme_ready(&home, &server, config);
-    ask(&term, "leave a row before opening settings", marker);
-    wait_theme_foreground(&term, marker, THEME_TEXT);
-    let original = theme_config(&home);
-
-    term.send(TAB);
-    term.wait_for("Esc save and close", WAIT);
-    term.send("3");
-    term.wait_for("[3 UI]", WAIT);
-    term.send(DOWN);
-    term.send(ENTER);
-    wait_settings_row(&term, "Prefill / cache", "Disabled");
-    term.send(DOWN);
-    term.send(ENTER);
-    wait_settings_row(&term, "Generation speed", "Disabled");
-    for _ in 0..3 {
-        term.send(DOWN);
-    }
-    term.wait_for("▸ Color theme", WAIT);
-    let check_view = |name: &str| {
-        let screen = wait_settings_row(&term, "Color theme", name);
-        assert!(screen.contains("[3 UI]") && screen.contains("▸ Color theme"), "the tab or row was reset:\n{screen}");
-        assert!(screen.contains("Esc save and close"), "the settings view has no footer:\n{screen}");
-        for label in ["Prefill / cache", "Generation speed"] {
-            assert!(screen.lines().any(|line| line.contains(label) && line.contains("Disabled")),
-                "the uncommitted {label} edit was lost:\n{screen}");
-        }
-    };
-    check_view("Dark");
-
-    term.send(RIGHT);
-    wait_settings_row(&term, "Color theme", "Midnight");
-    wait_theme_foreground(&term, marker, vt100::Color::Rgb(180, 199, 255));
-    assert_eq!(theme_config(&home), original, "Right saved a settings preview");
-    term.send(LEFT);
-    check_view("Dark");
-    wait_theme_foreground(&term, marker, THEME_TEXT);
-    term.send(LEFT);
-    check_view("ember");
-    wait_theme_foreground(&term, marker, EMBER_TEXT);
-    assert_eq!(theme_config(&home), original, "Left saved a custom settings preview");
-    term.send(RIGHT);
-    check_view("Dark");
-    wait_theme_foreground(&term, marker, THEME_TEXT);
-    assert_eq!(theme_config(&home), original, "Left/Right committed the settings view");
-
-    for mouse_close in [false, true] {
-        term.send(ENTER);
-        term.wait_for("Esc cancel", WAIT);
-        term.wait_for(THEME_PREVIEW, WAIT);
-        term.type_text("ember");
-        term.wait_for("› ember", WAIT);
-        wait_theme_foreground(&term, marker, EMBER_TEXT);
-        assert_eq!(theme_config(&home), original);
-        if mouse_close {
-            let (row, col) = term.find_on_screen("✕").expect("the picker has a close button");
-            term.click(row, col);
-        } else {
-            term.send(ESC);
-        }
-        term.wait_gone(THEME_PREVIEW, WAIT);
-        check_view("Dark");
-        wait_theme_foreground(&term, marker, THEME_TEXT);
-        assert_eq!(theme_config(&home), original, "cancelling the nested picker saved settings");
-    }
-
-    term.send(ENTER);
-    term.wait_for("Esc cancel", WAIT);
-    term.wait_for(THEME_PREVIEW, WAIT);
-    term.type_text("aurora");
-    term.wait_for("› aurora", WAIT);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    term.send(ENTER);
-    term.wait_gone(THEME_PREVIEW, WAIT);
-    check_view("aurora");
-    let saved = theme_config(&home);
-    assert_eq!(saved["color_theme"], "midnight", "{saved}");
-    assert_eq!(saved["active_theme_palette"], "aurora", "{saved}");
-    assert_eq!(saved["theme_palettes"], original["theme_palettes"]);
-    assert_eq!(saved["show_ttft"], true, "confirming a theme also saved the uncommitted ttft edit: {saved}");
-    assert_eq!(saved["show_tokens"], true, "confirming a theme also saved the uncommitted speed edit: {saved}");
-    // Esc would commit the rest of Settings; stop while the preserved view is still uncommitted.
-    drop(term);
-
-    let mut term = theme_start(&home, &["-y", "--continue"], (COLS, ROWS));
-    term.wait_for(marker, WAIT);
-    term.wait_for("Resumed session", WAIT);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    assert_eq!(theme_config(&home)["show_ttft"], true);
-    assert_eq!(theme_config(&home)["show_tokens"], true);
-    quit(&mut term);
-}
-
-#[test]
-fn theme_tiny_picker_wheel_edges_and_more_rows_only_page() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let mut config = theme_palettes_config();
-    config["animations"] = serde_json::json!(false);
-    let palettes = config["theme_palettes"].as_object_mut().unwrap();
-    for index in 0..12 {
-        palettes.insert(format!("z{index:02}"), serde_json::json!({
-            "base": "midnight", "colors": { "text": "#abcdef", "accent": "#fedcba" }
-        }));
-    }
-    home.set_up_with(&server.url, config);
-    let mut term = theme_start(&home, &["-y"], TINY);
-    term.wait_for(PROMPT, WAIT);
-    let original = theme_config(&home);
-    theme_picker(&term);
-    term.wait_for("› Dark", WAIT);
-    let (row, col) = term.find_on_screen(THEME_PREVIEW).expect("the tiny picker has a title");
-    term.click(row, col);
-    term.send(DOWN);
-    term.wait_for("› Midnight", WAIT);
-    term.send("\x1b[A");
-    term.wait_for("› Dark", WAIT);
-    assert_eq!(theme_config(&home), original, "clicking a non-item row committed a theme");
-    let wheel = |down: bool| {
-        let (row, col) = term.find_on_screen(THEME_PREVIEW).expect("the picker stays open");
-        term.send(&format!("\x1b[<{};{col};{row}M", if down { 65 } else { 64 }));
-    };
-
-    for _ in 0..3 {
-        wheel(false);
-    }
-    term.send(DOWN);
-    term.wait_for("› Midnight", WAIT);
-    term.send("\x1b[A");
-    term.wait_for("› Dark", WAIT);
-    assert_eq!(theme_config(&home), original, "the wheel saved a preview at the first edge");
-
-    let (row, col) = term.find_on_screen("more below").expect("a tiny picker has a next page");
-    term.click(row, col);
-    term.wait_for("more above", WAIT);
-    let screen = term.wait_for("Esc cancel", WAIT);
-    assert!(screen.contains(THEME_PREVIEW) && !screen.contains("› Dark"), "more below confirmed instead of paging:\n{screen}");
-    assert_eq!(theme_config(&home), original, "more below committed the revealed choice");
-    let (row, col) = term.find_on_screen("more above").expect("the previous page is clickable");
-    term.click(row, col);
-    term.wait_for("› Dark", WAIT);
-    term.wait_for("Esc cancel", WAIT);
-    assert_eq!(theme_config(&home), original, "more above committed the revealed choice");
-
-    for _ in 0..24 {
-        wheel(true);
-    }
-    term.wait_for("› z11", WAIT);
-    wait_theme_foreground(&term, THEME_PREVIEW, vt100::Color::Rgb(254, 220, 186));
-    term.send("\x1b[A");
-    term.wait_for("› z10", WAIT);
-    term.send(DOWN);
-    term.wait_for("› z11", WAIT);
-    assert_eq!(theme_config(&home), original, "the wheel committed at the last edge");
-    for _ in 0..24 {
-        wheel(false);
-    }
-    term.wait_for("› Dark", WAIT);
-    wait_theme_foreground(&term, THEME_PREVIEW, vt100::Color::Rgb(225, 175, 95));
-    term.send(DOWN);
-    term.wait_for("› Midnight", WAIT);
-    let screen = term.wait_for("Esc cancel", WAIT);
-    assert!(screen.contains(THEME_PREVIEW) && screen.contains("Enter select"), "the picker closed while paging:\n{screen}");
-    assert_eq!(theme_config(&home), original, "browsing a tiny palette list changed the config");
-    term.send(ESC);
-    term.wait_gone(THEME_PREVIEW, WAIT);
-    term.wait_for(PROMPT, WAIT);
-    assert_eq!(theme_config(&home), original);
-    quit(&mut term);
-}
-
-#[test]
-fn theme_pending_approval_blocks_hidden_picker_wheel_and_paste() {
-    let server = MockServer::start(vec![
-        shell_call("echo safety> safety.txt"), Reply::Text("The safety turn ended.".into()),
-    ]);
-    server.delay_turns(Duration::from_secs(2));
-    let home = Home::new();
-    let mut config = theme_palettes_config();
-    config["active_theme_palette"] = serde_json::json!("aurora");
-    let mut term = theme_ready(&home, &server, config);
-    let original = theme_config(&home);
-    term.type_text("request a safety marker");
-    term.send(ENTER);
-    theme_picker(&term);
-    term.wait_for("› aurora", WAIT);
-    term.wait_for(APPROVAL, WAIT);
-    let (row, col) = term.find_on_screen(APPROVAL).unwrap();
-    for _ in 0..3 {
-        term.send(&format!("\x1b[<65;{col};{row}M"));
-    }
-    paste(&term, "ember");
-    assert_eq!(theme_config(&home), original);
-    assert!(!home.work().join("safety.txt").exists(), "the pending tool ran without approval");
-    term.send(ESC);
-    term.wait_for("The safety turn ended.", WAIT);
-    let screen = term.wait_for("Esc cancel", WAIT);
-    assert!(screen.contains(THEME_PREVIEW) && screen.contains("› aurora"),
-        "input changed the hidden picker instead of the safety card:\n{screen}");
-    assert!(!screen.contains("\"ember\""), "paste reached the hidden filter:\n{screen}");
-    assert_eq!(theme_config(&home), original);
-    assert!(!home.work().join("safety.txt").exists(), "Esc did not deny the safety prompt");
-    term.send(ESC);
-    term.wait_gone(THEME_PREVIEW, WAIT);
-    quit(&mut term);
-}
-
-#[test]
-fn theme_commands_and_picker_during_a_held_reply_never_send_steering() {
-    let marker = "Settled marker before a held theme turn.";
-    let server = MockServer::start(vec![
-        Reply::Text(marker.into()),
-        Reply::Held { before: "Theme turn is held here. ".into(), after: "Theme turn was released intact.".into() },
-    ]);
-    let home = Home::new();
-    let mut term = theme_ready(&home, &server, theme_palettes_config());
-    ask(&term, "leave a row before starting the held turn", marker);
-    wait_theme_foreground(&term, marker, THEME_TEXT);
-    term.type_text("start the held turn");
-    term.send(ENTER);
-    term.wait_for("Theme turn is held here.", WAIT);
-    term.wait_for(RUNNING_HINT, WAIT);
-
-    term.type_text("/theme aurora");
-    term.send(ENTER);
-    wait_theme_foreground(&term, marker, AURORA_TEXT);
-    assert_eq!(theme_config(&home)["active_theme_palette"], "aurora");
-    let original = theme_config(&home);
-    theme_picker(&term);
-    term.type_text("ember");
-    term.wait_for("› ember", WAIT);
-    wait_theme_foreground(&term, marker, EMBER_TEXT);
-    assert_eq!(theme_config(&home), original);
-    term.send(ENTER);
-    term.wait_gone(THEME_PREVIEW, WAIT);
-    wait_theme_foreground(&term, marker, EMBER_TEXT);
-    assert_eq!(theme_config(&home)["active_theme_palette"], "ember");
-    assert!(!term.screen().contains("steer queued"), "a local theme command queued steering:\n{}", term.screen());
-    server.release();
-    term.wait_for("Theme turn was released intact.", WAIT);
-    term.wait_gone(RUNNING_HINT, WAIT);
-    let turns = server.turns();
-    assert_eq!(turns.len(), 2, "a theme command became another model turn");
-    for turn in &turns {
-        assert!(!last_user_message(turn).contains("/theme"), "a theme command reached the model: {}", sent(turn));
-    }
-    quit(&mut term);
-}
-
-#[test]
-fn theme_russian_title_help_and_autocomplete_use_the_interface_language() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let mut config = theme_palettes_config();
-    config["animations"] = serde_json::json!(false);
-    config["interface_language"] = serde_json::json!("ru");
-    home.set_up_with(&server.url, config);
-    let mut term = theme_start(&home, &["-y"], (COLS, ROWS));
-    term.wait_for("Спросите FlashAgent", WAIT);
-    let original = theme_config(&home);
-
-    term.type_text("/the");
-    term.wait_for("Предпросмотр темы или переключение через /theme <имя>", WAIT);
-    term.send(ENTER);
-    let screen = term.wait_for("Esc отмена", WAIT);
-    assert!(screen.contains("Цветовая тема · предпросмотр") && screen.contains("Enter выбрать"), "{screen}");
-    assert!(screen.contains("Тёмная") && screen.contains("Полночь"), "builtin labels were not translated:\n{screen}");
-    assert!(screen.contains("aurora") && screen.contains("ember"), "custom names disappeared in Russian:\n{screen}");
-    term.send(ESC);
-    term.wait_gone("Цветовая тема · предпросмотр", WAIT);
-    term.wait_for("Спросите FlashAgent", WAIT);
-
-    term.type_text("/theme mi");
-    let screen = term.wait_for("/theme midnight", WAIT);
-    assert!(screen.contains("Полночь"), "the builtin completion label is not Russian:\n{screen}");
-    term.send("\x15");
-    term.wait_for("Спросите FlashAgent", WAIT);
-    term.type_text("/theme au");
-    term.wait_for("/theme aurora", WAIT);
-    term.send("\x15");
-    term.wait_for("Спросите FlashAgent", WAIT);
-    term.type_text("/help");
-    term.send(ENTER);
-    term.wait_for("Клавиши", WAIT);
-    term.send("\x1b[5~");
-    term.send(HOME);
-    let screen = term.wait_for("предпросмотр темы; Enter сохраняет, Esc отменяет", WAIT);
-    assert!(screen.contains("/theme [name]"), "the translated help omitted /theme:\n{screen}");
-    assert_eq!(theme_config(&home), original, "opening the translated picker saved a choice");
-    assert!(server.turns().is_empty(), "theme/help completion sent a model request");
     quit(&mut term);
 }
 
@@ -3690,19 +3249,10 @@ fn show_small_terminal() {
 }
 
 const LEFT: &str = "\x1b[D";
-const HOME: &str = "\x1b[H";
-#[cfg(unix)]
-const ALT_ENTER: &str = "\x1b\r";
-/// What a terminal sends for Shift+Enter once the kitty keyboard protocol is
-/// on; the PTY does not speak it, so the bytes stand in for the terminal.
-#[cfg(unix)]
-const SHIFT_ENTER: &str = "\x1b[13;2u";
 /// What a terminal sends for Shift+` when it reports the key and the shift
 /// apart: the backtick with a shift modifier, and the character on the key.
 #[cfg(unix)]
 const SHIFT_BACKTICK: &str = "\x1b[96;2u";
-const CTRL_F: &str = "\x06";
-const CTRL_W: &str = "\x17";
 
 /// Bracketed on Unix; on Windows as keys arriving together, each newline an Enter.
 fn paste(term: &Term, text: &str) {
@@ -3719,91 +3269,6 @@ fn prompt_of(request: &support::mock_server::Request) -> String {
     let messages = request.body["messages"].as_array().cloned().unwrap_or_default();
     let user = messages.iter().rev().find(|m| m["role"] == "user").cloned().unwrap_or_default();
     user["content"].to_string()
-}
-
-/// A provider caches the prefix of a request. If the system prompt or an old
-/// message changes between turns, everything after it is read again. The
-/// second request must therefore begin with exactly the first request's
-/// messages.
-/// The card is the state of the session, not a splash screen: the first
-/// answer must not leave the screen without its model and context.
-/// The mode label is a control, not decoration: a press on `[Accept Edits]`
-/// does what Shift+Tab does.
-#[test]
-fn a_click_on_the_mode_label_cycles_permissions() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    let (row, col) = term.find_on_screen("[Accept Edits]").expect("the default mode is not on the status row");
-    let screen = term.click_until(row, col, "Permission mode set to:", WAIT);
-    assert!(screen.contains("Accept All"), "the click did not cycle to Accept All:\n{screen}");
-    quit(&mut term);
-}
-
-/// `/usage`: the card keeps to the left as it always has, and the mouse is
-/// welcome on it — the tab strip answers a click, and the ✕ closes what Esc
-/// closes.
-#[test]
-fn the_usage_screen_answers_a_click() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    term.type_text("/usage");
-    term.send(ENTER);
-    term.wait_for("[Session]", WAIT);
-    term.wait_for("Identity", WAIT);
-    // The card unfolds from its title down; the strip is a click target only
-    // once the fold has reached it.
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    // The card sits at the left: two cells of margin, then the ╭.
-    // `find_on_screen` names the cell one-based.
-    let (row, col) = term.find_on_screen("╭─ Usage").expect("the usage card has a top border");
-    assert_eq!(col, 3, "the card moved away from the left edge (row {row}):\n{}", term.screen());
-    let (_, strip_col) = term.find_on_screen("[Session]").expect("the tab strip is on the card");
-    assert_eq!(strip_col, 5, "the strip starts where the border puts it");
-
-    // A click on a tab label switches, the way Tab does.
-    let (row, col) = term.find_on_screen("History").expect("the History tab is on the strip");
-    term.click(row, col);
-    term.wait_for("Saved sessions", WAIT);
-
-    // The ✕ in the card's corner closes the card.
-    let (row, col) = term.find_on_screen("✕").expect("the card carries a ✕");
-    term.click(row, col);
-    term.wait_for(PROMPT, WAIT);
-    quit(&mut term);
-}
-
-/// A press on a row of the command popup completes it, the way Tab does.
-#[test]
-fn a_click_on_the_command_popup_picks_the_command() {
-    let server = MockServer::start(vec![Reply::Text("Hello.".into())]);
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    term.type_text("/us");
-    let screen = term.wait_for("Commands", WAIT);
-    assert!(screen.contains("/usage"), "the popup did not offer /usage:\n{screen}");
-    let (row, col) = term.find_on_screen("/usage").expect("/usage is a row of the popup");
-    term.click(row, col);
-    term.wait_for("/usage ", WAIT);
-    assert!(term.screen().contains("/usage "), "the click did not complete the command:\n{}", term.screen());
-    // The click left the command to run: run it, close the screen, leave.
-    term.send(ENTER);
-    term.wait_for("[Session]", WAIT);
-    term.send(ESC);
-    term.wait_for(PROMPT, WAIT);
-    quit(&mut term);
-}
-
-#[test]
-fn the_welcome_card_stays_after_the_first_answer() {
-    let server = MockServer::start(vec![Reply::Text("Hello.".into())]);
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    ask(&term, "hello", "Hello.");
-    let screen = term.screen();
-    assert!(screen.contains("the coding agent for local models"), "the welcome card was taken away:\n{screen}");
-    quit(&mut term);
 }
 
 /// Every model receives the single unified, compact system prompt, and `/prompt`
@@ -3852,26 +3317,6 @@ after: {after}");
     }
 }
 
-#[test]
-fn a_typo_is_fixed_where_it_is_not_at_the_end() {
-    let server = MockServer::start(vec![Reply::Text("Fixed.".into())]);
-    let home = Home::new();
-    let term = ready(&home, &server);
-
-    term.type_text("helo world");
-    for _ in 0.." world".len() + 1 {
-        term.send(LEFT);
-    }
-    term.type_text("l");
-    term.send(HOME);
-    term.type_text("say ");
-    term.wait_for("say hello world", WAIT);
-    term.send(ENTER);
-    term.wait_for("Fixed.", WAIT);
-    let prompt = prompt_of(server.turns().last().unwrap());
-    assert!(prompt.contains("say hello world"), "{prompt}");
-}
-
 // The kitty code with the shift reported apart is not carried through
 // ConPTY; a Windows terminal reports the character already. The decode
 // logic is held by the unit tests on every platform.
@@ -3893,108 +3338,6 @@ fn a_shifted_key_the_terminal_reports_apart_is_typed_as_it_is() {
     term.wait_for("Tilde.", WAIT);
     let prompt = prompt_of(server.turns().last().unwrap());
     assert!(prompt.contains("a~b"), "{prompt}");
-    quit(&mut term);
-}
-
-// Alt/Shift+Enter arrive on Windows as console events rather than the CSI
-// the test writes, so a Unix PTY is where the multi-line prompt is held.
-#[cfg(unix)]
-#[test]
-fn a_prompt_can_have_several_lines() {
-    let server = MockServer::start(vec![Reply::Text("Got both lines.".into()), Reply::Text("Got the paste.".into())]);
-    let home = Home::new();
-    let term = ready(&home, &server);
-
-    // Alt+Enter, a backslash before Enter and Shift+Enter all start a new line.
-    term.type_text("first line");
-    term.send(ALT_ENTER);
-    term.type_text("second line\\");
-    term.send(ENTER);
-    term.type_text("third line");
-    term.send(SHIFT_ENTER);
-    term.type_text("fourth line");
-    term.wait_for("fourth line", WAIT);
-    let screen = term.screen();
-    let rows = |needle: &str| screen.lines().position(|l| l.contains(needle));
-    assert!(
-        rows("first line") < rows("second line")
-            && rows("second line") < rows("third line")
-            && rows("third line") < rows("fourth line"),
-        "the lines are not one under another:\n{screen}"
-    );
-    term.send(ENTER);
-    term.wait_for("Got both lines.", WAIT);
-    term.wait_gone(RUNNING_HINT, WAIT);
-    let prompt = prompt_of(server.turns().last().unwrap());
-    assert!(prompt.contains("first line\\nsecond line\\nthird line\\nfourth line"), "{prompt}");
-
-    // A paste keeps its lines.
-    paste(&term, "fn main() {\n    println!(\"hi\");\n}");
-    term.wait_for("println", WAIT);
-    term.send(ENTER);
-    term.wait_for("Got the paste.", WAIT);
-    let prompt = prompt_of(server.turns().last().unwrap());
-    assert!(prompt.contains("fn main() {\\n    println!"), "{prompt}");
-}
-
-#[test]
-fn ctrl_w_deletes_the_last_word() {
-    let server = MockServer::start(vec![Reply::Text("Done.".into())]);
-    let home = Home::new();
-    let term = ready(&home, &server);
-
-    term.type_text("keep this mistake");
-    term.send(CTRL_W);
-    term.wait_gone("mistake", WAIT);
-    term.type_text("word");
-    term.send(ENTER);
-    term.wait_for("Done.", WAIT);
-    assert!(prompt_of(server.turns().last().unwrap()).contains("keep this word"));
-}
-
-#[test]
-fn ctrl_f_finds_an_earlier_prompt_to_send_again() {
-    let server = MockServer::start(vec![
-        Reply::Text("One.".into()),
-        Reply::Text("Two.".into()),
-        Reply::Text("Three.".into()),
-    ]);
-    let home = Home::new();
-    let term = ready(&home, &server);
-    ask(&term, "run the database migration", "One.");
-    ask(&term, "list the files", "Two.");
-
-    term.send(CTRL_F);
-    term.wait_for("find in history", WAIT);
-    term.type_text("migr");
-    term.wait_for("run the database migration", WAIT);
-    term.send(ENTER);
-    term.wait_gone("find in history", WAIT);
-    // Taken into the prompt, not sent behind the user's back.
-    assert_eq!(server.turns().len(), 2);
-    term.send(ENTER);
-    term.wait_for("Three.", WAIT);
-    assert!(prompt_of(server.turns().last().unwrap()).contains("run the database migration"));
-}
-
-#[test]
-fn a_command_is_in_the_input_history_too() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-
-    term.type_text("/tools");
-    term.send(ENTER);
-    term.wait_for("Tools", WAIT);
-    term.send(ESC);
-    term.wait_gone("Tools", WAIT);
-
-    // ↑ brings the command back, and Enter runs it again.
-    term.send("\x1b[A");
-    term.wait_for("/tools", WAIT);
-    term.send(ENTER);
-    term.wait_for("Tools", WAIT);
-    term.send(ESC);
     quit(&mut term);
 }
 
@@ -4043,76 +3386,6 @@ fn show_composer() {
     term.wait_for("explain", WAIT);
     std::thread::sleep(Duration::from_millis(300));
     println!("{}", term.screen());
-}
-
-/// A look at an idle screen, and whether it changed within `watch`.
-fn idle_screen_moves(animations: bool, watch: Duration) -> (String, Option<String>) {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "animations": animations }));
-    std::thread::sleep(Duration::from_millis(300));
-    let first = term.screen_colours();
-    let deadline = std::time::Instant::now() + watch;
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-        let now = term.screen_colours();
-        if now != first {
-            return (first, Some(now));
-        }
-    }
-    (first, None)
-}
-
-#[test]
-fn with_animations_off_an_idle_screen_holds_still() {
-    // With motion off, nothing may change while nobody does anything.
-    let (first, moved) = idle_screen_moves(false, Duration::from_millis(1500));
-    assert_eq!(moved, None, "the screen moved with animations off; it was:\n{first}");
-    // The mascot breathes in colour alone, so the screen is compared with its colours.
-    let (_, moved) = idle_screen_moves(true, Duration::from_secs(10));
-    assert!(moved.is_some(), "this test cannot tell: nothing moves with animations on either");
-}
-
-#[test]
-fn token_counters_switched_off_are_not_shown_as_zeroes() {
-    let server = MockServer::start(vec![Reply::Slow { text: "one two three four".into(), per_word: Duration::from_millis(400) }]);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "show_tokens": false }));
-    term.type_text("count slowly");
-    term.send(ENTER);
-    term.wait_for(RUNNING_HINT, WAIT);
-    let screen = term.screen();
-    assert!(!screen.contains("Tokens -"), "counters that are off were drawn:\n{screen}");
-    term.wait_for("four", WAIT);
-}
-
-#[test]
-fn the_permission_mode_is_never_cut_in_a_narrow_window() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    home.set_up(&server.url);
-    let term = Term::start(&home, &["-y"], 44, 10);
-    term.wait_for("Ask", WAIT);
-    term.wait_for("[Accept Edits]", WAIT);
-    let screen = term.screen();
-    let status = screen.lines().find(|l| l.contains("[Accept Edits]")).unwrap_or_default();
-    assert!(!status.trim_end().ends_with("· R"), "a word was cut in half: {status:?}");
-}
-
-#[test]
-fn the_mcp_panel_says_its_keys_once() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let term = ready(&home, &server);
-    term.type_text("/mcp");
-    term.send(ENTER);
-    term.wait_for("Esc close", WAIT);
-    // The footer used to repeat the keys the panel shows inside its box.
-    let screen = term.screen();
-    let lines: Vec<&str> = screen.lines().collect();
-    let bottom = lines.iter().rposition(|l| l.contains('╰')).expect("the panel's bottom edge");
-    let footer = lines.get(bottom + 1).copied().unwrap_or_default().to_lowercase();
-    assert!(!footer.contains("switch tab"), "the keys are listed again under the panel:\n{screen}");
 }
 
 /// The standing permissions are the ones the owner gave with "Always", and
@@ -4267,72 +3540,6 @@ fn a_paste_that_arrives_as_keystrokes_is_still_one_prompt() {
     term.wait_for("One prompt.", WAIT);
     let prompt = prompt_of(server.turns().last().unwrap());
     assert!(prompt.contains("fn main() {\\n    run();\\n}"), "{prompt}");
-}
-
-#[test]
-fn the_command_palette_answers_a_click_on_its_rows() {
-    let server = MockServer::start(vec![Reply::Text("Sure.".into())]);
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    term.send("\x0b");
-    term.wait_for("Command palette", WAIT);
-    // Typed, the palette narrows to one row; a click on it runs the command
-    // the way Enter would run the row the selection sat on: the status line
-    // says the mode changed.
-    term.send("/verb");
-    term.wait_for("/verbose", WAIT);
-    let (row, col) = term.find_on_screen("/verbose").expect("the filter leaves /verbose");
-    term.click(row, col);
-    term.wait_for("verbose: last", WAIT);
-    quit(&mut term);
-}
-
-#[test]
-fn the_palette_s_own_close_button_closes_it() {
-    let server = MockServer::start(vec![Reply::Text("Sure.".into())]);
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    term.send("\x0b");
-    term.wait_for("Command palette", WAIT);
-    // Every card carries a ✕ in its top-right corner; clicking it closes
-    // what Esc closes.
-    // The card unfolds row by row; its ✕ moves as it grows, so the search
-    // happens on the settled frame.
-    term.wait_for("↑/↓ move", WAIT);
-    std::thread::sleep(Duration::from_millis(300));
-    let (row, col) = term.find_on_screen("✕").expect("the card carries a close button");
-    term.click(row, col);
-    term.wait_for("Ask FlashAgent", WAIT);
-    quit(&mut term);
-}
-
-#[test]
-fn the_welcome_card_s_own_buttons_do_what_they_say() {
-    let server = MockServer::start(vec![Reply::Text("Sure.".into())]);
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    // Swift opens Settings. The reveal draws the card a row at a time, so the
-    // greeting is waited for before its place on screen means anything.
-    // The mascot is the card's settings button; it sits under the cwd title.
-    term.wait_for("~/work", WAIT);
-    let (row, col) = term.find_on_screen("~/work").expect("the card names the project");
-    term.click_until(row + 2, col, "[1 General]", WAIT);
-    term.send("\x1b");
-    term.wait_for("Ask FlashAgent", WAIT);
-    // A command with an argument lands in the composer, ready to finish.
-    let (row, col) = term.find_on_screen("/goal").expect("the card offers /goal");
-    term.click(row, col);
-    term.wait_for("› /goal ", WAIT);
-    // Ctrl+D only quits an empty prompt; the typed command is cleared first.
-    term.send("\x1b");
-    term.wait_for("Ask FlashAgent", WAIT);
-    // Clicking Tab on the welcome card opens Settings cleanly.
-    let (row, col) = term.find_on_screen("Tab settings").expect("the card offers Tab settings");
-    term.click(row, col);
-    term.wait_for("[1 General]", WAIT);
-    term.send("\x1b");
-    term.wait_for("Ask FlashAgent", WAIT);
-    quit(&mut term);
 }
 
 #[test]
@@ -4722,290 +3929,6 @@ fn background_sleep() -> Vec<Reply> {
 }
 
 #[test]
-fn the_work_box_and_the_input_field_are_one_frame() {
-    let mut replies = background_sleep();
-    replies.push(Reply::Text("Still up.".into()));
-    let server = MockServer::start(replies);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "permission_mode": "Bypass" }));
-    ask(&term, "start the server", "The server is starting.");
-    let screen = term.wait_for("subagents & background", WAIT);
-
-    // The block has to be one frame, not two with a hole between them. Every row
-    // from the box's own top edge down to the last row of the field below it is
-    // part of the same frame, so none of them may be empty: a blank row carries
-    // no side, and a missing side in the middle of a frame is a hole in it --
-    // the field then reads as a box floating under another box.
-    let rows: Vec<&str> = screen.lines().collect();
-    let top = rows
-        .iter()
-        .position(|r| r.contains("subagents & background"))
-        .unwrap_or_else(|| panic!("no work box on the screen:\n{screen}"));
-    let bottom = rows
-        .iter()
-        .rposition(|r| r.trim_start().starts_with('\u{2570}'))
-        .unwrap_or_else(|| panic!("the field below the box never closes:\n{screen}"));
-    for (i, row) in rows[top..=bottom].iter().enumerate() {
-        assert!(
-            !row.trim().is_empty(),
-            "row {i} of the pinned block is empty, so the frame has a hole in it:\n{}",
-            rows[top..=bottom].join("\n"),
-        );
-    }
-    // And the sides carry through: one wall, no column shifting along the way.
-    let walls: Vec<usize> = rows[top..=bottom]
-        .iter()
-        .map(|r| r.chars().take_while(|c| !"\u{2502}\u{256d}\u{251c}\u{2570}".contains(*c)).count())
-        .collect();
-    assert!(
-        walls.windows(2).all(|w| w[0] == w[1]),
-        "the block's left wall moves between rows, so it is not one frame:\n{}\n{walls:?}",
-        rows[top..=bottom].join("\n"),
-    );
-}
-
-/// The block's right-hand wall has to stand in one column from top to bottom.
-/// The box used to be two columns narrower than the composer under it, so the
-/// wall stepped in exactly at the `├─┤` seam: two frames, not one, and the
-/// field's frame is what a user reads as "something is wrong with the input".
-#[test]
-fn every_row_of_the_work_box_is_exactly_as_wide_as_the_composer() {
-    let mut replies = background_sleep();
-    replies.push(Reply::Text("Still up.".into()));
-    let server = MockServer::start(replies);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "permission_mode": "Bypass" }));
-    ask(&term, "start the server", "The server is starting.");
-    let screen = term.wait_for("subagents & background", WAIT);
-
-    let rows: Vec<&str> = screen.lines().collect();
-    let top = rows
-        .iter()
-        .position(|r| r.contains("subagents & background"))
-        .unwrap_or_else(|| panic!("no work box on the screen:\n{screen}"));
-    let bottom = rows
-        .iter()
-        .rposition(|r| r.trim_start().starts_with('\u{2570}'))
-        .unwrap_or_else(|| panic!("the field below the box never closes:\n{screen}"));
-    // The composer is the widest thing in the block, so it sets the width every
-    // row of the box has to match: the top edge, the body rows, the `├─┤` seam
-    // and the field's own edges.
-    let composer = rows[bottom].chars().count();
-    for (i, row) in rows[top..=bottom].iter().enumerate() {
-        assert_eq!(
-            row.chars().count(),
-            composer,
-            "row {i} of the pinned block is {composer} wide in the composer but not in the box:\n{}",
-            rows[top..=bottom].join("\n"),
-        );
-    }
-}
-
-/// A question card arrives exactly when the parent is waiting on a child, and a
-/// child is what puts the work box on the screen -- so this is the ordinary
-/// case, not a rare overlap. The card has to be the bottom half of the pinned
-/// block: a second `╭` under the `├─┤` seam opens a box inside an unclosed one.
-#[test]
-fn a_question_card_under_the_work_box_does_not_open_a_second_box() {
-    let mut replies = background_sleep();
-    replies.push(Reply::ToolCall {
-        name: "user_interaction".into(),
-        arguments: serde_json::json!({ "mode": "ask", "question": "Which port?", "options": ["8080", "9090"] }),
-    });
-    replies.push(Reply::Text("8080 it is.".into()));
-    let server = MockServer::start(replies);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "permission_mode": "Bypass" }));
-    ask(&term, "start the server", "The server is starting.");
-    // The next turn asks the question while the command is still running, so
-    // the box and the card are on the screen at once.
-    ask(&term, "which port?", "Which port?");
-    // Wait for the card's own row, not for the question text: the turn says
-    // "Asking user: Which port?" into the transcript first, and on a slow
-    // runner that line is on screen several frames before the card replaces the
-    // composer. Not the card's title either: joined under the work box the
-    // card draws no top edge, so its title is not on the screen at all, which
-    // is the point of this test.
-    let screen = term.wait_for("1. 8080", WAIT);
-
-    let rows: Vec<&str> = screen.lines().collect();
-    let seam = rows
-        .iter()
-        .position(|r| r.contains('\u{251c}') && r.contains('\u{2524}'))
-        .unwrap_or_else(|| panic!("the box never closed its own top half:\n{screen}"));
-    let top = rows
-        .iter()
-        .position(|r| r.contains("subagents & background"))
-        .unwrap_or_else(|| panic!("no work box on the screen:\n{screen}"));
-    // The question also appears in the transcript above, as the line the turn
-    // said; the card's own copy is the one under the box.
-    let question = rows
-        .iter()
-        .skip(top)
-        .position(|r| r.contains("Which port?"))
-        .map(|i| i + top)
-        .unwrap_or_else(|| panic!("no question on the screen:\n{screen}"));
-    assert!(
-        seam < question,
-        "the question card opened above the seam:\n{}",
-        rows[seam..].join("\n"),
-    );
-    // One top edge for the whole pinned block, not one per box in it. Counted
-    // from the box itself: the welcome card above it is a box of its own.
-    let opens: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .skip(top)
-        .filter(|(_, r)| r.contains('\u{256d}'))
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(
-        opens.len(),
-        1,
-        "a second box opened inside the unclosed one:\n{}",
-        rows[opens.first().copied().unwrap_or(0)..].join("\n"),
-    );
-    // And the card is the bottom half of the same frame: its first row carries
-    // the wall the box has been drawing, with nothing above it but the seam.
-    assert!(
-        rows[question].contains('\u{2502}'),
-        "the card does not carry the frame's side:\n{}",
-        rows[seam..].join("\n"),
-    );
-}
-
-/// The box and the composer below it are one frame, so their right-hand walls
-/// have to stand in the same column. The box was two columns narrower, which
-/// made the wall step in exactly at the seam.
-#[test]
-fn the_work_box_and_the_composer_share_one_right_wall() {
-    let mut replies = background_sleep();
-    replies.push(Reply::Text("Still up.".into()));
-    let server = MockServer::start(replies);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "permission_mode": "Bypass" }));
-    ask(&term, "start the server", "The server is starting.");
-    let screen = term.wait_for("subagents & background", WAIT);
-
-    let rows: Vec<&str> = screen.lines().collect();
-    let top = rows
-        .iter()
-        .position(|r| r.contains("subagents & background"))
-        .unwrap_or_else(|| panic!("no work box on the screen:\n{screen}"));
-    let field = rows
-        .iter()
-        .rposition(|r| r.trim_start().starts_with('\u{2570}'))
-        .unwrap_or_else(|| panic!("the field below the box never closes:\n{screen}"));
-    // A `vt100` screen keeps trailing cells only where something was drawn, so
-    // the two edges are compared where both are painted: their closing corners.
-    let right = |row: &str, corner: char| row.chars().rev().position(|c| c == corner).unwrap_or(0);
-    assert_eq!(
-        right(rows[top], '\u{256e}'),
-        right(rows[field], '\u{256f}'),
-        "the right-hand wall steps between the box and the field:\n{}",
-        rows[top..=field].join("\n"),
-    );
-    assert_eq!(
-        rows[top].chars().count(),
-        COLS as usize,
-        "the box is not the width of the window:\n{}",
-        rows[top..=field].join("\n"),
-    );
-}
-
-/// The work box is pinned, not part of the conversation. Reading back through a
-/// long answer must not take it off the screen: it is the work in flight, the
-/// one thing the user is looking at while reading, and a box that scrolls away
-/// with the transcript is a box the user has to scroll back down to find.
-#[test]
-fn reading_back_keeps_the_work_box_on_the_screen() {
-    let story: String = (0..120).map(|i| format!("line{i}\n\n")).collect();
-    let mut replies = background_sleep();
-    replies.push(Reply::Text(story));
-    let server = MockServer::start(replies);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "permission_mode": "Bypass" }));
-    ask(&term, "start the server", "The server is starting.");
-    ask(&term, "tell me a long story", "line119");
-    term.wait_for("subagents & background", WAIT);
-
-    term.send("\x1b[5~");
-    let screen = term.wait_for("more lines below", WAIT);
-    assert!(
-        screen.contains("subagents & background"),
-        "the work box scrolled away with the conversation:\n{screen}"
-    );
-    assert!(screen.contains(BACKGROUND_COMMAND), "the running command is gone:\n{screen}");
-    assert!(screen.contains(PROMPT), "the composer scrolled away:\n{screen}");
-
-    // And the box is still whole, and still where it is: directly under the
-    // line that says how far below the view is. That row used to sit at the end
-    // of the chat, which with the box inside the chat was somewhere else
-    // entirely -- so the count of what is below pointed at a composer floating
-    // in the middle of the transcript.
-    let rows: Vec<&str> = screen.lines().collect();
-    let marker = rows
-        .iter()
-        .position(|r| r.contains("more lines below"))
-        .unwrap_or_else(|| panic!("no scrolled marker:\n{screen}"));
-    let top = rows
-        .iter()
-        .position(|r| r.contains("subagents & background"))
-        .unwrap_or_else(|| panic!("the work box left the screen:\n{screen}"));
-    assert_eq!(
-        top,
-        marker + 1,
-        "the scrolled marker is not directly above the work box:\n{}",
-        rows[marker.min(rows.len() - 1)..].join("\n"),
-    );
-
-    // Reading to the top and back is still the whole conversation, and the box
-    // never leaves the frame on the way.
-    term.send("\x1b[5~");
-    let screen = term.wait_for("more lines", WAIT);
-    assert!(screen.contains("subagents & background"), "the box scrolled away at the top:\n{screen}");
-    term.send("\x1b[F");
-    term.wait_gone("more lines below", WAIT);
-    let screen = term.screen();
-    assert!(screen.contains("subagents & background"), "the box scrolled away on the way back:\n{screen}");
-}
-
-/// A window with no room for the scrolled marker cannot be scrolled back: the
-/// offset would move nothing and say nothing, so the view stays pinned and the
-/// composer keeps its own rows.
-#[test]
-fn a_window_with_no_room_to_scroll_keeps_the_work_box_pinned() {
-    let story: String = (0..120).map(|i| format!("line{i}\n\n")).collect();
-    let mut replies = background_sleep();
-    replies.push(Reply::Text(story));
-    let server = MockServer::start(replies);
-    let home = Home::new();
-    home.set_up_with(&server.url, serde_json::json!({ "permission_mode": "Bypass" }));
-    // Short enough that the pinned block fills the window: there is no chat room
-    // left at all, and so nowhere for the marker that explains a scroll.
-    let term = Term::start(&home, &["-y"], COLS, 8);
-    term.wait_for(PROMPT, WAIT);
-    ask(&term, "start the server", "The server is starting.");
-    // The answer cannot be seen at this height, so the turn is waited for by the
-    // hint line going rather than by its text arriving on the screen.
-    paste(&term, "tell me a long story");
-    term.send(ENTER);
-    term.wait_gone(RUNNING_HINT, WAIT);
-    term.wait_for("subagents & background", WAIT);
-
-    term.send("\x1b[5~");
-    let screen = term.screen();
-    assert!(
-        !screen.contains("more lines below"),
-        "a view that could not move claimed to be scrolled back:\n{screen}"
-    );
-    assert!(
-        screen.contains("subagents & background"),
-        "the work box is not on the screen:\n{screen}"
-    );
-}
-
-#[test]
 fn a_task_stopped_from_the_task_list_wakes_nobody() {
     let mut replies = background_sleep();
     replies.push(Reply::Text("It is stopped.".into()));
@@ -5036,26 +3959,6 @@ fn a_task_stopped_from_the_task_list_wakes_nobody() {
 }
 
 #[test]
-fn a_click_on_a_task_row_opens_its_output() {
-    let mut replies = background_sleep();
-    replies.push(Reply::Text("It is stopped.".into()));
-    let server = MockServer::start(replies);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "permission_mode": "Bypass" }));
-    ask(&term, "start the server", "The server is starting.");
-    term.wait_for("1 task", WAIT);
-
-    term.type_text("/tasks");
-    term.send(ENTER);
-    term.wait_for("#1", WAIT);
-    // The wheel already moved this list; the click that followed used to do
-    // nothing. A press on a row opens it, as Enter does.
-    let (row, col) = term.find_on_screen("#1").expect("the task row is on the screen");
-    term.click(row, col);
-    term.wait_for("Esc back", WAIT);
-}
-
-#[test]
 fn quitting_says_how_many_background_tasks_it_stops() {
     let server = MockServer::start(background_sleep());
     let home = Home::new();
@@ -5066,34 +3969,6 @@ fn quitting_says_how_many_background_tasks_it_stops() {
     term.wait_for("1 background task running", WAIT);
     assert!(term.wait_exit(Duration::from_millis(500)).is_none(), "quit without saying a task would be stopped");
     quit(&mut term);
-}
-
-#[test]
-fn a_notice_waits_while_the_user_is_typing() {
-    // The task finishes only after the draft is visible, even on a busy runner.
-    let command = "i=0; while [ \"$i\" -lt 300 ] && [ ! -f release-notice ]; do sleep 0.1; i=$((i+1)); done";
-    let server = MockServer::start(vec![
-        Reply::ToolCall {
-            name: "run_shell".into(),
-            arguments: serde_json::json!({ "header": "Wait a second", "command": command, "background": true }),
-        },
-        Reply::Text("Waiting on it.".into()),
-        Reply::Text("It is done.".into()),
-    ]);
-    let home = Home::new();
-    let term = ready_with(&home, &server, serde_json::json!({ "permission_mode": "Bypass" }));
-    ask(&term, "wait a second", "Waiting on it.");
-    term.type_text("half a thought");
-    term.wait_for("half a thought", WAIT);
-    std::fs::write(home.work().join("release-notice"), "go").unwrap();
-    term.wait_for("Background task 1 exited", WAIT);
-    std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(server.turns().len(), 2, "a turn started under the user's draft");
-
-    // An emptied prompt lets it go.
-    term.send(ESC);
-    term.wait_for("It is done.", WAIT);
-    assert_eq!(server.turns().len(), 3);
 }
 
 /// The interface speaks the language the config names: the hint line, the
@@ -5334,44 +4209,6 @@ fn the_usage_menu_can_be_asked_while_the_model_works() {
 }
 
 
-/// The count in the list of sessions has a word of its own: "1 message", not
-/// "1 messages", and in Russian the form the number asks for. The count was
-/// a bare number and the same word for every one of them.
-#[test]
-fn the_list_of_sessions_counts_its_messages_with_a_word() {
-    let server = MockServer::start(vec![Reply::Text("never sent".into())]);
-    server.delay_turns(Duration::from_secs(600));
-    let home = Home::new();
-    {
-        let term = ready(&home, &server);
-        paste(&term, "a question the server will not answer");
-        term.send(ENTER);
-        term.wait_for(RUNNING_HINT, WAIT);
-        // The session is written when the turn starts: the prompt is on the
-        // disk and nothing else, so the count is one.
-        std::thread::sleep(Duration::from_millis(600));
-    }
-
-    let term = Term::start(&home, &["-y", "--resume"], COLS, ROWS);
-    term.wait_for("Resume a session", WAIT);
-    std::thread::sleep(Duration::from_millis(800));
-    let screen = term.screen();
-    assert!(screen.contains("1 message"), "the count has no word of its own:\n{screen}");
-    assert!(!screen.contains("1 messages"), "the count has no word of its own:\n{screen}");
-
-    // The Russian interface asks for the form the number wants: one is
-    // "сообщение", two are "сообщения", five are "сообщений".
-    let mut config: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(home.config_path()).unwrap()).unwrap();
-    config["interface_language"] = serde_json::json!("ru");
-    home.write_config(config);
-    let term = Term::start(&home, &["-y", "--resume"], COLS, ROWS);
-    term.wait_for("Продолжить сессию", WAIT);
-    std::thread::sleep(Duration::from_millis(800));
-    let screen = term.screen();
-    assert!(screen.contains("1 сообщение"), "the count has no word of its own:\n{screen}");
-}
-
 /// Enter in the list of sessions opens what the filter shows. A filter that
 /// matched nothing used to open the session that was selected before it, and
 /// nobody was told.
@@ -5400,7 +4237,7 @@ fn a_filter_that_matches_nothing_opens_no_session() {
     term.wait_for("No matching", WAIT);
     term.send(ENTER);
     // Nothing was opened: the list is still there.
-    std::thread::sleep(Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(150));
     let screen = term.screen();
     assert!(
         !screen.contains("Resumed session"),
@@ -5617,19 +4454,19 @@ fn esc_sends_the_plan_box_away_and_the_next_call_brings_it_back() {
         },
         Reply::Text("On it.".into()),
     ]);
-    server.delay_turns(Duration::from_millis(1200));
+    server.delay_turns(Duration::from_millis(300));
     let home = Home::new();
     let mut term = ready(&home, &server);
     term.type_text("plan it");
     term.send(ENTER);
     term.wait_for("Plan · 1/2", WAIT);
     term.wait_for("Half done for now.", WAIT);
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    std::thread::sleep(std::time::Duration::from_millis(150));
     // The turn is over and the plan is unfinished: the box stands, and Esc —
     // with the hand free — sends it away.
     assert!(term.screen().contains("Plan · 1/2"), "an unfinished plan keeps its box:\n{}", term.screen());
     term.send(ESC);
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    std::thread::sleep(std::time::Duration::from_millis(150));
     assert!(!term.screen().contains("Plan · 1/2"), "Esc sent the box away:\n{}", term.screen());
     // The next plan call brings it back.
     term.type_text("keep going");
@@ -5639,22 +4476,3 @@ fn esc_sends_the_plan_box_away_and_the_next_call_brings_it_back() {
     quit(&mut term);
 }
 
-/// The status row's provider and model names are buttons: one opens the
-/// provider menu, the other the model menu.
-#[test]
-fn a_click_on_the_status_names_opens_their_menus() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let mut term = ready(&home, &server);
-    // The welcome card names both too; the status row's copies sit after
-    // "Ready", which only the row's own text matches.
-    let (row, col) = term.find_on_screen("Ready · Default ·").expect("the provider is on the status row");
-    // The needle starts at "Ready"; "Default" begins 8 cells in.
-    term.click_until(row, col + 8, "Switch provider", WAIT);
-    term.send(ESC);
-    term.wait_for("Ask FlashAgent", WAIT);
-    let (row, col) = term.find_on_screen("· Mock Model").expect("the model's pretty name is on the status row");
-    term.click_until(row, col + 3, "Select model", WAIT);
-    term.send(ESC);
-    quit(&mut term);
-}

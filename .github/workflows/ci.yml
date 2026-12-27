@@ -28,8 +28,30 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
-        run: cargo test --workspace --no-fail-fast
+      - name: Run workspace unit & tool tests
+        run: |
+          cargo test --workspace --exclude flashagent-tui --no-fail-fast
+          cargo test -p flashagent-tui --lib --bins --test glyphs --test numbers --test chat_demo --no-fail-fast
+
+  scenarios:
+    name: TUI Scenarios (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run TUI scenario tests
+        run: cargo test -p flashagent-tui --test scenarios --no-fail-fast
 
   # Clippy is a whole second compilation of the workspace, and it used to run
   # after the tests in the same job, so the matrix waited for both in turn. Its

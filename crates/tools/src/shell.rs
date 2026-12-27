@@ -1208,10 +1208,10 @@ mod tests {
         // Checks the process-group kill: the pipeline's next step must never run.
         let marker = std::env::temp_dir().join(format!("fa-shell-timeout-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
-        let cmd = format!("sleep 1; touch {}", marker.display());
-        let err = run_foreground(&cmd, Duration::from_millis(150)).await.unwrap_err();
+        let cmd = format!("sleep 0.25; touch {}", marker.display());
+        let err = run_foreground(&cmd, Duration::from_millis(120)).await.unwrap_err();
         assert!(err.to_string().contains("timeout"));
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!marker.exists(), "a descendant of the timed-out command kept running");
     }
 
@@ -1229,10 +1229,10 @@ mod tests {
     async fn dropping_the_call_kills_the_process_tree() {
         let marker = std::env::temp_dir().join(format!("fa-shell-cancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
-        let cmd = format!("sleep 1; touch {}", marker.display());
+        let cmd = format!("sleep 0.25; touch {}", marker.display());
         // The loop drops the tool future when the user cancels.
-        let _ = tokio::time::timeout(Duration::from_millis(100), run_foreground(&cmd, Duration::from_secs(30))).await;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(80), run_foreground(&cmd, Duration::from_secs(30))).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!marker.exists(), "cancelled command kept running");
     }
 
@@ -1337,12 +1337,12 @@ mod tests {
         let marker = std::env::temp_dir().join(format!("fa-shell-quit-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         let registry = ShellRegistry::new();
-        registry.spawn_background(&format!("sleep 1; touch {}", marker.display())).unwrap();
+        registry.spawn_background(&format!("sleep 0.25; touch {}", marker.display())).unwrap();
         registry.spawn_background("sleep 30").unwrap();
         assert_eq!(registry.stop_all(), 2);
         assert_eq!(registry.stop_all(), 0, "a stopped task counted again");
         drop(registry);
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!marker.exists(), "a background task outlived FlashAgent");
     }
 

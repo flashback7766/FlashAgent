@@ -74,7 +74,7 @@ pub struct SystemPromptConfig {
     pub detail: PromptDetail,
     /// Whether the model has a native reasoning channel.
     pub reasoning_supported: bool,
-    /// A model served locally or on LAN (enables template token `<|think_off|>`).
+    /// A model served locally or on LAN (enables local-only reasoning formatting rules).
     pub local: bool,
     /// Dual-model Orchestrator role override when running in Orchestrator mode.
     pub orchestrator_role: Option<OrchestratorPromptRole>,
@@ -269,15 +269,6 @@ pub fn extract_project_plan_section(system_text: &str) -> Option<&str> {
 
 pub fn build_system_prompt(config: &SystemPromptConfig) -> String {
     let mut sections = Vec::new();
-    let is_effort_off = config
-        .effort
-        .as_deref()
-        .map(|e| {
-            e.eq_ignore_ascii_case("off")
-                || e.eq_ignore_ascii_case("disabled")
-                || e.eq_ignore_ascii_case("none")
-        })
-        .unwrap_or(false);
 
     // 1. Identity & output discipline.
     let mut identity = String::from(
@@ -310,16 +301,9 @@ pub fn build_system_prompt(config: &SystemPromptConfig) -> String {
     sections.push(if config.plan_available { METHOD } else { METHOD_NO_PLAN }.to_string());
 
     // 4. Reasoning channel rules (kept concise & decisive for fast turns).
-    if is_effort_off {
-        sections.push(
-            if config.local {
-                "<|think_off|>THINKING DISABLED: do not think or write stage headers; respond or call tools directly."
-            } else {
-                "THINKING DISABLED: do not think or write stage headers; respond or call tools directly."
-            }
-            .to_string(),
-        );
-    } else if !config.reasoning_supported {
+    // Thinking on/off and effort levels are carried in the request/chat template,
+    // never injected into the system prompt.
+    if !config.reasoning_supported {
         sections.push(
             "THINKING:\n- Think before acting, but keep it out of the reply: no stage titles, no narration."
                 .to_string(),
@@ -470,9 +454,9 @@ mod tests {
         assert!(!prompt.contains("Start each stage"), "{prompt}");
         assert!(prompt.contains("keep it out of the reply"), "{prompt}");
         let local = build_system_prompt(&SystemPromptConfig::new().with_local(true).with_effort("off"));
-        assert!(local.contains("<|think_off|>"), "a local template keeps the token it uses");
+        assert!(!local.contains("<|think_off|>") && !local.contains("THINKING DISABLED"), "{local}");
         let cloud = build_system_prompt(&SystemPromptConfig::new().with_local(false).with_effort("off"));
-        assert!(!cloud.contains("<|think_off|>"), "a cloud API is not given a local template token");
+        assert!(!cloud.contains("<|think_off|>") && !cloud.contains("THINKING DISABLED"), "{cloud}");
     }
 
     #[test]
