@@ -150,11 +150,8 @@ fn a_turn_that_never_finished_is_still_on_disk_after_a_crash() {
 
     // And it comes back: resuming finds the question still asked.
     let mut term = Term::start(&home, &["-y", "--resume", &session_id], COLS, ROWS);
-    let screen = term.wait_for("the work that must survive a crash", WAIT);
-    assert!(
-        screen.contains("Resumed session"),
-        "the resumed session did not say what it restored:\n{screen}"
-    );
+    term.wait_for("Resumed session", WAIT);
+    term.wait_for("the work that must survive a crash", WAIT);
     quit(&mut term);
 }
 
