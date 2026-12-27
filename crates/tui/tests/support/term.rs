@@ -67,7 +67,12 @@ impl Home {
 
     pub fn sessions(&self) -> Vec<PathBuf> {
         std::fs::read_dir(self.path().join(".flashagent").join("sessions"))
-            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }

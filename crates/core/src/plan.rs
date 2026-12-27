@@ -31,22 +31,59 @@ const SKIP: [&str; 16] = [
     ".turbo",
 ];
 
+/// Files that burn tokens in a workspace map without helping the model find code.
+const SKIP_FILES: [&str; 16] = [
+    "LICENSE",
+    "LICENSE.md",
+    "LICENSE.txt",
+    "CODE_OF_CONDUCT.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "Gemfile.lock",
+    "go.sum",
+    "flake.lock",
+];
+
+/// Lower rank comes first inside each folder so entry points survive truncation.
+fn file_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "main.rs" | "lib.rs" | "app.rs" | "mod.rs" | "main.py" | "app.py" | "__init__.py"
+        | "__main__.py" | "index.ts" | "index.tsx" | "index.js" | "index.jsx" | "main.ts"
+        | "main.tsx" | "main.js" | "main.go" | "main.c" | "main.cpp" | "cargo.toml"
+        | "package.json" | "pyproject.toml" | "go.mod" | "makefile" | "dockerfile"
+        | "readme.md" => 0,
+        _ if lower.starts_with("main.") || lower.starts_with("app.") || lower.starts_with("index.") => 1,
+        _ => 2,
+    }
+}
+
 /// How many folders deep the plan goes. Three is where the shape of a project
 /// shows: `crates/core/src` is deeper than that, and a Rust or TypeScript
 /// project says nothing useful above it.
 const DEPTH: usize = 3;
 
 /// How many files of one folder are named.
-const FILES_PER_FOLDER: usize = 10;
+const FILES_PER_FOLDER: usize = 8;
 
 /// How many folders are named in the plan.
-const FOLDERS: usize = 10;
+const FOLDERS: usize = 8;
 
 /// How many entries are looked at before the walk gives up.
 const MAX_ENTRIES: usize = 4000;
 
 /// The plan of the project, or an empty string when there is nothing to say.
 pub fn project_outline(cwd: &Path, max_chars: usize) -> String {
+    if !is_project_dir(cwd, std::env::var_os("HOME").as_deref().map(Path::new)) {
+        return String::new();
+    }
     let mut out = String::new();
     let mut budget = max_chars;
 
@@ -72,6 +109,24 @@ pub fn project_outline(cwd: &Path, max_chars: usize) -> String {
     }
 
     out.trim_end().to_string()
+}
+
+/// Whether a folder is worth an outline at all. The home folder, the
+/// filesystem root and the bare temp folder are not projects: an outline of
+/// `~` is a list of Downloads, Desktop and dotfile caches injected into every
+/// prompt, which costs tokens and points the model at the user's private files.
+fn is_project_dir(cwd: &Path, home: Option<&Path>) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let here = canon(cwd);
+    if here.parent().is_none() {
+        return false;
+    }
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        if here == canon(home) {
+            return false;
+        }
+    }
+    here != canon(&std::env::temp_dir())
 }
 
 /// The folders under a path that have files of their own.
@@ -121,7 +176,7 @@ fn read_folder(path: &Path, depth: usize) -> (Vec<String>, usize) {
             break;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || SKIP.contains(&name.as_str()) {
+        if name.starts_with('.') || SKIP.contains(&name.as_str()) || SKIP_FILES.contains(&name.as_str()) {
             continue;
         }
         let Ok(kind) = entry.file_type() else { continue };
@@ -132,7 +187,7 @@ fn read_folder(path: &Path, depth: usize) -> (Vec<String>, usize) {
         files.push(name);
     }
     let count = files.len();
-    files.sort();
+    files.sort_by(|a, b| file_rank(a).cmp(&file_rank(b)).then_with(|| a.cmp(b)));
     let mut shown = files;
     if shown.len() > FILES_PER_FOLDER {
         let more = shown.len() - FILES_PER_FOLDER;
@@ -197,6 +252,17 @@ mod tests {
     #[test]
     fn a_folder_that_is_not_there_gives_nothing() {
         assert_eq!(project_outline(Path::new("/nowhere/at/all"), 4000), "");
+    }
+
+    #[test]
+    fn home_root_and_bare_temp_get_no_outline() {
+        let home = project("home");
+        assert!(!is_project_dir(&home, Some(&home)), "the home folder is not a project");
+        assert!(!is_project_dir(Path::new("/"), Some(&home)));
+        assert!(!is_project_dir(&std::env::temp_dir(), Some(&home)));
+        assert!(is_project_dir(&home.join("crates"), Some(&home)), "a folder inside home still is");
+        assert!(is_project_dir(&home, None));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -122,7 +122,6 @@ fn aliases_for(tool: &str) -> &'static [(&'static str, &'static [&'static str])]
             ("pattern", &["query", "regex", "search", "SearchPattern", "glob", "file_pattern", "Pattern"]),
             ("glob", &["include", "file_pattern", "Includes"]),
         ],
-        "git" => &[("path", DIR_ALIASES)],
         "run_shell" => &[("command", &["cmd", "CommandLine", "command_line", "shell_command", "script"])],
         "web" => &[
             ("url", &["uri", "link", "href", "Url"]),
@@ -149,6 +148,8 @@ fn aliases_for(tool: &str) -> &'static [(&'static str, &'static [&'static str])]
 const OLD_ALIASES: &[&str] = &["oldString", "old_str", "old_text", "oldText", "TargetContent", "search", "find", "old"];
 const NEW_ALIASES: &[&str] = &["newString", "new_str", "new_text", "newText", "ReplacementContent", "replace", "replacement", "new"];
 const ALL_ALIASES: &[&str] = &["replaceAll", "AllowMultiple", "allow_multiple", "all"];
+const START_LINE_ALIASES: &[&str] = &["startLine", "StartLine", "from_line", "line_start", "begin_line"];
+const END_LINE_ALIASES: &[&str] = &["endLine", "EndLine", "to_line", "line_end", "stop_line"];
 
 /// A call that names both the alias and the canonical key keeps the canonical
 /// one; the two are never merged.
@@ -201,6 +202,19 @@ pub fn coerce_to_schema(value: &mut serde_json::Value, schema: &serde_json::Valu
                 coerce_to_schema(value, schema);
             }
         }
+        ("array", Value::Object(_)) => {
+            // Weak models often send a single object where the schema asks for an array of objects
+            // (e.g. `edits: {old_string, new_string}` or `questions: {...}`).
+            let wants_objects = schema
+                .get("items")
+                .and_then(|i| i.get("type").and_then(Value::as_str).or_else(|| i.get("properties").map(|_| "object")))
+                == Some("object");
+            if wants_objects {
+                let single = std::mem::replace(value, Value::Null);
+                *value = Value::Array(vec![single]);
+                coerce_to_schema(value, schema);
+            }
+        }
         ("object", Value::String(s)) => {
             if let Some(v @ Value::Object(_)) = parsed(s, '{') {
                 *value = v;
@@ -216,7 +230,6 @@ pub fn coerce_to_schema(value: &mut serde_json::Value, schema: &serde_json::Valu
         }
         ("object", Value::Object(_)) => {
             if let (Some(props), Value::Object(map)) = (schema.get("properties").and_then(Value::as_object), value) {
-                rename_misnamed(map, props, schema.get("required"));
                 for (name, sub) in props {
                     if let Some(v) = map.get_mut(name) {
                         coerce_to_schema(v, sub);
@@ -225,38 +238,6 @@ pub fn coerce_to_schema(value: &mut serde_json::Value, schema: &serde_json::Valu
             }
         }
         _ => {}
-    }
-}
-
-/// `{"status": 7}` where the schema's one missing required argument is
-/// `code`: with one name the schema does not know and one required name
-/// absent, the model meant that one (llama3.2 does this). The call would
-/// fail on the missing argument anyway. The value must fit its type.
-fn rename_misnamed(map: &mut serde_json::Map<String, serde_json::Value>, props: &serde_json::Map<String, serde_json::Value>, required: Option<&serde_json::Value>) {
-    use serde_json::Value;
-    let unknown: Vec<&String> = map.keys().filter(|k| !props.contains_key(*k)).collect();
-    let missing: Vec<&str> = required.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|r| !map.contains_key(*r)).collect();
-    let ([key], [wanted]) = (unknown.as_slice(), missing.as_slice()) else {
-        return;
-    };
-    let (key, wanted) = ((*key).clone(), wanted.to_string());
-    let Some(sub) = props.get(&wanted) else {
-        return;
-    };
-    let mut v = map[&key].clone();
-    coerce_to_schema(&mut v, sub);
-    let fits = match sub.get("type").and_then(Value::as_str) {
-        Some("integer") => v.is_i64() || v.is_u64(),
-        Some("number") => v.is_number(),
-        Some("string") => v.is_string(),
-        Some("boolean") => v.is_boolean(),
-        Some("array") => v.is_array(),
-        Some("object") => v.is_object(),
-        _ => true,
-    };
-    if fits {
-        map.remove(&key);
-        map.insert(wanted, v);
     }
 }
 
@@ -342,17 +323,29 @@ fn canonical_names(tool: &str, mut value: serde_json::Value) -> serde_json::Valu
         rename_first(obj, canonical, aliases);
     }
     if matches!(tool, "edit" | "edit_file") {
-        if tool == "edit" && !obj.contains_key("mode") {
-            // A model that sent the old shape still gets an edit, and the
-            // fields it filled say which mode it meant.
-            let inferred = if obj.contains_key("patch") {
-                "patch"
-            } else if obj.contains_key("content") {
-                "write"
+        if tool == "edit" {
+            if let Some(mode) = obj.get("mode").and_then(|m| m.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+                let mapped = match mode.as_str() {
+                    "create" | "overwrite" | "save" => Some("write"),
+                    "edit" | "str_replace" | "modify" | "update" => Some("replace"),
+                    "diff" | "apply" | "apply_patch" => Some("patch"),
+                    _ => None,
+                };
+                if let Some(canon) = mapped {
+                    obj.insert("mode".to_string(), serde_json::Value::String(canon.to_string()));
+                }
             } else {
-                "replace"
-            };
-            obj.insert("mode".to_string(), serde_json::Value::String(inferred.to_string()));
+                // A model that sent the old shape still gets an edit, and the
+                // fields it filled say which mode it meant.
+                let inferred = if obj.contains_key("patch") {
+                    "patch"
+                } else if obj.contains_key("content") {
+                    "write"
+                } else {
+                    "replace"
+                };
+                obj.insert("mode".to_string(), serde_json::Value::String(inferred.to_string()));
+            }
         }
         normalize_edit_target(obj);
         if let Some(files) = obj.get_mut("files").and_then(|f| f.as_array_mut()) {
@@ -394,31 +387,161 @@ fn canonical_names(tool: &str, mut value: serde_json::Value) -> serde_json::Valu
         }
     }
     if matches!(tool, "read" | "read_file") {
+        if let Some(mode) = obj.get("mode").and_then(|m| m.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+            let mapped = match mode.as_str() {
+                "file" | "lines" | "code" | "raw" => Some("text"),
+                "symbols" | "ast" | "structure" => Some("outline"),
+                "img" | "picture" | "photo" => Some("image"),
+                _ => None,
+            };
+            if let Some(canon) = mapped {
+                obj.insert("mode".to_string(), serde_json::Value::String(canon.to_string()));
+            }
+        }
+        apply_read_line_range(obj);
         rename_first(obj, "files", &["paths", "file_paths", "filePaths"]);
+        if let Some(single_path) = obj.get("files").and_then(|f| f.as_str()).map(str::to_string) {
+            obj.insert("files".to_string(), serde_json::json!([{ "path": single_path }]));
+        }
         if let Some(files) = obj.get_mut("files").and_then(|f| f.as_array_mut()) {
             for item in files.iter_mut() {
                 if let Some(path) = item.as_str().map(str::to_string) {
                     *item = serde_json::json!({ "path": path });
                 } else if let Some(entry) = item.as_object_mut() {
                     rename_first(entry, "path", PATH_ALIASES);
+                    apply_read_line_range(entry);
                 }
+            }
+        }
+    }
+    if tool == "search" {
+        if let Some(mode) = obj.get("mode").and_then(|m| m.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+            let mapped = match mode.as_str() {
+                "grep" | "rg" | "text" | "regex" | "match" => Some("content"),
+                "glob" | "find" | "filename" | "filenames" => Some("files"),
+                "ls" | "dir" | "directory" | "tree" => Some("list"),
+                _ => None,
+            };
+            if let Some(canon) = mapped {
+                obj.insert("mode".to_string(), serde_json::Value::String(canon.to_string()));
+            }
+        } else {
+            let inferred = if obj.contains_key("glob") {
+                "content"
+            } else if let Some(pat) = obj.get("pattern").and_then(|p| p.as_str()) {
+                let looks_like_glob = pat.contains('*') && !pat.contains(".*") && !pat.contains("\\");
+                if looks_like_glob { "files" } else { "content" }
+            } else {
+                "list"
+            };
+            obj.insert("mode".to_string(), serde_json::Value::String(inferred.to_string()));
+        }
+    }
+    if tool == "task" {
+        rename_first(obj, "task_id", &["id", "pid", "job_id"]);
+        if let Some(action) = obj.get("action").and_then(|a| a.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+            let mapped = match action.as_str() {
+                "status" | "logs" | "log" | "read" | "inspect" => Some("output"),
+                "kill" | "cancel" | "terminate" => Some("stop"),
+                "ls" => Some("list"),
+                _ => None,
+            };
+            if let Some(canon) = mapped {
+                obj.insert("action".to_string(), serde_json::Value::String(canon.to_string()));
+            }
+        }
+    }
+    if tool == "web" {
+        if let Some(action) = obj.get("action").and_then(|a| a.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+            let mapped = match action.as_str() {
+                "http" | "api" | "curl" => Some("request"),
+                "get" | "open" | "read" | "scrape" => Some("fetch"),
+                "find" | "lookup" => Some("search"),
+                _ => None,
+            };
+            if let Some(canon) = mapped {
+                obj.insert("action".to_string(), serde_json::Value::String(canon.to_string()));
+            }
+        }
+    }
+    if tool == "skill" {
+        if let Some(action) = obj.get("action").and_then(|a| a.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+            let mapped = match action.as_str() {
+                "read" | "load" | "get" | "open" | "use" => Some("run"),
+                "ls" => Some("list"),
+                _ => None,
+            };
+            if let Some(canon) = mapped {
+                obj.insert("action".to_string(), serde_json::Value::String(canon.to_string()));
+            }
+        }
+    }
+    if tool == "agent" {
+        rename_first(obj, "task", &["prompt", "instructions"]);
+        rename_first(obj, "agent", &["agent_id", "id"]);
+        if let Some(action) = obj.get("action").and_then(|a| a.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+            let mapped = match action.as_str() {
+                "run" | "start" | "create" | "launch" | "delegate" => Some("spawn"),
+                "send" | "msg" | "tell" => Some("message"),
+                "verify" | "verdict" => Some("review"),
+                _ => None,
+            };
+            if let Some(canon) = mapped {
+                obj.insert("action".to_string(), serde_json::Value::String(canon.to_string()));
             }
         }
     }
     value
 }
 
+/// Models trained on 1-based `start_line`/`end_line` often pass those to `read`
+/// instead of 0-based `offset`/`limit`. Convert transparently when `offset` is absent.
+fn apply_read_line_range(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    rename_first(obj, "start_line", START_LINE_ALIASES);
+    rename_first(obj, "end_line", END_LINE_ALIASES);
+    let parse_u64 = |v: &serde_json::Value| -> Option<u64> {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    };
+    let start = obj.remove("start_line").and_then(|v| parse_u64(&v));
+    let end = obj.remove("end_line").and_then(|v| parse_u64(&v));
+    if let Some(s) = start.filter(|&s| s >= 1) {
+        if !obj.contains_key("offset") {
+            obj.insert("offset".to_string(), serde_json::Value::from(s - 1));
+        }
+        if let Some(e) = end.filter(|&e| e >= s) {
+            if !obj.contains_key("limit") {
+                obj.insert("limit".to_string(), serde_json::Value::from(e - s + 1));
+            }
+        }
+    }
+}
+
 /// A single flat edit becomes an edit list; aliases inside the list are renamed.
 fn normalize_edit_target(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(single_obj @ serde_json::Value::Object(_)) = obj.get("edits").cloned() {
+        obj.insert("edits".to_string(), serde_json::Value::Array(vec![single_obj]));
+    }
     if !obj.contains_key("edits") {
         let mut single = serde_json::Map::new();
-        for (canonical, aliases) in [("old_string", OLD_ALIASES), ("new_string", NEW_ALIASES), ("replace_all", ALL_ALIASES)] {
+        for (canonical, aliases) in [
+            ("old_string", OLD_ALIASES),
+            ("new_string", NEW_ALIASES),
+            ("replace_all", ALL_ALIASES),
+            ("start_line", START_LINE_ALIASES),
+            ("end_line", END_LINE_ALIASES),
+            ("regex", &[][..]),
+        ] {
             rename_first(obj, canonical, aliases);
             if let Some(v) = obj.remove(canonical) {
                 single.insert(canonical.to_string(), v);
             }
         }
-        if single.contains_key("old_string") || single.contains_key("new_string") {
+        if single.contains_key("old_string")
+            || single.contains_key("new_string")
+            || single.contains_key("start_line")
+            || single.contains_key("end_line")
+        {
             obj.insert("edits".to_string(), serde_json::Value::Array(vec![serde_json::Value::Object(single)]));
         } else {
             obj.extend(single);
@@ -429,7 +552,23 @@ fn normalize_edit_target(obj: &mut serde_json::Map<String, serde_json::Value>) {
             rename_first(edit, "old_string", OLD_ALIASES);
             rename_first(edit, "new_string", NEW_ALIASES);
             rename_first(edit, "replace_all", ALL_ALIASES);
+            rename_first(edit, "start_line", START_LINE_ALIASES);
+            rename_first(edit, "end_line", END_LINE_ALIASES);
         }
+    }
+}
+
+/// Repairs and parses tool arguments into a JSON object, unwrapping double-encoded
+/// JSON strings and falling back to `{}` when the payload is not an object.
+pub(crate) fn parse_tool_args_object(args_json: &str) -> serde_json::Value {
+    let parsed = repair_json(args_json).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    match parsed {
+        Some(serde_json::Value::Object(args)) => serde_json::Value::Object(args),
+        Some(serde_json::Value::String(inner)) => serde_json::from_str::<serde_json::Value>(&inner)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({})),
+        _ => serde_json::json!({}),
     }
 }
 
@@ -538,7 +677,9 @@ pub fn normalize_python_dict_and_literals(s: &str) -> String {
                 // Not a JSON escape: the backslash itself is the character
                 // meant (`\d` in a regex, `\U` in a Windows path).
                 out.push_str("\\\\");
-                out.push(c);
+                if !push_escaped_control(&mut out, c) {
+                    out.push(c);
+                }
             }
             i += 1;
             continue;
@@ -609,18 +750,7 @@ pub fn normalize_python_dict_and_literals(s: &str) -> String {
                         i += 1;
                         continue;
                     }
-                    '\n' => {
-                        out.push_str("\\n");
-                        i += 1;
-                        continue;
-                    }
-                    '\r' => {
-                        out.push_str("\\r");
-                        i += 1;
-                        continue;
-                    }
-                    '\t' => {
-                        out.push_str("\\t");
+                    c if push_escaped_control(&mut out, c) => {
                         i += 1;
                         continue;
                     }
@@ -640,18 +770,7 @@ pub fn normalize_python_dict_and_literals(s: &str) -> String {
                         i += 1;
                         continue;
                     }
-                    '\n' => {
-                        out.push_str("\\n");
-                        i += 1;
-                        continue;
-                    }
-                    '\r' => {
-                        out.push_str("\\r");
-                        i += 1;
-                        continue;
-                    }
-                    '\t' => {
-                        out.push_str("\\t");
+                    c if push_escaped_control(&mut out, c) => {
                         i += 1;
                         continue;
                     }
@@ -666,6 +785,24 @@ pub fn normalize_python_dict_and_literals(s: &str) -> String {
     }
 
     out
+}
+
+/// Escapes any RFC 8259 control character (`U+0000..=U+001F`) for emission
+/// inside a JSON string literal. Returns `true` if `c` was escaped.
+fn push_escaped_control(out: &mut String, c: char) -> bool {
+    match c {
+        '\u{08}' => out.push_str("\\b"),
+        '\u{0C}' => out.push_str("\\f"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if (c as u32) <= 0x1F => {
+            use std::fmt::Write;
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Whether `\` + the character at `at` is JSON escaping. `\u` only counts
@@ -875,29 +1012,32 @@ mod tests {
     }
 
     #[test]
-    fn one_misnamed_argument_takes_the_one_required_name_left_out() {
+    fn unknown_keys_are_never_silently_renamed_into_missing_required_keys() {
         use serde_json::json;
         let schema = json!({"type": "object", "properties": {"code": {"type": "integer"}}, "required": ["code"]});
         let mut args = json!({"status": "7"});
         coerce_to_schema(&mut args, &schema);
-        assert_eq!(args, json!({"code": 7}));
+        assert_eq!(args, json!({"status": "7"}), "arbitrary unknown keys must not be silently renamed");
 
         let lines = json!({"type": "object", "properties": {"path": {"type": "string"}, "count": {"type": "integer"}}, "required": ["path", "count"]});
         let mut args = json!({"path": "a.rs", "lines": 5});
         coerce_to_schema(&mut args, &lines);
-        assert_eq!(args, json!({"path": "a.rs", "count": 5}));
+        assert_eq!(args, json!({"path": "a.rs", "lines": 5}));
+    }
 
-        // Two guesses, or a value of the wrong type: nothing is renamed.
-        for odd in [json!({"file": "a.rs", "lines": 5}), json!({"path": "a.rs", "lines": "all"}), json!({"code": 7, "status": 7})] {
-            let mut args = odd.clone();
-            coerce_to_schema(&mut args, &lines);
-            assert_eq!(args, odd);
+    #[test]
+    fn rfc8259_control_chars_in_strings_are_escaped() {
+        for code in 0x00u32..=0x1F {
+            let ch = char::from_u32(code).unwrap();
+            let double_quoted = format!("{{\"v\":\"a{ch}b\"}}");
+            let single_quoted = format!("{{'v':'a{ch}b'}}");
+            for raw in [&double_quoted, &single_quoted] {
+                let repaired = repair_json(raw).unwrap_or_else(|| panic!("failed to repair control 0x{code:02x}"));
+                let parsed: serde_json::Value = serde_json::from_str(&repaired)
+                    .unwrap_or_else(|e| panic!("invalid JSON for 0x{code:02x}: {repaired} ({e})"));
+                assert_eq!(parsed["v"], format!("a{ch}b"), "round-trip mismatch for 0x{code:02x}");
+            }
         }
-        // Nothing required, nothing missing.
-        let optional = json!({"type": "object", "properties": {"limit": {"type": "integer"}}});
-        let mut args = json!({"max": 3});
-        coerce_to_schema(&mut args, &optional);
-        assert_eq!(args, json!({"max": 3}));
     }
 
     #[test]
@@ -1146,5 +1286,68 @@ mod tests {
     fn wrapped_arguments_in_other_names_are_unwrapped_and_renamed() {
         assert_eq!(args("run_shell", r#"{"arguments":{"cmd":"ls"}}"#)["command"], "ls");
         assert_eq!(args("read_file", r#"{"read_file":{"file_path":"README.md"}}"#)["path"], "README.md");
+    }
+
+    #[test]
+    fn flat_line_range_edit_and_single_object_edits_normalize_cleanly() {
+        assert_eq!(
+            args("edit", r#"{"path":"a.rs","start_line":10,"end_line":12,"new_string":"foo()"}"#),
+            serde_json::json!({
+                "mode": "replace",
+                "path": "a.rs",
+                "edits": [{ "start_line": 10, "end_line": 12, "new_string": "foo()" }]
+            })
+        );
+        assert_eq!(
+            args("edit", r#"{"mode":"str_replace","path":"a.rs","edits":{"oldString":"a","newString":"b"}}"#),
+            serde_json::json!({
+                "mode": "replace",
+                "path": "a.rs",
+                "edits": [{ "old_string": "a", "new_string": "b" }]
+            })
+        );
+    }
+
+    #[test]
+    fn read_accepts_one_based_start_end_lines_and_mode_aliases() {
+        assert_eq!(
+            args("read", r#"{"mode":"file","path":"a.rs","start_line":10,"end_line":25}"#),
+            serde_json::json!({ "mode": "text", "path": "a.rs", "offset": 9, "limit": 16 })
+        );
+        assert_eq!(
+            args("read", r#"{"files":[{"file_path":"b.rs","startLine":5,"endLine":5}]}"#),
+            serde_json::json!({ "files": [{ "path": "b.rs", "offset": 4, "limit": 1 }] })
+        );
+    }
+
+    #[test]
+    fn weak_model_mode_and_action_aliases_normalize_cleanly() {
+        assert_eq!(args("search", r#"{"mode":"grep","pattern":"fn main"}"#)["mode"], "content");
+        assert_eq!(args("search", r#"{"mode":"glob","pattern":"**/*.rs"}"#)["mode"], "files");
+        assert_eq!(args("search", r#"{"mode":"ls","path":"src"}"#)["mode"], "list");
+        assert_eq!(args("search", r#"{"pattern":"*.rs"}"#)["mode"], "files");
+        assert_eq!(args("search", r#"{"pattern":"fn main"}"#)["mode"], "content");
+        assert_eq!(args("search", r#"{"path":"src"}"#)["mode"], "list");
+        assert_eq!(args("task", r#"{"action":"logs","id":3}"#), serde_json::json!({ "action": "output", "task_id": 3 }));
+        assert_eq!(args("agent", r#"{"action":"run","prompt":"audit"}"#), serde_json::json!({ "action": "spawn", "task": "audit" }));
+    }
+
+    #[test]
+    fn coerce_wraps_single_object_into_array_of_objects() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": { "start_line": { "type": "integer" } }
+                    }
+                }
+            }
+        });
+        let mut val = serde_json::json!({ "edits": { "start_line": "7" } });
+        coerce_to_schema(&mut val, &schema);
+        assert_eq!(val, serde_json::json!({ "edits": [{ "start_line": 7 }] }));
     }
 }

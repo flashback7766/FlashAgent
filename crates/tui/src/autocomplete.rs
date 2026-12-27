@@ -93,13 +93,13 @@ fn allowed_distance(typed: &str) -> usize {
 pub fn builtin_commands() -> Vec<AutocompleteItem> {
     vec![
         AutocompleteItem::new("/help", tr("Show command reference and keybindings"), AutocompleteCategory::Command),
+        AutocompleteItem::new("/whatsnew", tr("Show what changed in the latest releases"), AutocompleteCategory::Command),
         AutocompleteItem::new("/settings", tr("Open interactive settings tab (or press Tab on empty prompt)"), AutocompleteCategory::Command),
         AutocompleteItem::new("/theme", tr("Preview a color theme or switch with /theme <name>"), AutocompleteCategory::Command),
         AutocompleteItem::new("/sampling", tr("Sampling parameters, for those who tune them"), AutocompleteCategory::Command),
         AutocompleteItem::new("/agents", tr("Subagents: their live transcript, message or stop one"), AutocompleteCategory::Command),
         AutocompleteItem::new("/memory", tr("See what FlashAgent remembers; forget or correct a fact"), AutocompleteCategory::Command),
         AutocompleteItem::new("/migrate-memory", tr("Convert the old memory layout to MEMORY.md + topic files, with a backup"), AutocompleteCategory::Command),
-        AutocompleteItem::new("/whatsnew", tr("Show what changed in the latest releases"), AutocompleteCategory::Command),
         AutocompleteItem::new("/context", tr("Show detailed context window token breakdown"), AutocompleteCategory::Command),
         AutocompleteItem::new("/usage", tr("Session, history and lifetime cost and tokens, plus provider limits"), AutocompleteCategory::Command),
         AutocompleteItem::new("/clear", tr("Clear terminal screen and conversation scrollback"), AutocompleteCategory::Command),

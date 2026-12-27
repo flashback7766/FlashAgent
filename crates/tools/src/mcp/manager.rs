@@ -66,6 +66,9 @@ pub struct McpManager {
     /// client spawn two processes for the same server, and one is never shut
     /// down. Per name, not one lock for all: several servers start side by side.
     start_gates: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Cached result of `get_all_tool_specs()`, invalidated on server add,
+    /// remove, reconnect, reload or tool refresh.
+    specs_cache: RwLock<Option<Vec<ToolSpec>>>,
 }
 
 impl McpManager {
@@ -80,7 +83,12 @@ impl McpManager {
             from_project: RwLock::new(from_project),
             allowed: RwLock::new(HashSet::new()),
             start_gates: std::sync::Mutex::new(HashMap::new()),
+            specs_cache: RwLock::new(None),
         })
+    }
+
+    fn invalidate_specs_cache(&self) {
+        *self.specs_cache.write() = None;
     }
 
     /// The servers a project's config named: the ones that need saying yes to.
@@ -166,6 +174,7 @@ impl McpManager {
                 return Ok(existing);
             }
             self.clients.write().remove(name);
+            self.invalidate_specs_cache();
         }
 
         let cfg = {
@@ -191,6 +200,7 @@ impl McpManager {
         })?;
 
         self.clients.write().insert(name.to_string(), client.clone());
+        self.invalidate_specs_cache();
         Ok(client)
     }
 
@@ -199,12 +209,14 @@ impl McpManager {
         let _guard = gate.lock().await;
         let client = self.clients.write().remove(name);
         if let Some(client) = client {
+            self.invalidate_specs_cache();
             client.kill().await;
         }
     }
 
     pub async fn reload(&self) -> Result<(), String> {
         let running = std::mem::take(&mut *self.clients.write());
+        self.invalidate_specs_cache();
         for c in running.into_values() {
             c.kill().await;
         }
@@ -226,17 +238,30 @@ impl McpManager {
         *self.configs.write() = configs;
         *self.loaded_paths.write() = paths;
         *self.from_project.write() = from_project;
+        self.invalidate_specs_cache();
 
         self.start_enabled_servers().await;
         Ok(())
     }
 
     pub fn get_all_tool_specs(&self) -> Vec<ToolSpec> {
-        let mut specs = Vec::new();
-        let clients = self.clients.read().clone();
+        if let Some(cached) = self.specs_cache.read().as_ref() {
+            return cached.clone();
+        }
+        let specs = self.compute_all_tool_specs();
+        *self.specs_cache.write() = Some(specs.clone());
+        specs
+    }
+
+    fn compute_all_tool_specs(&self) -> Vec<ToolSpec> {
+        let configs = self.configs.read();
+        let clients = self.clients.read();
+        let mut entries: Vec<(String, String, ToolSpec)> = Vec::new();
+        let mut counts: HashMap<String, usize> = HashMap::new();
         for (server_name, client) in clients.iter() {
             for tool in client.tools() {
                 let qualified_name = format!("mcp__{server_name}__{}", tool.name);
+                *counts.entry(qualified_name.clone()).or_insert(0) += 1;
                 let desc = match tool.description {
                     Some(ref d) => format!("[MCP: {server_name}] {d}"),
                     None => format!("[MCP: {server_name}] External tool {}", tool.name),
@@ -248,16 +273,43 @@ impl McpManager {
                     r#"{"type":"object","properties":{}}"#.to_string()
                 };
 
-                specs.push(ToolSpec {
-                    name: qualified_name,
-                    description: desc,
-                    parameters_json: schema_str,
-                });
+                entries.push((
+                    server_name.clone(),
+                    tool.name,
+                    ToolSpec {
+                        name: qualified_name,
+                        description: desc,
+                        parameters_json: schema_str,
+                    },
+                ));
             }
         }
         // A non-injective qualified name cannot be offered with two schemas or
         // routed to whichever server happened to sort first.
-        specs.retain(|spec| self.resolve_tool_name(&spec.name).is_ok());
+        let mut specs = Vec::with_capacity(entries.len());
+        for (server_name, tool_name, spec) in entries {
+            if counts.get(&spec.name).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            if server_name.is_empty() || tool_name.is_empty() {
+                continue;
+            }
+            let rest = &spec.name["mcp__".len()..];
+            let longest = configs
+                .keys()
+                .filter(|server| rest.strip_prefix(server.as_str()).is_some_and(|tail| tail.starts_with("__")))
+                .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+            let route = if let Some(server) = longest {
+                (server.as_str(), &rest[server.len() + 2..])
+            } else if let Some((server, tool)) = rest.split_once("__") {
+                (server, tool)
+            } else {
+                continue;
+            };
+            if route == (server_name.as_str(), tool_name.as_str()) {
+                specs.push(spec);
+            }
+        }
         specs
     }
 
@@ -432,6 +484,7 @@ impl McpManager {
         let client = self.start_server(name).await?;
         let latency = client.ping(Duration::from_secs(10)).await?;
         let tools = client.refresh_tools(Duration::from_secs(10)).await?;
+        self.invalidate_specs_cache();
         let server_version = client.server_info().and_then(|s| s.version);
 
         let tool_tuples = tools

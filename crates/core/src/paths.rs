@@ -50,6 +50,38 @@ pub fn resolve_path(root: &Path, raw: &str) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { root.join(path) }
 }
 
+/// Returns true when `exe` looks like a `cargo test` harness binary rather than
+/// a normal installed or `cargo run` executable.
+///
+/// Older Cargo layouts put test binaries under `.../deps/<crate>-<16hex>`, while
+/// newer `build-dir` layouts place them under `.../build/<crate>/<16hex>/out/<crate>-<16hex>`.
+fn is_test_binary_path(exe: &Path) -> bool {
+    let s = exe.to_string_lossy();
+    if s.contains("/deps/") || s.contains("\\deps\\") {
+        return true;
+    }
+    let in_build_out = (s.contains("/build/") && s.contains("/out/"))
+        || (s.contains("\\build\\") && s.contains("\\out\\"));
+    let stem = exe.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+    let has_cargo_hash_suffix = stem
+        .rsplit_once('-')
+        .is_some_and(|(prefix, suffix)| {
+            !prefix.is_empty()
+                && suffix.len() == 16
+                && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    has_cargo_hash_suffix && (in_build_out || s.contains("/target/") || s.contains("\\target\\"))
+}
+
+/// True when the current process is a unit/integration test runner and must
+/// never read or overwrite the user's real `~/.flashagent/*` files.
+pub fn is_test_runner() -> bool {
+    if cfg!(test) || std::env::var_os("CARGO_TARGET_TMPDIR").is_some() {
+        return true;
+    }
+    std::env::current_exe().is_ok_and(|exe| is_test_binary_path(&exe))
+}
+
 /// Writes a file with its mode set at creation, never widened afterwards: the
 /// config and sessions hold API keys, and a file that is briefly world-readable
 /// has already leaked to every other account on the machine.
@@ -82,17 +114,40 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = next_tmp_path(parent, name);
-    write_atomic_via(path, parent, &tmp, bytes, false)
+    write_atomic_via(path, parent, &tmp, bytes, false, None)
 }
 
-fn write_atomic_via(path: &Path, parent: &Path, tmp: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+/// Like [`write_atomic`], using an explicit temporary path and optional file mode
+/// (Unix permission bits or non-Unix readonly flag).
+pub(crate) fn write_atomic_to(path: &Path, tmp: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    write_atomic_via(path, parent, tmp, bytes, false, mode)
+}
+
+/// Like [`write_atomic`], with an explicit file mode set on the temporary file
+/// before renaming it into place.
+pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = next_tmp_path(parent, name);
+    write_atomic_via(path, parent, &tmp, bytes, false, Some(mode))
+}
+
+fn write_atomic_via(
+    path: &Path,
+    parent: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    private: bool,
+    explicit_mode: Option<u32>,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if private {
+        if private || explicit_mode.is_some() {
             options.mode(0o600);
         }
         options.custom_flags(libc::O_NOFOLLOW);
@@ -101,15 +156,25 @@ fn write_atomic_via(path: &Path, parent: &Path, tmp: &Path, bytes: &[u8], privat
         .open(tmp)
         .and_then(|mut f| {
             #[cfg(unix)]
-            if private {
+            {
                 use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                if let Some(m) = explicit_mode {
+                    f.set_permissions(std::fs::Permissions::from_mode(m & 0o7777))?;
+                } else if private {
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            #[cfg(not(unix))]
+            if let Some(m) = explicit_mode {
+                let mut perms = f.metadata()?.permissions();
+                perms.set_readonly(m != 0);
+                f.set_permissions(perms)?;
             }
             f.write_all(bytes)?;
             f.sync_all()
         })
         .and_then(|()| {
-            if !private {
+            if !private && explicit_mode.is_none() {
                 // A rename makes a new file; without this an executable bit or a
                 // deliberately private note would be lost on every save.
                 if let Ok(meta) = std::fs::metadata(path) {
@@ -127,14 +192,14 @@ fn write_atomic_via(path: &Path, parent: &Path, tmp: &Path, bytes: &[u8], privat
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     if let Ok(f) = std::fs::File::open(dir) {
         let _ = f.sync_all();
     }
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) {}
+pub(crate) fn sync_dir(_dir: &Path) {}
 
 /// The same rename-into-place as [`write_atomic`], with the file private at
 /// creation (0600 on Unix). Memory lives under the home directory and may
@@ -144,7 +209,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = next_tmp_path(parent, name);
-    write_atomic_via(path, parent, &tmp, bytes, true)
+    write_atomic_via(path, parent, &tmp, bytes, true, None)
 }
 
 #[cfg(test)]
@@ -194,7 +259,7 @@ mod tests {
         let blocker = dir.path().join(".MEMORY.md.blocker.tmp");
         std::fs::create_dir(&blocker).unwrap();
 
-        assert!(write_atomic_via(&path, dir.path(), &blocker, b"the new text", false).is_err());
+        assert!(write_atomic_via(&path, dir.path(), &blocker, b"the new text", false, None).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "the text that was already there");
     }
 
@@ -226,5 +291,21 @@ mod tests {
             assert_eq!(mode, 0o600, "the file was readable by others");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_binary_path_detects_both_deps_and_build_out_layouts() {
+        assert!(is_test_binary_path(Path::new(
+            "/home/user/repo/target/debug/deps/flashagent_tui-eefb6e9c898ec360"
+        )));
+        assert!(is_test_binary_path(Path::new(
+            "/home/user/repo/target/debug/build/flashagent-tui/eefb6e9c898ec360/out/flashagent_tui-eefb6e9c898ec360"
+        )));
+        assert!(is_test_binary_path(Path::new(
+            r"C:\repo\target\debug\build\flashagent-tui\eefb6e9c898ec360\out\flashagent_tui-eefb6e9c898ec360.exe"
+        )));
+        assert!(!is_test_binary_path(Path::new("/home/user/.local/bin/flashagent")));
+        assert!(!is_test_binary_path(Path::new("/home/user/repo/target/release/flashagent")));
+        assert!(!is_test_binary_path(Path::new("/home/user/repo/target/debug/flashagent")));
     }
 }

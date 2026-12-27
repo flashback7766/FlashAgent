@@ -47,10 +47,6 @@ const ENGLISH_ON_PURPOSE: &[(&str, &str)] = &[
     ("OK", "machine-readable"),
 
     (
-        "[The previous attempt stopped here because of a connection error. Continue from this point. Do not repeat a tool call whose result is already above; use that result. If the last step failed, correct it and continue. Do not start over.]",
-        "the model reads it",
-    ),
-    (
         "[Continue the task from where you stopped. Do not repeat tool calls whose results are already above; build on them and complete the remaining work.]",
         "the model reads it",
     ),
@@ -87,11 +83,6 @@ const ENGLISH_ON_PURPOSE: &[(&str, &str)] = &[
         "written to stderr before the interface has chosen a language",
     ),
     ("Ran 3 commands", "the model writes this line, the interface reads it back"),
-    ("Evaluating Command Output", "a stage the model writes, read back by the interface"),
-    ("Evaluating Explored Context", "a stage the model writes, read back by the interface"),
-    ("Evaluating Subagent Output", "a stage the model writes, read back by the interface"),
-    ("Verifying Code Changes", "a stage the model writes, read back by the interface"),
-    ("Reviewing Project Memory", "a stage the model writes, read back by the interface"),
     ("I should ", "the model says it, the interface strips it"),
     ("I will ", "the model says it, the interface strips it"),
     ("Let me ", "the model says it, the interface strips it"),

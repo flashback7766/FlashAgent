@@ -261,7 +261,6 @@ impl SettingsView {
         ],
         SettingsTab::Aesthetics => vec![
             (crate::i18n::tr("Swift mascot"), if self.config.show_mascot { crate::i18n::tr("Enabled (animated)").into() } else { crate::i18n::tr("Disabled").into() }),
-            (crate::i18n::tr("Developer tips"), if self.config.show_tips { crate::i18n::tr("Enabled (rotating deck)").into() } else { crate::i18n::tr("Disabled").into() }),
             (crate::i18n::tr("Prefill / cache"), if self.config.show_ttft { crate::i18n::tr("Enabled (TTFT and t/s on a local server, cache share on a hosted API)").into() } else { crate::i18n::tr("Disabled").into() }),
             (crate::i18n::tr("Generation speed"), if self.config.show_tokens { crate::i18n::tr("Enabled (t/s while the model writes)").into() } else { crate::i18n::tr("Disabled").into() }),
             (crate::i18n::tr("Clipboard toasts"), if self.config.show_toasts { crate::i18n::tr("Enabled").into() } else { crate::i18n::tr("Disabled").into() }),
@@ -524,26 +523,22 @@ impl SettingsView {
                     SettingsAction::None
                 }
                 1 => {
-                    self.config.show_tips = !self.config.show_tips;
-                    SettingsAction::None
-                }
-                2 => {
                     self.config.show_ttft = !self.config.show_ttft;
                     SettingsAction::None
                 }
-                3 => {
+                2 => {
                     self.config.show_tokens = !self.config.show_tokens;
                     SettingsAction::None
                 }
-                4 => {
+                3 => {
                     self.config.show_toasts = !self.config.show_toasts;
                     SettingsAction::None
                 }
-                5 => {
+                4 => {
                     self.config.animations = !self.config.animations;
                     SettingsAction::None
                 }
-                6 => SettingsAction::OpenThemeMenu,
+                5 => SettingsAction::OpenThemeMenu,
                 _ => SettingsAction::None,
             },
             SettingsTab::Reasoning => match self.selected_index {
@@ -646,12 +641,11 @@ impl SettingsView {
             },
             SettingsTab::Aesthetics => match self.selected_index {
                 0 => self.config.show_mascot = !self.config.show_mascot,
-                1 => self.config.show_tips = !self.config.show_tips,
-                2 => self.config.show_ttft = !self.config.show_ttft,
-                3 => self.config.show_tokens = !self.config.show_tokens,
-                4 => self.config.show_toasts = !self.config.show_toasts,
-                5 => self.config.animations = !self.config.animations,
-                6 => self.cycle_theme(delta),
+                1 => self.config.show_ttft = !self.config.show_ttft,
+                2 => self.config.show_tokens = !self.config.show_tokens,
+                3 => self.config.show_toasts = !self.config.show_toasts,
+                4 => self.config.animations = !self.config.animations,
+                5 => self.cycle_theme(delta),
                 _ => {}
             },
             SettingsTab::Reasoning => match self.selected_index {
@@ -871,7 +865,7 @@ impl SettingsView {
     /// fitted and the labels measured the way `render` fits and measures
     /// them, so a click means what the screen shows.
     fn tab_at(width: usize, column: usize, active: SettingsTab) -> Option<SettingsTab> {
-        let box_w = width.saturating_sub(6).min(100);
+        let box_w = width.saturating_sub(6).min(132);
         let inner_text_w = box_w.saturating_sub(2);
         let label_of = |tab: &SettingsTab, numbers_only: bool| -> (String, usize) {
             let label = tab.label();
@@ -917,7 +911,7 @@ impl SettingsView {
 
     pub fn render(&self, width: usize, hover: Option<(usize, u16)>, flash: Option<usize>) -> Vec<RenderLine> {
         let mut lines = Vec::new();
-        let box_w = width.saturating_sub(6).min(100);
+        let box_w = width.saturating_sub(6).min(132);
         let inner_text_w = box_w.saturating_sub(2);
         let border_color = "\x1b[38;2;160;155;145m";
         let reset = "\x1b[0m";

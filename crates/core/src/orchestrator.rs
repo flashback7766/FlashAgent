@@ -3,9 +3,9 @@
 //! loops to an Executor (`"isolated"` or `"inline"`), and regains control on
 //! completion, errors, refusals, unsupported vision payloads, or user steering.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use flashagent_llm::{ChatMessage, LlmError, Role, ToolCall, ToolSpec, TurnOptions};
@@ -110,6 +110,10 @@ impl OrchestratorRunner {
         let pending_exec_steer: Arc<Mutex<Option<Steer>>> = Arc::new(Mutex::new(None));
         let fatal_executor_error: Arc<Mutex<Option<LlmError>>> = Arc::new(Mutex::new(None));
         let handoffs_used = Arc::new(AtomicU32::new(0));
+        let started = Instant::now();
+        let steps_used = Arc::new(AtomicU32::new(0));
+        let tokens_used = Arc::new(AtomicI64::new(0));
+        let output_tokens_used = Arc::new(AtomicI64::new(0));
 
         // Propagate user Esc / abort flag promptly to whichever role is currently running.
         let _cancel_guard = {
@@ -174,6 +178,10 @@ impl OrchestratorRunner {
             pending_exec_steer,
             fatal_executor_error: fatal_executor_error.clone(),
             handoffs_used,
+            started,
+            steps_used: steps_used.clone(),
+            tokens_used: tokens_used.clone(),
+            output_tokens_used: output_tokens_used.clone(),
             events: events.clone(),
         };
 
@@ -194,8 +202,22 @@ impl OrchestratorRunner {
 
         let planner_res = {
             let ev = events.clone();
+            let p_steps = steps_used.clone();
+            let p_tokens = tokens_used.clone();
+            let p_out_tokens = output_tokens_used.clone();
             planner_loop
                 .run(self.config.planner.source.as_ref(), &planner_tools, history.clone(), move |e| {
+                    match &e {
+                        LoopEvent::StepStarted { .. } => {
+                            p_steps.fetch_add(1, Ordering::Relaxed);
+                        }
+                        LoopEvent::Usage(u) => {
+                            let total = u.prompt.unwrap_or(0).max(0) + u.completion.unwrap_or(0).max(0);
+                            p_tokens.fetch_add(total, Ordering::Relaxed);
+                            p_out_tokens.fetch_add(u.completion.unwrap_or(0).max(0), Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
                     // `OrchestratorRunner::run` emits the authoritative final `Done` after
                     // checking for fatal Executor errors and user cancellation.
                     if !matches!(e, LoopEvent::Done(_)) {
@@ -272,6 +294,10 @@ struct PlannerToolExec {
     pending_exec_steer: Arc<Mutex<Option<Steer>>>,
     fatal_executor_error: Arc<Mutex<Option<LlmError>>>,
     handoffs_used: Arc<AtomicU32>,
+    started: Instant,
+    steps_used: Arc<AtomicU32>,
+    tokens_used: Arc<AtomicI64>,
+    output_tokens_used: Arc<AtomicI64>,
     events: Arc<dyn Fn(LoopEvent) + Send + Sync>,
 }
 
@@ -284,9 +310,7 @@ impl ToolExec for PlannerToolExec {
             if s.name == DELEGATE_EXECUTION_TOOL || s.name == ESCALATE_TO_PLANNER_TOOL {
                 continue;
             }
-            if self.planner_delegate_only
-                && !matches!(s.name.as_str(), "web_search" | "web_fetch")
-            {
+            if self.planner_delegate_only && s.name != "web" {
                 continue;
             }
             specs.push(s);
@@ -296,9 +320,7 @@ impl ToolExec for PlannerToolExec {
 
     async fn execute(&self, call: &ToolCall) -> ToolOutput {
         if call.name != DELEGATE_EXECUTION_TOOL {
-            if self.planner_delegate_only
-                && !matches!(call.name.as_str(), "web_search" | "web_fetch")
-            {
+            if self.planner_delegate_only && call.name != "web" {
                 return ToolOutput {
                     content: format!(
                         "Planner cannot call `{}` directly. Delegate all file, shell, git, and workspace actions to Executor via `delegate_execution`.",
@@ -433,13 +455,44 @@ impl PlannerToolExec {
             watch: watch.clone(),
         };
 
+        let remaining_steps = self
+            .config
+            .max_steps
+            .map(|limit| limit.saturating_sub(self.steps_used.load(Ordering::Relaxed)));
+        let remaining_tokens = self
+            .config
+            .max_tokens
+            .map(|limit| limit.saturating_sub(self.tokens_used.load(Ordering::Relaxed)).max(0));
+        let remaining_output_tokens = self
+            .config
+            .max_output_tokens
+            .map(|limit| limit.saturating_sub(self.output_tokens_used.load(Ordering::Relaxed)).max(0));
+        let remaining_time = self
+            .config
+            .time_budget
+            .map(|limit| limit.saturating_sub(self.started.elapsed()));
+
+        if remaining_steps == Some(0)
+            || remaining_tokens == Some(0)
+            || remaining_output_tokens == Some(0)
+            || remaining_time.is_some_and(|d| d.is_zero())
+        {
+            return ToolOutput {
+                content: "delegate_execution refused: turn step, token, or time budget is already exhausted. \
+                          Finish directly or write your final summary."
+                    .to_string(),
+                is_error: true,
+                images: Vec::new(),
+            };
+        }
+
         let exec_loop_config = LoopConfig {
-            max_steps: self.config.max_steps,
+            max_steps: remaining_steps,
             soft_step_limit: None,
-            wrap_up_at_step_limit: self.config.max_steps.is_some(),
-            max_tokens: self.config.max_tokens,
-            max_output_tokens: self.config.max_output_tokens,
-            time_budget: self.config.time_budget,
+            wrap_up_at_step_limit: remaining_steps.is_some(),
+            max_tokens: remaining_tokens,
+            max_output_tokens: remaining_output_tokens,
+            time_budget: remaining_time,
             base_turn_options: self.config.executor.turn_options.clone(),
         };
         let mut exec_loop = AgentLoop::new(exec_loop_config, self.exec_cancel.clone());
@@ -453,13 +506,22 @@ impl PlannerToolExec {
         let hist_for_events = exec_history.clone();
         let last_seen_prompt = Arc::new(Mutex::new(initial_estimated));
         let last_prompt_ref = last_seen_prompt.clone();
+        let e_steps = self.steps_used.clone();
+        let e_tokens = self.tokens_used.clone();
+        let e_out_tokens = self.output_tokens_used.clone();
 
         let exec_result = exec_loop
             .run(self.config.executor.source.as_ref(), &exec_tools, exec_history.clone(), move |e| {
                 if matches!(e, LoopEvent::Done(_)) {
                     return;
                 }
+                if matches!(e, LoopEvent::StepStarted { .. }) {
+                    e_steps.fetch_add(1, Ordering::Relaxed);
+                }
                 if let LoopEvent::Usage(ref u) = e {
+                    let total = u.prompt.unwrap_or(0).max(0) + u.completion.unwrap_or(0).max(0);
+                    e_tokens.fetch_add(total, Ordering::Relaxed);
+                    e_out_tokens.fetch_add(u.completion.unwrap_or(0).max(0), Ordering::Relaxed);
                     let used = u
                         .prompt
                         .filter(|p| *p > 0)
@@ -739,7 +801,17 @@ impl ToolExec for ExecutorToolExec {
                 self.exec_cancel.store(true, Ordering::Release);
             } else if out.is_error {
                 w.consecutive_errors = w.consecutive_errors.saturating_add(1);
-                if w.consecutive_errors >= self.error_threshold && w.escalation.is_none() {
+                // Normal shell build/test failures (e.g. `cargo test` exiting non-zero
+                // during iterative debugging) should not abort Executor after 2 steps.
+                let effective_threshold = if matches!(
+                    crate::registry::canonical_name(&call.name),
+                    "run_shell" | "shell" | "bash"
+                ) {
+                    self.error_threshold.max(5)
+                } else {
+                    self.error_threshold
+                };
+                if w.consecutive_errors >= effective_threshold && w.escalation.is_none() {
                     let preview: String = out.content.chars().take(300).collect();
                     w.escalation = Some(ExecutorEscalation::ConsecutiveErrors {
                         count: w.consecutive_errors,

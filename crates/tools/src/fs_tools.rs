@@ -159,7 +159,7 @@ fn read_line_capped(
 
 /// Returns 1-based numbered lines without retaining a whole log or long line.
 pub(crate) fn read_file(cwd: &Path, path: &str, offset: usize, limit: usize) -> Result<String, ToolError> {
-    use std::io::BufReader;
+    use std::io::{BufRead, BufReader};
 
     let file = std::fs::File::open(resolve(cwd, path))
         .map_err(|e| io_error("read", cwd, path, &e))?;
@@ -167,9 +167,11 @@ pub(crate) fn read_file(cwd: &Path, path: &str, offset: usize, limit: usize) -> 
     let mut out = String::new();
     let mut line = Vec::new();
     let mut number = 0usize;
+    let mut hit_byte_cap = false;
     while number < offset.saturating_add(limit) {
         if number >= offset && out.len() >= crate::MAX_OUTPUT_BYTES {
             out.push_str(&format!("\n...[truncated at {} bytes]", crate::MAX_OUTPUT_BYTES));
+            hit_byte_cap = true;
             break;
         }
         line.clear();
@@ -189,7 +191,7 @@ pub(crate) fn read_file(cwd: &Path, path: &str, offset: usize, limit: usize) -> 
             Err(e) if truncated && e.error_len().is_none() => std::str::from_utf8(&line[..e.valid_up_to()]).unwrap_or_default(),
             Err(_) => return Err(ToolError::Other(format!(
                 "read {path}: this is not a text file (line {number} is not valid UTF-8). \
-                 Use view_image for a picture, or run_shell with a tool that reads this format."
+                 Use read with mode: image for a picture, or run_shell with a tool that reads this format."
             ))),
         };
         let header = format!("{number:>6}\t");
@@ -198,8 +200,17 @@ pub(crate) fn read_file(cwd: &Path, path: &str, offset: usize, limit: usize) -> 
             && crate::push_capped(&mut out, "\n", crate::MAX_OUTPUT_BYTES);
         if truncated || !complete {
             out.push_str(&format!("\n...[truncated at {} bytes; line {number} was cut]", crate::MAX_OUTPUT_BYTES));
+            hit_byte_cap = true;
             break;
         }
+    }
+    if !hit_byte_cap
+        && limit >= 200
+        && number == offset.saturating_add(limit)
+        && reader.fill_buf().is_ok_and(|b| !b.is_empty())
+    {
+        let next = number.saturating_add(1);
+        out.push_str(&format!("\n...[more lines follow; call read with offset: {next} to continue]"));
     }
     Ok(if out.is_empty() { "(empty or past end of file)".into() } else { out })
 }
@@ -253,22 +264,54 @@ fn write_atomic_checked(
     let mut created = false;
     let result = (|| -> std::io::Result<Option<FileVersion>> {
         let meta = std::fs::metadata(target).ok();
-        // Rename alone would bypass the file's write permissions.
-        if meta.as_ref().is_some_and(|m| m.is_file()) {
-            std::fs::OpenOptions::new().write(true).open(target)?;
+        // Rename alone would bypass the file's read-only permission. Check metadata
+        // without opening `target` in write mode (which triggers ERROR_SHARING_VIOLATION
+        // on Windows when paired with rename).
+        if meta.as_ref().is_some_and(|m| m.is_file() && m.permissions().readonly()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot overwrite read-only file",
+            ));
         }
-        let mut handle = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        created = true;
-        handle.write_all(content.as_bytes())?;
-        handle.sync_all()?;
-        if let Some(meta) = meta {
-            std::fs::set_permissions(&temp, meta.permissions())?;
+        #[cfg(unix)]
+        let temp_id = {
+            use std::os::unix::fs::MetadataExt;
+            let mut handle = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            created = true;
+            handle.write_all(content.as_bytes())?;
+            handle.sync_all()?;
+            if let Some(meta) = meta {
+                std::fs::set_permissions(&temp, meta.permissions())?;
+            }
+            handle.metadata().ok().map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        {
+            let mut handle = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            created = true;
+            handle.write_all(content.as_bytes())?;
+            handle.sync_all()?;
+            if let Some(meta) = meta {
+                std::fs::set_permissions(&temp, meta.permissions())?;
+            }
+            // Drop `handle` before rename so Windows does not fail with ERROR_SHARING_VIOLATION.
         }
         check()?;
         std::fs::rename(&temp, target)?;
-        // This handle still names our inode even if an external writer replaces
-        // the path immediately. Failure to capture it forbids a later rollback.
-        Ok(handle.metadata().ok().map(|meta| FileVersion::of(&meta)))
+        // Capture post-rename metadata (rename updates ctime on Unix). On Unix,
+        // confirm the path still names our inode so a racing external writer
+        // forbids a later rollback.
+        let version = std::fs::symlink_metadata(target).ok().and_then(|meta| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if temp_id != Some((meta.dev(), meta.ino())) {
+                    return None;
+                }
+            }
+            Some(FileVersion::of(&meta))
+        });
+        Ok(version)
     })();
     if result.is_err() && created {
         let _ = std::fs::remove_file(&temp);
@@ -302,27 +345,40 @@ fn normalize_line_loose(s: &str) -> String {
     normalize_line(s).trim_start().to_string()
 }
 
-/// Tolerates CRLF/LF, curly quotes and trailing whitespace differences, and
-/// the line numbers read_file puts in front of each line when a model copies
-/// them into old_string.
-fn find_actual_string(text: &str, needle: &str) -> Option<(String, Vec<String>)> {
-    if text.contains(needle) {
-        return Some((needle.to_string(), Vec::new()));
-    }
-    if let Some(found) = without_read_file_numbers(needle).and_then(|unnumbered| find_actual_string(text, &unnumbered)) {
-        return Some(found);
-    }
-    match_lines(text, needle, false).or_else(|| match_lines(text, needle, true))
+enum MatchResult {
+    Found(String, Vec<String>),
+    Ambiguous(usize),
+    NotFound,
 }
 
-/// The one run of lines `needle` describes, or `None` if it describes none or
-/// more than one. `loose` stops insisting on leading whitespace.
+/// Tolerates CRLF/LF, curly quotes and trailing whitespace differences, and
+/// the line numbers read puts in front of each line when a model copies
+/// them into old_string.
+fn find_actual_string(text: &str, needle: &str) -> MatchResult {
+    if text.contains(needle) {
+        return MatchResult::Found(needle.to_string(), Vec::new());
+    }
+    if let Some(unnumbered) = without_read_file_numbers(needle) {
+        let res = find_actual_string(text, &unnumbered);
+        if !matches!(res, MatchResult::NotFound) {
+            return res;
+        }
+    }
+    match match_lines(text, needle, false) {
+        MatchResult::NotFound => match_lines(text, needle, true),
+        other => other,
+    }
+}
+
+/// The one run of lines `needle` describes, `Ambiguous(n)` if it matches
+/// multiple distinct runs, or `NotFound` if it matches none. `loose` stops
+/// insisting on leading whitespace.
 ///
 /// When it is set, the file's own indentation of the matched lines comes back
 /// with the match. A model that under-indents its `old_string` would
 /// otherwise under-indent the `new_string` too, and in Python or YAML that
 /// silently changes what the code means, worse than refusing the edit.
-fn match_lines(text: &str, needle: &str, loose: bool) -> Option<(String, Vec<String>)> {
+fn match_lines(text: &str, needle: &str, loose: bool) -> MatchResult {
     let line_of = |s: &str| if loose { normalize_line_loose(s) } else { normalize_line(s) };
     let indents_of = |s: &str| {
         let body = s.trim_end_matches(['\r', '\n']);
@@ -336,7 +392,7 @@ fn match_lines(text: &str, needle: &str, loose: bool) -> Option<(String, Vec<Str
 
     let needle_lines: Vec<String> = needle.lines().map(line_of).collect();
     if needle_lines.is_empty() {
-        return None;
+        return MatchResult::NotFound;
     }
 
     let mut text_line_spans = Vec::new();
@@ -349,7 +405,7 @@ fn match_lines(text: &str, needle: &str, loose: bool) -> Option<(String, Vec<Str
 
     let k = needle_lines.len();
     if text_line_spans.len() < k {
-        return None;
+        return MatchResult::NotFound;
     }
 
     let mut matches: Vec<(String, Vec<String>)> = Vec::new();
@@ -380,14 +436,17 @@ fn match_lines(text: &str, needle: &str, loose: bool) -> Option<(String, Vec<Str
         }
     }
 
+    let total_matches = matches.len();
     // The same block twice is one text: the caller counts it and asks for
     // replace_all, instead of saying it is not there.
     matches.sort();
     matches.dedup();
     if matches.len() == 1 {
-        Some(matches.remove(0))
+        MatchResult::Found(matches[0].0.clone(), matches.remove(0).1)
+    } else if matches.len() >= 2 {
+        MatchResult::Ambiguous(total_matches)
     } else {
-        None
+        MatchResult::NotFound
     }
 }
 
@@ -482,9 +541,18 @@ fn not_found(path: &str, text: &str, needle: &str) -> ToolError {
         if let Some(differs) = first_difference(first, line.trim()) {
             message.push_str(&format!(". You wrote {differs}"));
         }
-        message.push_str(". Copy old_string exactly from the file, without line numbers");
+        message.push_str(". Copy old_string verbatim without line numbers, or pass start_line/end_line.");
+        let all_lines: Vec<&str> = text.lines().collect();
+        let start = line_no.saturating_sub(2);
+        let end = (line_no + 1).min(all_lines.len());
+        if end > start + 1 {
+            message.push_str("\nNearby lines:");
+            for (idx, l) in all_lines[start..end].iter().enumerate() {
+                let _ = write!(message, "\n{:>6}\t{}", start + idx + 1, l.trim_end_matches('\r'));
+            }
+        }
     } else {
-        message.push_str(". Read the file again and copy old_string exactly, without line numbers");
+        message.push_str(". Read the file again and copy old_string verbatim without line numbers, or pass start_line/end_line.");
     }
     ToolError::Other(message)
 }
@@ -668,13 +736,26 @@ fn plan_one_edit(path: &str, text: &str, edit: &EditChunk) -> Result<PlannedEdit
     if edit.regex {
         return plan_regex_edit(path, text, edit);
     }
-    let Some((target, indents)) = find_actual_string(text, &edit.old_string) else {
-        return Err(not_found(path, text, &edit.old_string));
+    let (target, indents) = match find_actual_string(text, &edit.old_string) {
+        MatchResult::Found(target, indents) => (target, indents),
+        MatchResult::Ambiguous(count) => {
+            return Err(ToolError::Other(format!(
+                "edit: old_string matches {count} times in {path} (with different indentation or whitespace); add more surrounding context"
+            )));
+        }
+        MatchResult::NotFound => return Err(not_found(path, text, &edit.old_string)),
     };
     let count = text.matches(target.as_str()).count();
     if count > 1 && !edit.replace_all {
+        let match_lines: Vec<String> = text
+            .match_indices(target.as_str())
+            .take(10)
+            .map(|(at, _)| line_of(text, at).to_string())
+            .collect();
+        let more = if count > match_lines.len() { ", …" } else { "" };
         return Err(ToolError::Other(format!(
-            "edit: old_string matches {count} times in {path}; add more context or set replace_all"
+            "edit: old_string matches {count} times in {path} (at lines {}{more}); add more context, use start_line/end_line, or set replace_all",
+            match_lines.join(", ")
         )));
     }
     let reindented = with_file_indent(&edit.new_string, &indents);
@@ -752,10 +833,10 @@ const MAX_BATCH_FILES: usize = 20;
 /// be read is an error.
 pub(crate) fn read_files(cwd: &Path, files: &[(String, usize, usize)]) -> Result<String, ToolError> {
     if files.is_empty() {
-        return Err(ToolError::Other("read_file: files is empty".into()));
+        return Err(ToolError::Other("read: files is empty".into()));
     }
     if files.len() > MAX_BATCH_FILES {
-        return Err(ToolError::Other(format!("read_file: at most {MAX_BATCH_FILES} files per call, got {}", files.len())));
+        return Err(ToolError::Other(format!("read: at most {MAX_BATCH_FILES} files per call, got {}", files.len())));
     }
     let mut out = String::new();
     let mut failed = 0usize;
@@ -763,7 +844,7 @@ pub(crate) fn read_files(cwd: &Path, files: &[(String, usize, usize)]) -> Result
     for (path, offset, limit) in files {
         processed += 1;
         let header = format!("=== {path} ===\n");
-        let (text, error) = match read_file(cwd, path, *offset, *limit) {
+        let (text, error) = match read_file(cwd, path, offset.saturating_sub(1), *limit) {
             Ok(text) => (text, false),
             Err(e) => (format!("error: {e}"), true),
         };
@@ -893,10 +974,10 @@ pub(crate) fn plan_edits(cwd: &Path, files: &[(String, Vec<EditChunk>)]) -> Resu
 
 fn prepare_targets(cwd: &Path, files: &[(&str, &[EditChunk])], batch: bool) -> Result<Vec<PlannedFile>, ToolError> {
     if files.is_empty() {
-        return Err(ToolError::Other("edit_file: files is empty".into()));
+        return Err(ToolError::Other("edit: files is empty".into()));
     }
     if files.len() > MAX_BATCH_FILES {
-        return Err(ToolError::Other(format!("edit_file: at most {MAX_BATCH_FILES} files per call, got {}", files.len())));
+        return Err(ToolError::Other(format!("edit: at most {MAX_BATCH_FILES} files per call, got {}", files.len())));
     }
     let mut planned: Vec<PlannedFile> = Vec::new();
     for &(path, edits) in files {
@@ -1012,46 +1093,271 @@ pub(crate) fn list_dir(cwd: &Path, path: &str) -> Result<String, ToolError> {
     Ok(if entries.is_empty() { "(empty)".into() } else { entries.join("\n") })
 }
 
-/// Relative to the cwd, capped at 500 results.
+struct GitignoreRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    regex: regex::Regex,
+}
+
+fn load_gitignore(dir: &Path) -> Vec<GitignoreRule> {
+    let Ok(content) = std::fs::read_to_string(dir.join(".gitignore")) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negated, rest) = match line.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, line),
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let (dir_only, rest) = match rest.strip_suffix('/') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let anchored = rest.contains('/');
+        let pat = rest.strip_prefix('/').unwrap_or(rest);
+        if pat.is_empty() {
+            continue;
+        }
+        if let Ok(regex) = glob_to_regex(pat) {
+            rules.push(GitignoreRule { negated, dir_only, anchored, regex });
+        }
+    }
+    rules
+}
+
+fn is_gitignored(rules: &[GitignoreRule], rel: &str, name: &str, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let matched = if rule.anchored {
+            rule.regex.is_match(rel)
+        } else {
+            rule.regex.is_match(name) || rule.regex.is_match(rel)
+        };
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+/// Converts a validated glob pattern into a `Regex` supporting `**/`, `/**`,
+/// `*`, `?`, and `[...]` character classes.
+fn glob_to_regex(pattern: &str) -> Result<regex::Regex, ToolError> {
+    let mut re = String::with_capacity(pattern.len() * 2 + 4);
+    re.push('^');
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    // Collapse consecutive `*` runs.
+                    while i + 1 < chars.len() && chars[i + 1] == '*' {
+                        i += 1;
+                    }
+                    if i + 1 < chars.len() && chars[i + 1] == '/' {
+                        // `**/` matches zero or more directory segments.
+                        re.push_str("(?:.*/)?");
+                        i += 2;
+                    } else {
+                        re.push_str(".*");
+                        i += 1;
+                    }
+                } else {
+                    re.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                re.push_str("[^/]");
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let mut negated = false;
+                if j < chars.len() && (chars[j] == '!' || chars[j] == '^') {
+                    negated = true;
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ']' {
+                    j += 1;
+                }
+                while j < chars.len() && chars[j] != ']' {
+                    j += 1;
+                }
+                if j < chars.len() {
+                    re.push('[');
+                    if negated {
+                        re.push('^');
+                    }
+                    let start = i + 1 + usize::from(negated);
+                    for &c in &chars[start..j] {
+                        if matches!(c, '\\' | '^' | '[') {
+                            re.push('\\');
+                        }
+                        re.push(c);
+                    }
+                    re.push(']');
+                    i = j + 1;
+                } else {
+                    re.push_str("\\[");
+                    i += 1;
+                }
+            }
+            c => {
+                if matches!(c, '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '\\') {
+                    re.push('\\');
+                }
+                re.push(c);
+                i += 1;
+            }
+        }
+    }
+    re.push('$');
+    let mut builder = regex::RegexBuilder::new(&re);
+    if cfg!(windows) {
+        builder.case_insensitive(true);
+    }
+    builder.build().map_err(|e| ToolError::Other(format!("bad pattern: {e}")))
+}
+
+fn has_glob_meta(segment: &str) -> bool {
+    segment.contains(['*', '?', '['])
+}
+
+/// Splits a glob pattern into `(literal_base_dir, remaining_glob_pattern)` so
+/// walking starts as deep as possible and never scans unrelated directories.
+fn split_glob_prefix(cwd: &Path, pattern: &str, absolute: bool) -> (PathBuf, String) {
+    let normalized = if cfg!(windows) { pattern.replace('\\', "/") } else { pattern.to_string() };
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let mut literal_count = 0usize;
+    // Leave at least the last segment in the pattern so exact-file patterns
+    // still match cleanly against the parent directory.
+    while literal_count + 1 < parts.len() && !has_glob_meta(parts[literal_count]) {
+        literal_count += 1;
+    }
+    let prefix = parts[..literal_count].join("/");
+    let rest = parts[literal_count..].join("/");
+    let base = if absolute {
+        if prefix.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(&prefix)
+        }
+    } else if prefix.is_empty() {
+        cwd.to_path_buf()
+    } else {
+        cwd.join(&prefix)
+    };
+    (base, rest)
+}
+
+/// Relative to the cwd, capped at 500 results. Prunes `SKIPPED_DIRS`,
+/// respects root `.gitignore`, never follows symlinks, and avoids per-file
+/// `canonicalize()` syscalls.
 pub(crate) fn glob_files(cwd: &Path, pattern: &str) -> Result<String, ToolError> {
     // glob does not expand `~` itself.
     let pattern = flashagent_core::expand_home(pattern);
     let pattern = pattern.as_ref();
+    // Validate glob syntax upfront so malformed patterns like `[` fail cleanly.
+    glob::Pattern::new(pattern).map_err(|e| ToolError::Other(format!("bad pattern: {e}")))?;
+
     let absolute = Path::new(pattern).is_absolute();
-    // A relative pattern stays inside the project, whatever its first part
-    // is. It used to be decided by the part before the first wildcard, so a
-    // pattern that named a symlink pointing out of the project (or one that
-    // climbed out of it with `..`) switched the filter off, while `grep`,
-    // which never follows a symlink, kept looking inside. The two tools
-    // answered the same question differently.
     let confine = !absolute;
-    let full = if absolute {
-        pattern.to_string()
-    } else {
-        format!("{}/{pattern}", glob::Pattern::escape(&cwd.display().to_string()))
-    };
-    let paths = glob::glob(&full).map_err(|e| ToolError::Other(format!("bad pattern: {e}")))?;
+    let (base_dir, rel_pattern) = split_glob_prefix(cwd, pattern, absolute);
+    let re = glob_to_regex(&rel_pattern)?;
+
+    if !base_dir.exists() {
+        return Ok("no matches".into());
+    }
     let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    // The same budget as a content search: `**` over a home directory answers
-    // in minutes otherwise, and the caller waits for all of it.
+    if confine {
+        let Ok(canon_base) = base_dir.canonicalize() else {
+            return Ok("no matches".into());
+        };
+        if !canon_base.starts_with(&root) {
+            return Ok("no matches".into());
+        }
+    }
+
+    // Exact literal path with no wildcards (e.g. `sub/code.rs` or `../outside/secret.txt`).
+    if !has_glob_meta(&rel_pattern) {
+        let candidate = base_dir.join(&rel_pattern);
+        if candidate.exists() {
+            if confine && !candidate.canonicalize().is_ok_and(|r| r.starts_with(&root)) {
+                return Ok("no matches".into());
+            }
+            return Ok(candidate.display().to_string());
+        }
+        return Ok("no matches".into());
+    }
+
+    let max_depth = if rel_pattern.contains("**") {
+        32
+    } else {
+        rel_pattern.matches('/').count()
+    };
+    let gitignore = load_gitignore(&root);
     let deadline = Instant::now() + SEARCH_BUDGET;
     let mut out: Vec<String> = Vec::new();
-    for p in paths.flatten() {
+    let mut stack: Vec<(Vec<(PathBuf, bool)>, usize)> = vec![(Walk::entries(&base_dir), 0)];
+    let mut timed_out = false;
+
+    while let Some((entries, at)) = stack.last_mut() {
+        let Some((path, is_dir)) = entries.get(*at).cloned() else {
+            stack.pop();
+            continue;
+        };
+        *at += 1;
         if Instant::now() > deadline {
-            out.push(format!(
-                "...[stopped at the {}s search budget: this tree is larger than one search may read; name the folder in the pattern]",
-                SEARCH_BUDGET.as_secs()
-            ));
+            timed_out = true;
             break;
         }
-        if confine && !p.canonicalize().is_ok_and(|resolved| resolved.starts_with(&root)) {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_dir && skipped_dir(name) {
             continue;
         }
-        out.push(p.display().to_string());
-        if out.len() >= 500 {
-            out.push("...[limit 500 reached]".into());
-            break;
+        let rel_to_root = path
+            .strip_prefix(cwd)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !gitignore.is_empty() && is_gitignored(&gitignore, &rel_to_root, name, is_dir) {
+            continue;
         }
+        let rel_to_base = path
+            .strip_prefix(&base_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if re.is_match(&rel_to_base) {
+            out.push(path.display().to_string());
+            if out.len() >= 500 {
+                out.push("...[limit 500 reached]".into());
+                break;
+            }
+        }
+        if is_dir && stack.len() <= max_depth {
+            stack.push((Walk::entries(&path), 0));
+        }
+    }
+
+    if timed_out {
+        out.push(format!(
+            "...[stopped at the {}s search budget: this tree is larger than one search may read; name the folder in the pattern]",
+            SEARCH_BUDGET.as_secs()
+        ));
     }
     Ok(if out.is_empty() { "no matches".into() } else { out.join("\n") })
 }
@@ -2102,7 +2408,49 @@ mod tests {
     fn line_numbers_copied_from_read_file_still_match() {
         let text = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
         let copied = "     1\tpub fn add(a: i32, b: i32) -> i32 {\n     2\t    a + b";
-        assert_eq!(find_actual_string(text, copied).as_ref().map(|(t, _)| t.as_str()), Some("pub fn add(a: i32, b: i32) -> i32 {\n    a + b"));
+        match find_actual_string(text, copied) {
+            MatchResult::Found(found, _) => assert_eq!(found, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b"),
+            _ => panic!("expected MatchResult::Found"),
+        }
+    }
+
+    #[test]
+    fn loose_match_with_multiple_distinct_indents_reports_ambiguous_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.rs"),
+            "fn a() {\n    if ok {\n        work();\n    }\n}\nfn b() {\n        if ok {\n            work();\n        }\n}\n",
+        )
+        .unwrap();
+        let err = edit_file(dir.path(), "a.rs", &[chunk("if ok {\n    work();\n}", "done();", false)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 2 times"), "expected ambiguous match count, got: {err}");
+        assert!(!err.contains("not found"), "must not lie 'not found': {err}");
+    }
+
+    #[test]
+    fn glob_skips_skipped_dirs_and_respects_gitignore() {
+        let dir = tempdir();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("target/debug/gen.rs"), "fn gen() {}").unwrap();
+        std::fs::write(dir.join(".git/objects/x.rs"), "x").unwrap();
+        std::fs::write(dir.join("app.log"), "log").unwrap();
+        std::fs::write(dir.join("ignored_dir/secret.rs"), "s").unwrap();
+
+        let rs = glob_files(&dir, "**/*.rs").unwrap();
+        assert!(rs.contains("main.rs"), "{rs}");
+        assert!(!rs.contains("gen.rs"), "target/ was not skipped: {rs}");
+        assert!(!rs.contains(".git"), ".git/ was not skipped: {rs}");
+        assert!(!rs.contains("secret.rs"), "ignored_dir/ was not skipped: {rs}");
+
+        let all = glob_files(&dir, "**/*").unwrap();
+        assert!(!all.contains("app.log"), "*.log in .gitignore was not skipped: {all}");
     }
 
     #[test]
@@ -2275,15 +2623,14 @@ mod tests {
         std::fs::write(dir.join("picture.png"), [0x89, b'P', b'N', b'G', 0xff, 0xfe, 0x00, 0x01]).unwrap();
         let err = read_file(&dir, "picture.png", 0, 100).unwrap_err().to_string();
         assert!(err.contains("not a text file"), "{err}");
-        assert!(err.contains("view_image"), "the model should be told what to do instead: {err}");
+        assert!(err.contains("read with mode: image"), "the model should be told what to do instead: {err}");
     }
 
     #[test]
     fn a_path_under_the_home_folder_is_read_from_there_not_from_the_project() {
-        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        let Some(home) = flashagent_core::memory_store::home_dir() else {
             return;
         };
-        let home = PathBuf::from(home);
         // `~/x` means the home folder, never `<project>/~/x`.
         assert_eq!(resolve(Path::new("/work/project"), "~/x/main.rs"), home.join("x/main.rs"));
     }
@@ -2352,5 +2699,39 @@ mod tests {
         };
         let (res, _) = apply_edits("f", text.to_string(), &[edit]).unwrap();
         assert!(res.contains("FlashAgent"));
+    }
+
+    #[test]
+    fn read_file_notes_remaining_lines_when_large_limit_stops_before_eof() {
+        let dir = tempdir();
+        let lines: String = (1..=250).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.join("long250.txt"), &lines).unwrap();
+        let out = read_file(&dir, "long250.txt", 0, 200).unwrap();
+        assert!(out.contains("call read with offset: 201 to continue"), "{out}");
+    }
+
+    #[test]
+    fn edit_errors_include_nearby_context_and_duplicate_line_numbers() {
+        let text = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let x = 1;\n}\n";
+        let dup_err = apply_edits(
+            "demo.rs",
+            text.to_string(),
+            &[EditChunk { old_string: "    let x = 1;".into(), new_string: "    let x = 2;".into(), ..Default::default() }],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dup_err.contains("at lines 2, 5"), "{dup_err}");
+
+        let miss_err = apply_edits(
+            "demo.rs",
+            text.to_string(),
+            &[EditChunk { old_string: "    let y = 1;".into(), new_string: "    let y = 2;".into(), ..Default::default() }],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            miss_err.contains("closest line is 5:") && miss_err.contains("Nearby lines:") && miss_err.contains("     5\t    let x = 1;"),
+            "{miss_err}"
+        );
     }
 }

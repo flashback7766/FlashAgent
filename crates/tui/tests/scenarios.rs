@@ -465,131 +465,46 @@ fn a_conversation_is_saved_when_quitting() {
 }
 
 #[test]
-fn sending_the_next_prompt_stops_the_recap_still_being_written() {
+fn turns_do_not_fire_background_recap_llm_calls() {
     let server = MockServer::start(vec![
         Reply::Text("First answer.".into()),
         Reply::Text("Second answer.".into()),
     ]);
-    server.slow_side_requests(Duration::from_millis(150));
     let home = Home::new();
     let term = ready(&home, &server);
 
     ask(&term, "first question", "First answer.");
-    // Wait until the recap for that turn is being written.
-    let deadline = std::time::Instant::now() + WAIT;
-    while !server.requests().iter().any(|r| !r.is_turn() && r.body.to_string().contains("conversation analyzer")) {
-        assert!(std::time::Instant::now() < deadline, "no recap was asked for");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // Only the recap is being waited for here: a warm-up overtaken by a turn is
-    // dropped on purpose and says nothing about the recap.
-    assert_eq!(server.side_requests_dropped_for("conversation analyzer"), 0);
-
+    std::thread::sleep(Duration::from_millis(600));
     ask(&term, "second question", "Second answer.");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while server.side_requests_dropped_for("conversation analyzer") == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the recap kept being written after the next prompt was sent"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    std::thread::sleep(Duration::from_millis(600));
+
+    let recaps = server
+        .requests()
+        .into_iter()
+        .filter(|r| !r.is_turn() && r.body.to_string().contains("conversation analyzer"))
+        .count();
+    assert_eq!(recaps, 0, "unexpected background recap LLM call fired");
 }
 
 #[test]
-fn the_recap_waits_until_the_user_has_gone_quiet() {
-    let server = MockServer::start(vec![Reply::Text("First answer.".into()), Reply::Text("Second answer.".into())]);
-    let home = Home::new();
-    home.set_up(&server.url);
-    // Keep typing for longer than the quiet period, waiting until each key is
-    // visible so the test measures what the app received. The period is long
-    // beside the pause between keys: a runner busy with other terminals can
-    // take seconds to show one.
-    // The quiet period is generous because this file runs every scenario in
-    // parallel and each one starts a real binary in a pseudo-terminal: on a
-    // loaded runner the pauses in this test stretch too, and at eight seconds
-    // they crossed the quiet period, so the app (rightly) thought the user
-    // had stopped typing. Typing here has to outlast the period by a clear
-    // margin, and the pause between keys has to sit far inside it.
-    let term = Term::start_with_env(&home, &["-y"], COLS, ROWS, &[("FLASHAGENT_RECAP_IDLE_SECS", "20")]);
-    term.wait_for(PROMPT, WAIT);
-    let recaps = || server.requests().iter().filter(|r| !r.is_turn() && r.body.to_string().contains("conversation analyzer")).count();
-
-    ask(&term, "first question", "First answer.");
-    // The first turn also names the session, so its call is expected. Wait for
-    // it, then the count is the baseline typing must not move.
-    let deadline = std::time::Instant::now() + WAIT;
-    while recaps() == 0 {
-        assert!(std::time::Instant::now() < deadline, "the first turn did not name the session");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let baseline = recaps();
-    // The quiet rule is about the ordinary turns: the first one names the
-    // session at once, so a second turn is where typing has to hold the recap
-    // back.
-    ask(&term, "second question", "Second answer.");
-    // Typing keeps the next one back, and so does pasting, each for longer than
-    // the period: the model stays free for the next question. A Windows console
-    // turns a paste into keys.
-    //
-    // The pause between keys is fixed and nothing waits for the screen in
-    // between: waiting for one character to appear is how the gap between two
-    // keys used to grow past the quiet period. All of them are checked at the
-    // end, which still proves the app received them.
-    for count in 1..=32 {
-        if cfg!(unix) && count > 16 {
-            term.send("\x1b[200~z\x1b[201~");
-        } else {
-            term.send("z");
-        }
-        std::thread::sleep(Duration::from_millis(800));
-    }
-    term.wait_for(&format!("› {}", "z".repeat(32)), WAIT);
-    assert_eq!(recaps(), baseline, "the recap was asked for while the user was typing");
-
-    term.send(ESC);
-    let deadline = std::time::Instant::now() + WAIT;
-    while recaps() == baseline {
-        assert!(std::time::Instant::now() < deadline, "no recap once the user went quiet");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// The name comes with the recap, the request already made when the user goes
-/// quiet, and the picker lists the session under it instead of the first
-/// prompt. The first prompt stays the fallback for a session the model never
-/// named.
-#[test]
-fn the_session_is_listed_under_the_name_the_model_gave_it() {
+fn the_session_is_listed_under_its_derived_first_prompt_title() {
     let server = MockServer::start(vec![Reply::Text("First answer.".into())]);
-    server.answer_side_requests(
-        "conversation analyzer",
-        r#"{"recap":"The parser in store.py was fixed.","suggestion":"","title":"Fixing the store parser"}"#,
-    );
     let home = Home::new();
     let mut term = ready(&home, &server);
 
-    ask(&term, "first question", "First answer.");
-    // The recap is the call that carries the name. Once its line is on the
-    // screen the app holds the name; the file takes it on the way out.
-    let deadline = std::time::Instant::now() + WAIT;
-    while !server.requests().iter().any(|r| !r.is_turn() && r.body.to_string().contains("conversation analyzer")) {
-        assert!(std::time::Instant::now() < deadline, "no recap was asked for");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    term.wait_for("recap:", WAIT);
+    ask(&term, "fix the store parser edge case", "First answer.");
 
     quit(&mut term);
     term.wait_for("Session saved", WAIT);
     let saved = std::fs::read_to_string(&home.sessions()[0]).unwrap();
-    assert!(saved.contains("Fixing the store parser"), "the name did not reach the session file:\n{saved}");
+    assert!(
+        saved.contains("fix the store parser edge case"),
+        "the derived title did not reach the session file:\n{saved}"
+    );
 
-    // And the picker lists the conversation under its name, not under the
-    // prompt that started it. The test ends with the list open; the terminal's
-    // drop stops the app.
     let term = Term::start(&home, &["-y", "--resume"], COLS, ROWS);
     term.wait_for("Resume a session", WAIT);
-    term.wait_for("Fixing the store parser", WAIT);
+    term.wait_for("fix the store parser edge case", WAIT);
 }
 
 #[test]
@@ -1291,7 +1206,7 @@ fn theme_settings_picker_restores_the_view_and_saves_only_the_theme() {
     let server = MockServer::start(vec![Reply::Text(marker.into())]);
     let home = Home::new();
     let mut config = theme_palettes_config();
-    config["show_tips"] = serde_json::json!(true);
+    config["show_ttft"] = serde_json::json!(true);
     config["show_tokens"] = serde_json::json!(true);
     let term = theme_ready(&home, &server, config);
     ask(&term, "leave a row before opening settings", marker);
@@ -1304,8 +1219,7 @@ fn theme_settings_picker_restores_the_view_and_saves_only_the_theme() {
     term.wait_for("[3 UI]", WAIT);
     term.send(DOWN);
     term.send(ENTER);
-    wait_settings_row(&term, "Developer tips", "Disabled");
-    term.send(DOWN);
+    wait_settings_row(&term, "Prefill / cache", "Disabled");
     term.send(DOWN);
     term.send(ENTER);
     wait_settings_row(&term, "Generation speed", "Disabled");
@@ -1317,7 +1231,7 @@ fn theme_settings_picker_restores_the_view_and_saves_only_the_theme() {
         let screen = wait_settings_row(&term, "Color theme", name);
         assert!(screen.contains("[3 UI]") && screen.contains("▸ Color theme"), "the tab or row was reset:\n{screen}");
         assert!(screen.contains("Esc save and close"), "the settings view has no footer:\n{screen}");
-        for label in ["Developer tips", "Generation speed"] {
+        for label in ["Prefill / cache", "Generation speed"] {
             assert!(screen.lines().any(|line| line.contains(label) && line.contains("Disabled")),
                 "the uncommitted {label} edit was lost:\n{screen}");
         }
@@ -1373,7 +1287,7 @@ fn theme_settings_picker_restores_the_view_and_saves_only_the_theme() {
     assert_eq!(saved["color_theme"], "midnight", "{saved}");
     assert_eq!(saved["active_theme_palette"], "aurora", "{saved}");
     assert_eq!(saved["theme_palettes"], original["theme_palettes"]);
-    assert_eq!(saved["show_tips"], true, "confirming a theme also saved the uncommitted tips edit: {saved}");
+    assert_eq!(saved["show_ttft"], true, "confirming a theme also saved the uncommitted ttft edit: {saved}");
     assert_eq!(saved["show_tokens"], true, "confirming a theme also saved the uncommitted speed edit: {saved}");
     // Esc would commit the rest of Settings; stop while the preserved view is still uncommitted.
     drop(term);
@@ -1382,7 +1296,7 @@ fn theme_settings_picker_restores_the_view_and_saves_only_the_theme() {
     term.wait_for(marker, WAIT);
     term.wait_for("Resumed session", WAIT);
     wait_theme_foreground(&term, marker, AURORA_TEXT);
-    assert_eq!(theme_config(&home)["show_tips"], true);
+    assert_eq!(theme_config(&home)["show_ttft"], true);
     assert_eq!(theme_config(&home)["show_tokens"], true);
     quit(&mut term);
 }
@@ -2021,7 +1935,7 @@ fn the_prompt_carries_a_plan_of_the_project() {
         .as_str()
         .unwrap_or_default()
         .to_string();
-    assert!(system.contains("PROJECT PLAN"), "the prompt has no plan of the project:\n{system}");
+    assert!(system.contains("WORKSPACE MAP"), "the prompt has no workspace map:\n{system}");
     assert!(system.contains("src/"), "the plan does not name the folder of the code:\n{system}");
     assert!(system.contains("main.rs"), "the plan does not name the file:\n{system}");
 }
@@ -2092,25 +2006,10 @@ fn a_tool_that_is_turned_off_goes_out_of_the_prompt_with_it() {
     let first = &server.turns()[0].body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
     assert!(first.contains("MANDATORY user_interaction"), "the asking rules are not in the prompt:\n{first}");
 
-    // `ask_user` is switched off. The list is in the order the tools come, so
-    // the cursor walks down until the name is on screen, and the space turns
-    // that one off.
-    term.type_text("/tools");
+    // `user_interaction` is switched off via inline `/tools disable`.
+    term.type_text("/tools disable user_interaction");
     term.send(ENTER);
-    term.wait_for("Tools", WAIT);
-    for _ in 0..40 {
-        let screen = term.screen();
-        // The row under the cursor carries the selection mark.
-        let line = screen.lines().find(|l| l.contains('›')).unwrap_or_default();
-        if line.contains("user_interaction") {
-            term.send(" ");
-            break;
-        }
-        term.send("j");
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    term.send(ESC);
-    std::thread::sleep(Duration::from_millis(200));
+    term.wait_for("Tool disabled: user_interaction", WAIT);
 
     ask(&term, "after", "After.");
     let second = &server.turns()[1].body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
@@ -2132,14 +2031,9 @@ fn a_tool_that_is_turned_off_is_not_offered_to_the_model() {
     let mut term = ready(&home, &server);
     ask(&term, "hello", "Hello.");
 
-    // The list of tools, with the first one under the cursor.
-    term.type_text("/tools");
+    term.type_text("/tools disable read");
     term.send(ENTER);
-    term.wait_for("Tools", WAIT);
-    term.send(" ");
-    std::thread::sleep(Duration::from_millis(200));
-    term.send(ESC);
-    std::thread::sleep(Duration::from_millis(200));
+    term.wait_for("Tool disabled: read", WAIT);
 
     ask(&term, "after", "After.");
     let tools = &server.turns()[1].body["tools"];
@@ -2363,8 +2257,6 @@ fn compact_replaces_the_conversation_so_far_with_a_summary() {
     assert!(!screen.contains("Compacting context"), "a status row came back under the prompt: {screen}");
     assert!(!screen.contains("· 0 saved"), "the transcript was still counted after compaction:
 {screen}");
-    // The tips never lost their row to a compaction line.
-    assert!(screen.contains("Tip:"), "the tips lost their row: {screen}");
     ask(&term, "the third question", "Third answer, after the summary.");
 
     assert!(
@@ -2391,7 +2283,6 @@ fn compact_replaces_the_conversation_so_far_with_a_summary() {
     let saved = std::fs::read_to_string(&session).unwrap();
     assert!(saved.contains("the first question"), "the archive is not in the session: {saved}");
     assert!(saved.contains("First answer."), "the archive is not in the session: {saved}");
-    term.wait_for("Tip:", WAIT);
 }
 
 /// Compaction during a running turn waits its turn, and says so: a command that
@@ -3588,25 +3479,6 @@ fn a_sampling_change_is_applied_and_saved() {
 }
 
 #[test]
-fn turning_tips_off_in_settings_takes_the_tip_line_away() {
-    let server = MockServer::start(Vec::new());
-    let home = Home::new();
-    let term = ready(&home, &server);
-    term.wait_for("Tip:", WAIT);
-
-    term.send(TAB);
-    term.wait_for("╭─ Settings", WAIT);
-    term.send("3");
-    term.wait_for("Developer tips", WAIT);
-    term.send(DOWN);
-    term.send(ENTER);
-    term.wait_for("Disabled", WAIT);
-    term.send(ESC);
-    term.wait_for("Settings saved", WAIT);
-    term.wait_gone("Tip:", WAIT);
-}
-
-#[test]
 fn a_question_from_the_model_is_answered_from_its_card() {
     let server = MockServer::start(vec![
         Reply::ToolCall {
@@ -3934,8 +3806,8 @@ fn the_welcome_card_stays_after_the_first_answer() {
     quit(&mut term);
 }
 
-/// `/prompt` changes how much the model is told. `auto` follows the local
-/// test server's small window to the compact tier; an explicit `full` wins.
+/// Every model receives the single unified, compact system prompt, and `/prompt`
+/// continues to accept explicit settings for compatibility.
 #[test]
 fn the_prompt_detail_can_be_chosen_and_auto_follows_the_model() {
     let server = MockServer::start(vec![Reply::Text("One.".into()), Reply::Text("Two.".into())]);
@@ -3944,8 +3816,8 @@ fn the_prompt_detail_can_be_chosen_and_auto_follows_the_model() {
     ask(&term, "hello", "One.");
     let turns = server.turns();
     let first = turns[0].body["messages"][0]["content"].as_str().unwrap_or_default();
-    assert!(first.contains("EXAMPLES"), "auto did not pick the compact prompt for a 33k local model:\n{first}");
-    assert!(!first.contains("HOW TO WORK:"), "{first}");
+    assert!(first.contains("HOW TO WORK:"), "auto did not emit the unified prompt:\n{first}");
+    assert!(first.contains("TOOLS:"), "auto prompt missing TOOLS:\n{first}");
 
     term.type_text("/prompt full");
     term.send(ENTER);
@@ -3953,8 +3825,7 @@ fn the_prompt_detail_can_be_chosen_and_auto_follows_the_model() {
     ask(&term, "again", "Two.");
     let turns = server.turns();
     let second = turns[1].body["messages"][0]["content"].as_str().unwrap_or_default();
-    assert!(second.contains("HOW TO WORK:"), "an explicit full prompt did not win:\n{second}");
-    assert!(!second.contains("EXAMPLES"), "the compact examples survived the switch to full");
+    assert_eq!(first, second, "the unified prompt should stay identical across legacy detail settings");
     quit(&mut term);
 }
 
@@ -4266,8 +4137,6 @@ fn the_standing_permissions_are_listed_and_can_be_taken_back() {
 
     term.type_text("/rules");
     term.send(ENTER);
-    // The card unfolds from its title down, so the last rule is waited for:
-    // the screen is caught with the whole list on it.
     let screen = term.wait_for("ls -la", WAIT);
     assert!(screen.contains("Standing permissions"), "the panel has no title:\n{screen}");
     assert!(screen.contains("npm test"), "the prefix rule is not listed:\n{screen}");
@@ -4277,8 +4146,6 @@ fn the_standing_permissions_are_listed_and_can_be_taken_back() {
     term.send("d");
     std::thread::sleep(Duration::from_millis(300));
     let screen = term.screen();
-    // The panel's own rows, not the whole screen: the rotating tip under it can
-    // carry "already", and a bare `contains("read")` failed on that word alone.
     let panel: Vec<&str> = screen
         .lines()
         .skip_while(|line| !line.contains("Standing permissions"))
@@ -4289,6 +4156,8 @@ fn the_standing_permissions_are_listed_and_can_be_taken_back() {
         "the rule is still in the list:\n{screen}"
     );
     assert!(screen.contains("npm test"), "and the other rules went with it:\n{screen}");
+    term.send(ESC);
+    std::thread::sleep(Duration::from_millis(200));
 
     // And it is gone from the config as well, so the next run does not have
     // it either.
@@ -4453,9 +4322,16 @@ fn the_welcome_card_s_own_buttons_do_what_they_say() {
     // A command with an argument lands in the composer, ready to finish.
     let (row, col) = term.find_on_screen("/goal").expect("the card offers /goal");
     term.click(row, col);
-    term.wait_for("/goal ", WAIT);
+    term.wait_for("› /goal ", WAIT);
     // Ctrl+D only quits an empty prompt; the typed command is cleared first.
     term.send("\x1b");
+    term.wait_for("Ask FlashAgent", WAIT);
+    // Clicking Tab on the welcome card opens Settings cleanly.
+    let (row, col) = term.find_on_screen("Tab settings").expect("the card offers Tab settings");
+    term.click(row, col);
+    term.wait_for("[1 General]", WAIT);
+    term.send("\x1b");
+    term.wait_for("Ask FlashAgent", WAIT);
     quit(&mut term);
 }
 
@@ -5107,7 +4983,7 @@ fn a_window_with_no_room_to_scroll_keeps_the_work_box_pinned() {
     home.set_up_with(&server.url, serde_json::json!({ "permission_mode": "Bypass" }));
     // Short enough that the pinned block fills the window: there is no chat room
     // left at all, and so nowhere for the marker that explains a scroll.
-    let term = Term::start(&home, &["-y"], COLS, 9);
+    let term = Term::start(&home, &["-y"], COLS, 8);
     term.wait_for(PROMPT, WAIT);
     ask(&term, "start the server", "The server is starting.");
     // The answer cannot be seen at this height, so the turn is waited for by the
@@ -5234,9 +5110,6 @@ fn the_interface_speaks_the_language_the_config_names() {
     let screen = term.wait_for("Спросите FlashAgent", WAIT);
     assert!(screen.contains("команды"), "the hint line is not in Russian:\n{screen}");
     assert!(screen.contains("Ctrl+D"), "the keys are gone:\n{screen}");
-
-    // The tips under the composer.
-    assert!(screen.contains("Совет:"), "the tips lost their row:\n{screen}");
 
     // The Settings screen speaks it too. It is opened before the help: the
     // help is longer than the window, and the panel then has no room.

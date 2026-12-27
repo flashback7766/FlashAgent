@@ -146,6 +146,23 @@ fn painted(theme: ResolvedTheme, ground: Ground, rgb: (u8, u8, u8)) -> Vec<Strin
     let custom = role_override(theme.colors, ground, rgb);
     match theme.base {
         ColorTheme::Ansi16 => {
+            if custom.is_none() {
+                if let Some(part) = mascot_part(rgb) {
+                    let (code, bright) = match part {
+                        MascotPart::Body => (4u8, true),         // bright blue
+                        MascotPart::BodyOffline => (4u8, false), // blue
+                        MascotPart::Crown(_) => (6u8, true),     // bright cyan
+                        MascotPart::CrownOffline(_) => (6u8, false),
+                        MascotPart::Eyes => (7u8, true),         // bright white (never 39)
+                        MascotPart::Mouth => (0u8, false),       // black (never 49 hole)
+                    };
+                    let base = match ground {
+                        Ground::Fore => 30,
+                        Ground::Back => 40,
+                    };
+                    return vec![(base + code as u16 + if bright { 60 } else { 0 }).to_string()];
+                }
+            }
             // The body text is near-white and panels near-black, drawn for a dark
             // screen. Mapped to bright white and black they vanished on a white one
             // (macOS Terminal's default); the terminal's own colours fit either.
@@ -307,7 +324,86 @@ fn clamp(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MascotPart {
+    Body,
+    BodyOffline,
+    Crown(u8),
+    CrownOffline(u8),
+    Eyes,
+    Mouth,
+}
+
+/// Recognises the Swift mascot's pixel palette so built-in theme transforms keep
+/// its crown lighter than its body, its eyes crisp white, and its mouth dark
+/// instead of inverting it into a photo-negative or punching transparent holes.
+fn mascot_part(rgb: (u8, u8, u8)) -> Option<MascotPart> {
+    match rgb {
+        (138, 180, 248) => Some(MascotPart::Body),
+        (163, 184, 218) => Some(MascotPart::BodyOffline),
+        (255, 255, 255) => Some(MascotPart::Eyes),
+        (32, 42, 62) | (38, 43, 53) => Some(MascotPart::Mouth),
+        (r, g, b) if (150..=194).contains(&r) && (196..=231).contains(&g) && (224..=255).contains(&b) && r < g && g < b => {
+            let step = (((r - 150) as u16 * 5) / 44).min(5) as u8;
+            Some(MascotPart::Crown(step))
+        }
+        (r, g, b) if (170..=209).contains(&r) && (193..=228).contains(&g) && (207..=240).contains(&b) && r < g && g < b => {
+            let step = (((r - 170) as u16 * 5) / 39).min(5) as u8;
+            Some(MascotPart::CrownOffline(step))
+        }
+        _ => None,
+    }
+}
+
+fn transform_mascot(theme: ColorTheme, part: MascotPart) -> (u8, u8, u8) {
+    match (theme, part) {
+        (ColorTheme::Midnight, MascotPart::Body) => (96, 152, 248),
+        (ColorTheme::Midnight, MascotPart::BodyOffline) => (120, 148, 198),
+        (ColorTheme::Midnight, MascotPart::Crown(s)) => (124 + s * 8, 182 + s * 7, 255),
+        (ColorTheme::Midnight, MascotPart::CrownOffline(s)) => (142 + s * 6, 170 + s * 6, 214 + s * 5),
+        (ColorTheme::Midnight, MascotPart::Eyes) => (235, 244, 255),
+        (ColorTheme::Midnight, MascotPart::Mouth) => (20, 32, 62),
+
+        (ColorTheme::HighContrast, MascotPart::Body) => (90, 165, 255),
+        (ColorTheme::HighContrast, MascotPart::BodyOffline) => (135, 165, 210),
+        (ColorTheme::HighContrast, MascotPart::Crown(s)) => (146 + s * 8, 204 + s * 6, 255),
+        (ColorTheme::HighContrast, MascotPart::CrownOffline(s)) => (165 + s * 6, 195 + s * 5, 232 + s * 4),
+        (ColorTheme::HighContrast, MascotPart::Eyes) => (255, 255, 255),
+        (ColorTheme::HighContrast, MascotPart::Mouth) => (14, 22, 40),
+
+        (ColorTheme::Monochrome, MascotPart::Body) => (176, 176, 176),
+        (ColorTheme::Monochrome, MascotPart::BodyOffline) => (148, 148, 148),
+        (ColorTheme::Monochrome, MascotPart::Crown(s)) => {
+            let v = 206 + s * 6;
+            (v, v, v)
+        }
+        (ColorTheme::Monochrome, MascotPart::CrownOffline(s)) => {
+            let v = 176 + s * 5;
+            (v, v, v)
+        }
+        (ColorTheme::Monochrome, MascotPart::Eyes) => (255, 255, 255),
+        (ColorTheme::Monochrome, MascotPart::Mouth) => (42, 42, 42),
+
+        (ColorTheme::Light, MascotPart::Body) => (74, 130, 224),
+        (ColorTheme::Light, MascotPart::BodyOffline) => (118, 144, 184),
+        (ColorTheme::Light, MascotPart::Crown(s)) => (116 + s * 7, 170 + s * 6, 236 + s * 3),
+        (ColorTheme::Light, MascotPart::CrownOffline(s)) => (148 + s * 5, 174 + s * 5, 208 + s * 4),
+        (ColorTheme::Light, MascotPart::Eyes) => (255, 255, 255),
+        (ColorTheme::Light, MascotPart::Mouth) => (26, 38, 62),
+
+        (_, MascotPart::Body) => (138, 180, 248),
+        (_, MascotPart::BodyOffline) => (163, 184, 218),
+        (_, MascotPart::Crown(s)) => (150 + s * 8, 196 + s * 7, 224 + s * 6),
+        (_, MascotPart::CrownOffline(s)) => (170 + s * 7, 193 + s * 7, 207 + s * 6),
+        (_, MascotPart::Eyes) => (255, 255, 255),
+        (_, MascotPart::Mouth) => (32, 42, 62),
+    }
+}
+
 fn transform(theme: ColorTheme, (r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
+    if let Some(part) = mascot_part((r, g, b)) {
+        return transform_mascot(theme, part);
+    }
     match theme {
         ColorTheme::Dark | ColorTheme::Ansi16 => (r, g, b),
         // Warm tones keep their shape and brightness order but read as night.
@@ -730,5 +826,34 @@ mod tests {
         assert_eq!(resolve_choice(config.color_theme, config.active_palette(), false), ResolvedTheme::builtin(ColorTheme::Dark));
         let builtin = if terminal_is_light() { ColorTheme::Light } else { ColorTheme::Dark };
         assert_eq!(resolved_for(&config), ResolvedTheme::builtin(builtin));
+    }
+
+    #[test]
+    fn mascot_keeps_bright_eyes_dark_mouth_and_lighter_crown_across_all_themes() {
+        for base in [
+            ColorTheme::Dark,
+            ColorTheme::Midnight,
+            ColorTheme::HighContrast,
+            ColorTheme::Monochrome,
+            ColorTheme::Light,
+        ] {
+            let body = transform(base, (138, 180, 248));
+            let crown = transform(base, (170, 212, 240));
+            let body_off = transform(base, (163, 184, 218));
+            let crown_off = transform(base, (188, 210, 224));
+            let eyes = transform(base, (255, 255, 255));
+            let mouth = transform(base, (32, 42, 62));
+            let mouth_off = transform(base, (38, 43, 53));
+            assert!(luminance(eyes) >= 220, "{base:?} eyes darkened: {eyes:?}");
+            assert!(luminance(mouth) <= 60, "{base:?} mouth inverted: {mouth:?}");
+            assert!(luminance(mouth_off) <= 60, "{base:?} offline mouth inverted: {mouth_off:?}");
+            assert!(luminance(crown) > luminance(body), "{base:?} crown darker than body: {crown:?} vs {body:?}");
+            assert!(luminance(crown_off) > luminance(body_off), "{base:?} offline crown darker than body: {crown_off:?} vs {body_off:?}");
+        }
+        // Ansi16 must keep real colors for mascot and never turn eyes/mouth into 39/49 holes.
+        assert_eq!(recolor_for(ColorTheme::Ansi16, "\x1b[38;2;138;180;248m▀"), "\x1b[94m▀");
+        assert_eq!(recolor_for(ColorTheme::Ansi16, "\x1b[38;2;255;255;255m▀"), "\x1b[97m▀");
+        assert_eq!(recolor_for(ColorTheme::Ansi16, "\x1b[48;2;32;42;62m▀"), "\x1b[40m▀");
+        assert_eq!(recolor_for(ColorTheme::Ansi16, "\x1b[48;2;38;43;53m▀"), "\x1b[40m▀");
     }
 }

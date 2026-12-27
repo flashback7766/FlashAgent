@@ -33,7 +33,7 @@ impl App {
     /// something is typed.
     pub(crate) fn refuse_switch_while_busy(&mut self) {
         self.say(BackgroundNotice::fading(providers::busy().to_string(), 6).warning());
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// `/provider [name]`.
@@ -280,7 +280,7 @@ impl App {
             self.save_config();
         }
         self.refresh_welcome_state(cx.source, cx.mascot_mood);
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// `/provider`'s menu: a provider switches, the last two rows add or edit.

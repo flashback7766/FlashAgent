@@ -5,8 +5,7 @@
 //! Google's OpenAI-compatible gateway is served by the `openai` module.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -63,8 +62,7 @@ pub(crate) fn headers(client: &Client) -> reqwest::header::HeaderMap {
 /// Google's address typed without a version means the current API.
 fn api_root(base: &str) -> String {
     let base = base.trim_end_matches('/');
-    let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
-    if after_scheme.contains('/') { base.to_string() } else { format!("{base}/v1beta") }
+    if crate::protocol::has_non_empty_path(base) { base.to_string() } else { format!("{base}/v1beta") }
 }
 
 /// The listing names models `models/…`; people write them without it. Both work.
@@ -172,7 +170,7 @@ fn request_body(client: &Client, messages: &[ChatMessage], tools: &[ToolSpec], o
     let model = client.model();
     // Gemma, served here too, takes no function declarations: its tools go in
     // the prompt as text (see `text_tools`).
-    let listed_without_tools = client.discovery().and_then(|d| d.model(&model).map(|m| !m.supports_tools)).unwrap_or(false);
+    let listed_without_tools = client.discovered_model_map(&model, |m| !m.supports_tools).unwrap_or(false);
     let in_text = !tools.is_empty() && (listed_without_tools || refused(client, &model, Refused::Tools));
     let mut messages = if in_text { crate::text_tools::flatten(messages, tools) } else { messages.to_vec() };
     if refused(client, &model, Refused::SystemInstruction) {
@@ -350,13 +348,7 @@ fn model_parts(m: &ChatMessage, replay: &Replay, validates_signatures: bool) -> 
 /// Always an object: Gemini takes nothing else, and a history holding a
 /// broken call must still be sendable.
 fn arguments(args_json: &str) -> Value {
-    let parsed = crate::repair::repair_json(args_json).and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    match parsed {
-        Some(Value::Object(args)) => Value::Object(args),
-        // Encoded twice: `"{\"path\":…}"`.
-        Some(Value::String(inner)) => serde_json::from_str::<Value>(&inner).ok().filter(Value::is_object).unwrap_or_else(|| json!({})),
-        _ => json!({}),
-    }
+    crate::repair::parse_tool_args_object(args_json)
 }
 
 fn tool_parts(m: &ChatMessage, open: &HashMap<&str, (&str, bool)>) -> Vec<Value> {
@@ -412,14 +404,6 @@ impl Replay {
     }
 }
 
-/// Gemini's API does not always name its calls, and results are matched to
-/// calls by id.
-fn new_call_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-    format!("call_{nanos:x}_{}", NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
 #[derive(Default)]
 struct Decoder {
     sse: SseDecoder,
@@ -439,9 +423,17 @@ struct Decoder {
 impl WireDecoder for Decoder {
     fn feed(&mut self, bytes: &[u8]) -> Vec<Result<LlmEvent, LlmError>> {
         let mut out = Vec::new();
-        for payload in self.sse.feed(bytes) {
-            if !self.read(&payload, &mut out) {
-                break;
+        match self.sse.feed(bytes) {
+            Ok(events) => {
+                for (_, payload) in events {
+                    if !self.read(&payload, &mut out) {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                self.failed = true;
+                out.push(Err(err));
             }
         }
         out
@@ -463,6 +455,10 @@ impl WireDecoder for Decoder {
 
     fn saw_terminal(&self) -> bool {
         self.done
+    }
+
+    fn stream_complete(&self) -> bool {
+        self.failed
     }
 }
 
@@ -561,7 +557,7 @@ impl Decoder {
                     self.replay.ids.push(id.to_string());
                     id.to_string()
                 }
-                None => new_call_id(),
+                None => crate::client::random_call_id(),
             };
             if let Some(signature) = signature {
                 self.replay.calls.insert(id.clone(), signature.to_string());
@@ -1045,7 +1041,7 @@ mod tests {
         assert!(!second.is_empty() && second != first, "a call Gemini did not name gets an id of its own");
         assert_eq!(events[2], LlmEvent::Replay(json!({ "protocol": "gemini", "calls": { "fc-1": "SIG" }, "ids": ["fc-1"] })));
         assert_eq!(events[3], LlmEvent::Done(FinishReason::ToolUse));
-        assert_ne!(new_call_id(), new_call_id());
+        assert_ne!(crate::client::random_call_id(), crate::client::random_call_id());
     }
 
     #[test]

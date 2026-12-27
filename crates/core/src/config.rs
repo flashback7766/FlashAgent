@@ -749,7 +749,7 @@ impl Default for OrchestratorSettings {
     fn default() -> Self {
         Self {
             presets: Vec::new(),
-            escalation_error_threshold: 2,
+            escalation_error_threshold: 4,
             fallback_to_planner_on_executor_error: false,
             goal_max_planner_handoffs: None,
         }
@@ -1310,11 +1310,11 @@ impl AppConfig {
             }
         }
         // Test binaries must never read or overwrite the real config.
-        if let Ok(exe) = std::env::current_exe() {
-            let exe_str = exe.to_string_lossy();
-            if exe_str.contains("/deps/") || exe_str.contains("\\deps\\") {
-                return Some(std::env::temp_dir().join("flashagent_test_runner_config.json"));
-            }
+        if crate::paths::is_test_runner() {
+            return Some(std::env::temp_dir().join(format!(
+                "flashagent_test_runner_config_{}.json",
+                std::process::id()
+            )));
         }
         std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
@@ -1426,7 +1426,7 @@ impl AppConfig {
             self.active_provider = self.providers.first().map(|p| p.name.clone()).unwrap_or_default();
         }
         if self.orchestrator.escalation_error_threshold == 0 {
-            self.orchestrator.escalation_error_threshold = 2;
+            self.orchestrator.escalation_error_threshold = 4;
         }
         let mut seen_presets = std::collections::HashSet::new();
         self.orchestrator.presets = std::mem::take(&mut self.orchestrator.presets)
@@ -1651,7 +1651,7 @@ impl AppConfig {
         }
     }
 
-    pub fn save(&self) -> Result<(), std::io::Error> {
+    pub fn save(&mut self) -> Result<(), std::io::Error> {
         match Self::default_path() {
             Some(path) => self.save_to(&path),
             // Reported as a failure: a caller that ignores the error would
@@ -1663,12 +1663,12 @@ impl AppConfig {
         }
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
+    pub fn save_to(&mut self, path: &Path) -> Result<(), std::io::Error> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let invalid = |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
-        let mut value = serde_json::to_value(self).map_err(invalid)?;
+        let mut value = serde_json::to_value(&*self).map_err(invalid)?;
         if let (Some(map), Some((url, key, model))) = (value.as_object_mut(), self.legacy_backend()) {
             map.insert("backend_url".into(), url.into());
             map.insert("model".into(), model.into());
@@ -1676,6 +1676,10 @@ impl AppConfig {
                 map.insert("api_key".into(), key.into());
             }
         }
+        // Remember this instance's own serialized baseline before merging disk
+        // changes so subsequent saves only diff fields this instance modified
+        // and never clobber concurrent edits from another window.
+        let baseline = serde_json::to_string_pretty(&value).map_err(invalid)?;
         value = merge_onto_disk(value, self.loaded_text.as_deref(), path);
         let json = serde_json::to_string_pretty(&value).map_err(invalid)?;
         // Written beside the file and renamed over it: a half-written config reads
@@ -1698,6 +1702,7 @@ impl AppConfig {
                 let _ = dir.sync_all();
             }
         }
+        self.loaded_text = Some(baseline);
         Ok(())
     }
 
@@ -1725,7 +1730,9 @@ impl AppConfig {
         if !matches!(serde_json::from_str(&content), Ok(serde_json::Value::Object(_))) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a JSON object"));
         }
-        Ok(Self::from_json_str(&content).0)
+        let mut cfg = Self::from_json_str(&content).0;
+        cfg.loaded_text = Some(content);
+        Ok(cfg)
     }
 }
 
@@ -2281,7 +2288,7 @@ mod tests {
         // changes away.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let base = AppConfig { temperature: 0.1, top_p: Some(0.8), ..AppConfig::default() };
+        let mut base = AppConfig { temperature: 0.1, top_p: Some(0.8), ..AppConfig::default() };
         base.save_to(&path).unwrap();
 
         let mut first = AppConfig::load_file(&path);
@@ -2342,7 +2349,8 @@ mod tests {
 
     #[test]
     fn test_config_default_and_roundtrip() {
-        let temp = std::env::temp_dir().join("test_flashagent_config.json");
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("config.json");
         let mut cfg = AppConfig {
             permission_mode: crate::PermissionMode::Bypass,
             goal_max_steps: Some(12),
@@ -2357,7 +2365,6 @@ mod tests {
         assert_eq!(loaded.permission_mode, crate::PermissionMode::Bypass, "the last mode, Accept All included, comes back");
         assert_eq!(loaded.goal_max_steps, Some(12));
         assert!(loaded.setup_completed);
-        let _ = std::fs::remove_file(&temp);
     }
 
     /// The interface language is a written code in the config; a fresh one is
@@ -2785,7 +2792,7 @@ mod tests {
         let old_json = r#"{"active_provider":"OpenAI","providers":[{"name":"OpenAI","protocol":"openai","url":"https://api.openai.com/v1","model":"gpt-4o"}]}"#;
         let (cfg, rejected) = AppConfig::from_json_str(old_json);
         assert!(rejected.is_empty(), "{rejected:?}");
-        assert_eq!(cfg.orchestrator.escalation_error_threshold, 2);
+        assert_eq!(cfg.orchestrator.escalation_error_threshold, 4);
         assert!(!cfg.orchestrator.fallback_to_planner_on_executor_error);
         assert_eq!(cfg.orchestrator.goal_max_planner_handoffs, None);
         assert!(cfg.orchestrator.presets.is_empty());
@@ -2855,7 +2862,7 @@ mod tests {
         });
 
         let normalised = cfg.normalised();
-        assert_eq!(normalised.orchestrator.escalation_error_threshold, 2);
+        assert_eq!(normalised.orchestrator.escalation_error_threshold, 4);
         assert_eq!(normalised.active_orchestrator.as_deref(), Some("Smart + Fast"));
         let preset = normalised.active_orchestrator_preset().unwrap();
         assert_eq!(preset.default_mode, "inline");

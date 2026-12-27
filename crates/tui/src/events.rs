@@ -47,7 +47,7 @@ impl App {
             UiEvent::UsageLimits { provider, outcome } => {
                 if let Some(Overlay::Usage(view)) = self.overlay.as_mut() {
                     view.set_limits(provider, outcome);
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
             UiEvent::ImageCostFailed { model } => self.image_cost_failed(&model),
@@ -55,39 +55,44 @@ impl App {
                 self.image_costs.set(&model, flashagent_tui::image_cost::ImageCost { per_pixel, fixed });
                 self.image_costs.save();
                 self.image_cost_probe = None;
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             UiEvent::ToolTestResult(verdict) => {
                 match self.settings_view_mut() {
                     Some(s) => s.tool_test_status = Some(verdict),
                     None => self.notice(tr_fill("Tool test: {verdict}", &[("verdict", &verdict)])),
                 }
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             UiEvent::ProviderModelsLoaded { provider, models } => {
                 match self.overlay.as_mut() {
                     Some(Overlay::Orchestrator(view)) => {
                         view.set_provider_models(&provider, models);
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     }
                     Some(Overlay::Subagents(view)) => {
                         view.set_provider_models(&provider, models);
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     }
                     _ => {}
                 }
             }
-            UiEvent::ProviderReady { url, discovery } => self.provider_ready(cx, &url, discovery),
+            UiEvent::ProviderReady { url, discovery } => {
+                self.provider_ready(cx, &url, discovery);
+                self.renderer.mark_dirty();
+            }
             // From a server the client has since left (a provider switch after
             // startup's first look), or overtaken by a switch under way.
             UiEvent::ServerDiscovered(disc) if self.provider_switch.is_some() || disc.base_url != cx.source.0.base_url() => {}
             UiEvent::ServerDiscovered(disc) => {
                 self.server_silent = false;
-                self.on_server_discovered(cx, disc)
+                self.on_server_discovered(cx, disc);
+                self.renderer.mark_dirty();
             }
             UiEvent::Retry { generation } => {
                 if generation == self.retry_generation && self.retry_after_error && !self.running {
                     self.resume_failed_turn(cx);
+                    self.renderer.mark_dirty();
                 }
             }
             UiEvent::UserNotice { level, text } => {
@@ -98,43 +103,58 @@ impl App {
                     _ => "",
                 };
                 self.chat.push_system(&format!("  {heading}{text}"));
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
-            UiEvent::ServerSilent(url) => self.server_silent = self.provider_switch.is_none() && url == cx.source.0.base_url(),
-            UiEvent::CompactionDelta(delta) => self.chat.append_compaction_delta(&delta),
-            UiEvent::CompactionReset => self.chat.restart_compaction_card(),
-            UiEvent::Compacted { session, history, card } => self.on_compacted(cx, &session, history, card),
-            UiEvent::Loop { turn_id, event } => self.on_loop_event(cx, turn_id, &event),
-            UiEvent::Finished { turn_id, result } => return self.finish_turn(cx, turn_id, result).await,
+            UiEvent::ServerSilent(url) => {
+                self.server_silent = self.provider_switch.is_none() && url == cx.source.0.base_url();
+                self.renderer.mark_dirty();
+            }
+            UiEvent::CompactionDelta(delta) => {
+                self.chat.append_compaction_delta(&delta);
+                self.renderer.mark_dirty();
+            }
+            UiEvent::CompactionReset => {
+                self.chat.restart_compaction_card();
+                self.renderer.mark_dirty();
+            }
+            UiEvent::Compacted { session, epoch, history, card } => self.on_compacted(cx, &session, epoch, history, card),
+            UiEvent::Loop { turn_id, event } => {
+                self.on_loop_event(cx, turn_id, &event);
+                self.renderer.mark_dirty();
+            }
+            UiEvent::Finished { turn_id, result } => {
+                let flow = self.finish_turn(cx, turn_id, result).await;
+                self.renderer.mark_dirty();
+                return flow;
+            }
             UiEvent::Resize(cols, rows) => {
-                let term_resized = (cols, rows) != self.last_term_size;
-                self.last_term_size = (cols, rows);
-                if term_resized {
-                    if self.chat.has_user_message() {
-                        // The card is part of the transcript once the conversation
-                        // started: its buttons moved with the width, and the rows
-                        // recorded at the old one no longer match.
-                        self.refresh_welcome_state(cx.source, cx.mascot_mood);
-                    } else {
-                        self.animate_welcome(cx.source, cx.mascot_mood, Some(cols as usize), None);
-                    }
-                }
-                self.renderer.request_reprint();
+                self.handle_resize(cols, rows, cx.source, cx.mascot_mood);
             }
             UiEvent::Mouse(m) => self.on_mouse(cx, m).await,
             UiEvent::Paste(pasted) => {
                 self.postpone_recap();
                 self.on_paste(cx, &pasted);
+                self.renderer.mark_dirty();
             }
-            UiEvent::TaskEnded(notice) => self.on_task_ended(cx, notice),
-            UiEvent::SubagentEvent(event) => self.on_subagent_event(&event),
-            UiEvent::SubagentOutbound(out) => self.on_subagent_outbound(cx, out),
+            UiEvent::TaskEnded(notice) => {
+                self.on_task_ended(cx, notice);
+                self.renderer.mark_dirty();
+            }
+            UiEvent::SubagentEvent(event) => {
+                self.on_subagent_event(&event);
+                self.renderer.mark_dirty();
+            }
+            UiEvent::SubagentOutbound(out) => {
+                self.on_subagent_outbound(cx, out);
+                self.renderer.mark_dirty();
+            }
             UiEvent::Key(code, mods) => {
                 self.postpone_recap();
                 let flow = match self.handle_overlay_key(cx, code, mods).await {
                     Flow::Next => self.handle_key(cx, code, mods).await,
                     claimed => claimed,
                 };
+                self.renderer.mark_dirty();
                 if matches!(flow, Flow::Quit) && !self.quit_confirmed(cx) {
                     return Flow::Continue;
                 }
@@ -187,7 +207,7 @@ impl App {
                     ));
                 } else if self.background.as_ref().is_some_and(|b| b.text.starts_with(offline_notice())) {
                     self.background = None;
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
             _ => {}
@@ -205,7 +225,7 @@ impl App {
     pub(crate) fn on_channel_target(&mut self, target: ChannelTarget) {
         if let Some(sw) = self.channel_switch.as_mut() {
             sw.target = target;
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
     }
 
@@ -268,20 +288,36 @@ impl App {
                 }
             }
         }
+        self.renderer.mark_dirty();
+    }
+
+    /// Single source of truth for terminal resize handling so `last_term_size`
+    /// is never pre-updated before welcome state refreshes.
+    fn handle_resize(&mut self, cols: u16, rows: u16, source: &BackendSource, mascot_mood: MascotMood) {
+        let term_resized = (cols, rows) != self.last_term_size;
+        self.last_term_size = (cols, rows);
+        if term_resized {
+            if self.chat.has_user_message() {
+                // The card is part of the transcript once the conversation
+                // started: its buttons moved with the width, and the rows
+                // recorded at the old one no longer match.
+                self.refresh_welcome_state(source, mascot_mood);
+            } else {
+                self.animate_welcome(source, mascot_mood, Some(cols as usize), None);
+            }
+        }
         self.renderer.request_reprint();
     }
 
-    /// The idle clock: tips, the recap, expiring notices, a turn that would not
+    /// The idle clock: expiring notices, a turn that would not
     /// stop, and the welcome card while the conversation has not started.
     pub(crate) fn on_tick(&mut self, cx: &LoopCtx<'_>) {
         self.tick_n += 1;
-        self.tip_animator.tick();
         // A trackpad flick arrives as a burst; what is left of it is spent here so
         // it glides instead of stopping at the last event.
         if self.settle_wheel() {
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
-        self.start_recap_if_due(cx);
         // A question that timed out (a /goal one after 120 s) goes without a
         // key; its selection and half-written answer must not open the next.
         if cx.question_gate.pending().is_none() {
@@ -289,31 +325,26 @@ impl App {
         }
         if self.background.as_ref().is_some_and(BackgroundNotice::expired) {
             self.background = None;
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
         if self.running && self.cancel_requested.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(3)) {
             self.abort_stuck_turn(cx);
         }
-        let current_term_size = crossterm::terminal::size().unwrap_or((100, 24));
-        let term_resized = current_term_size != self.last_term_size;
-        if term_resized {
-            self.last_term_size = current_term_size;
+        // Periodic fallback poll (~1.3s) for terminals that do not deliver Resize events.
+        if self.tick_n.is_multiple_of(16) {
+            let (cols, rows) = crossterm::terminal::size().unwrap_or(self.last_term_size);
+            if (cols, rows) != self.last_term_size {
+                self.handle_resize(cols, rows, cx.source, cx.mascot_mood);
+            }
         }
         // Rebuilt only on ticks where the card actually looks different.
-        let reveal = welcome_reveal_progress(cx.started_at);
         let mood_changed = cx.mascot_mood != self.last_mascot_mood;
         self.last_mascot_mood = cx.mascot_mood;
         if !self.running
             && !self.chat.has_user_message()
-            && (term_resized
-                || mood_changed
-                || reveal.is_some()
-                || flashagent_tui::mascot_needs_repaint(self.tick_n))
+            && (mood_changed || flashagent_tui::mascot_needs_repaint(self.tick_n))
         {
-            self.animate_welcome(cx.source, cx.mascot_mood, Some(current_term_size.0 as usize), reveal);
-        }
-        if term_resized {
-            self.renderer.request_reprint();
+            self.animate_welcome(cx.source, cx.mascot_mood, Some(self.last_term_size.0 as usize), None);
         }
     }
 
@@ -324,6 +355,9 @@ impl App {
             handle.abort();
         }
         self.running = false;
+        self.active_usage_role = flashagent_core::UsageRole::Main;
+        self.active_usage_provider = None;
+        self.active_usage_model = None;
         self.restore_unsent_steering();
         self.turn_started = None;
         self.cancel_requested = None;
@@ -337,6 +371,7 @@ impl App {
         // resurrected behind the new one.
         self.turn_history = None;
         flashagent_core::mark_cut_short(&mut self.history, flashagent_core::CutShort::Abandoned);
+        self.bump_history_epoch();
         // A turn that will not wind down is a turn whose tools have already
         // changed files, and the note that tells the next one to check them is
         // the part that must not be lost with the process.
@@ -352,7 +387,7 @@ impl App {
         self.chat.on_event(&LoopEvent::Done(DoneReason::Cancelled));
         self.flash_turn_end(Some(DoneReason::Cancelled));
         self.custom_placeholder = Some(flashagent_tui::i18n::tr("Turn aborted; its partial output was not kept in the model context").to_string());
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Asks the server again what it runs, unless a turn or another look is
@@ -383,13 +418,14 @@ impl App {
         &mut self,
         cx: &LoopCtx<'_>,
         session: &str,
+        epoch: u64,
         history: Vec<ChatMessage>,
         card: Result<CompactionResult, String>,
     ) {
         // The compaction task outlives the screen it was started from: a result
-        // for a session that is no longer open is not this conversation's.
+        // for a session that is no longer open or whose history moved on is dropped.
         let window_after = card.as_ref().ok().map(|card| card.window_after).filter(|after| *after > 0);
-        if !self.apply_compaction_result(session, cx.session_id, history, card, cx.cwd_display) {
+        if !self.apply_compaction_result(session, cx.session_id, epoch, history, card, cx.cwd_display) {
             return;
         }
         update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
@@ -406,30 +442,38 @@ impl App {
         self.send_queued_after_compaction(cx);
     }
 
-    /// Applies a result made for the open session, and drops one made for
-    /// another. False when it was dropped.
+    /// Applies a result made for the open session and matching history epoch,
+    /// and drops stale ones. Never overwrites `self.history` on error/cancel
+    /// or after `history_epoch` advanced.
     pub(crate) fn apply_compaction_result(
         &mut self,
         produced_for: &str,
         open: &str,
+        epoch: u64,
         history: Vec<ChatMessage>,
         card: Result<CompactionResult, String>,
         cwd_display: &str,
     ) -> bool {
-        if produced_for != open {
+        if produced_for != open || epoch != self.history_epoch {
             return false;
         }
-        self.history = history;
         self.compacting = false;
         self.compaction_cancel = None;
         match card {
-            Ok(result) => self.record_compaction(result),
-            Err(reason) => self.chat.fail_compaction_card(&reason),
+            Ok(result) => {
+                self.history = history;
+                self.bump_history_epoch();
+                self.record_compaction(result);
+                // On disk now, not at the next turn or at the exit: a machine that
+                // loses power here used to lose the compaction with it, and the
+                // conversation came back as it was before the summary.
+                self.autosave(open, cwd_display);
+            }
+            Err(reason) => {
+                self.chat.fail_compaction_card(&reason);
+                self.renderer.mark_dirty();
+            }
         }
-        // On disk now, not at the next turn or at the exit: a machine that
-        // loses power here used to lose the compaction with it, and the
-        // conversation came back as it was before the summary.
-        self.autosave(open, cwd_display);
         true
     }
 
@@ -448,12 +492,13 @@ impl App {
         // Mid-turn the core publishes the shortened handle before its event.
         if let Some(history) = &self.turn_history {
             self.history = history.snapshot();
+            self.bump_history_epoch();
         }
         self.chat.finish_compaction_card(&result);
         self.archive.extend(result.archive);
         self.chat.forget_counted_context();
         self.context_usage.invalidate_server();
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// The model a discovery answers for. A cloud listing names no active model
@@ -480,7 +525,7 @@ impl App {
                 self.save_config();
             }
             self.refresh_welcome_state(cx.source, cx.mascot_mood);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
         // Kept rather than swapped for a model that would be billed instead,
         // so the user hears about it before the first request fails.
@@ -490,7 +535,7 @@ impl App {
                 &[("name", &self.config.active_profile().name), ("model", &self.current_model)],
             ));
             self.suggested_prompt = None;
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
         // A cloud listing names no active model, but it does name the one in use.
         let resolved = Self::resolve_discovered_model(&disc, &self.current_model);
@@ -549,7 +594,7 @@ impl App {
                     self.custom_placeholder = Some(msg);
                     self.suggested_prompt = None;
                 }
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
         }
         self.warm_prompt_cache(cx.source, cx.perm);
@@ -580,10 +625,10 @@ impl App {
             if self.input.is_empty() && self.active_turn_handle.is_none() {
                 self.suggested_prompt = suggestion;
             }
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         } else if turn_id < current_turn {
             self.chat.attach_turn_recap(turn_id, &formatted);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
     }
 
@@ -597,7 +642,7 @@ impl App {
                 Err(why) => flashagent_tui::memory_view::SummaryState::Failed(why),
             };
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     fn on_loop_event(&mut self, cx: &LoopCtx<'_>, turn_id: u64, e: &LoopEvent) {
@@ -638,12 +683,19 @@ impl App {
                 format!("{role_title} \u{b7} {} ({eff})", flashagent_tui::prettify_model_id(model))
             };
             self.chat.push_model_notice(&label);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
         if self.chat.take_needs_reprint() {
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
-        update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
+        // Avoid O(T^2) full BPE recount on every streaming delta; `track_turn`
+        // bumps streaming tokens incrementally and non-delta boundaries reconcile.
+        if !matches!(
+            e,
+            LoopEvent::TurnDelta(_) | LoopEvent::ReasoningDelta(_) | LoopEvent::ToolPreparing { .. }
+        ) {
+            update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
+        }
     }
 
     /// The live phase, the token rate and what the turn did, for the status
@@ -651,12 +703,14 @@ impl App {
     fn track_turn(&mut self, e: &LoopEvent) {
         match e {
             LoopEvent::TurnDelta(text) => {
-                self.token_tracker.on_delta(text);
+                let added = self.token_tracker.on_delta(text);
+                self.context_usage.assistant_tokens = self.context_usage.assistant_tokens.saturating_add(added);
                 self.turn_outcome.answer_chars += text.chars().count();
                 self.turn_phase = TurnPhase::Writing;
             }
             LoopEvent::ReasoningDelta(text) => {
-                self.token_tracker.on_delta(text);
+                let added = self.token_tracker.on_delta(text);
+                self.context_usage.reasoning_tokens = self.context_usage.reasoning_tokens.saturating_add(added);
                 self.turn_outcome.reasoning_chars += text.chars().count();
                 self.turn_phase = TurnPhase::Thinking;
             }
@@ -715,7 +769,7 @@ impl App {
                                     format_plan(&self.plan)
                                 };
                                 self.chat.update_or_push_turn_system("plan:", &block);
-                                self.renderer.request_reprint();
+                                self.renderer.mark_dirty();
                             }
                         }
                     }
@@ -779,7 +833,7 @@ impl App {
             // the record of what the model now remembers.
             LoopEvent::CompactionStarted => {
                 self.chat.start_compaction_card();
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             // A kept summary can save zero after its retained prompt and wrapper
             // are counted. The report distinguishes that success from a failure.
@@ -794,11 +848,11 @@ impl App {
                     None if *saved == 0 => self.chat.fail_compaction_card(flashagent_tui::i18n::tr("the conversation is unchanged and the window is still full")),
                     None => self.chat.fail_compaction_card(flashagent_tui::i18n::tr("the summary was not kept")),
                 }
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             LoopEvent::SteeringInjected(directive) if self.task_inbox.injected(directive) => {
                 self.flush_task_lines();
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             LoopEvent::SteeringInjected(directive) => {
                 if let Some(pos) = self.pending_steers.iter().position(|(text, _)| text == directive) {
@@ -806,7 +860,7 @@ impl App {
                 } else if !self.pending_steers.is_empty() {
                     self.pending_steers.remove(0);
                 }
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             _ => {}
         }
@@ -828,15 +882,15 @@ impl App {
                 format_plan(ledger.plan())
             };
             self.chat.update_or_push_turn_system("plan:", &block);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
         if let LoopEvent::StepStarted { step, .. } = e {
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             let completed = step.saturating_sub(1);
             if completed > 0 && completed % MILESTONE_COMMIT_INTERVAL == 0 {
                 if let Some(note) = commit_goal_milestone(ledger, cwd, completed) {
                     self.chat.push_system(&note);
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
         }
@@ -855,7 +909,7 @@ impl App {
             WelcomeButton::Effort => self.open_effort_menu(cx.source),
             WelcomeButton::Palette => self.open_palette(),
             WelcomeButton::Context => {
-                self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone())));
+                self.open_context_modal(cx);
             }
             WelcomeButton::Verbose => self.cycle_verbose(),
             WelcomeButton::PasteImage => self.paste_clipboard(cx),
@@ -871,7 +925,7 @@ impl App {
             WelcomeButton::Goal => self.type_command("/goal "),
             WelcomeButton::Help => self.type_command("/help"),
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Tab on an empty prompt opens Settings; the mascot and the Tab button
@@ -893,7 +947,7 @@ impl App {
             self.last_expanded = false;
             self.all_expanded = false;
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Adds a picture unless the message already holds eight or this exact one.
@@ -943,7 +997,7 @@ impl App {
                 self.autocomplete_idx = 0;
             }
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Puts a command in the composer, ready to be finished and sent.
@@ -962,10 +1016,14 @@ impl App {
         // scrollbar, and kept the wheel dead for the rest of the session.
         if m.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
             if matches!(m.kind, MouseEventKind::Up(crossterm::event::MouseButton::Left)) {
+                let had_selection = self.selection_anchor.is_some();
                 self.selection_anchor = None;
                 self.selection_head = None;
+                if had_selection {
+                    self.renderer.mark_dirty();
+                }
                 self.renderer.scrollbar_drag = None;
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             return;
         }
@@ -983,7 +1041,7 @@ impl App {
                 let want = self.hover_target(&m);
                 if want != self.hovered || self.renderer.scrollbar_visible() != scrollbar_was {
                     self.hovered = want;
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
             MouseEventKind::ScrollUp => self.wheel_at(cx, -1),
@@ -995,18 +1053,19 @@ impl App {
             // highlight crawl behind the hand.
             MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
                 if self.renderer.scrollbar_follow(m.row) {
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                     return;
                 }
                 self.selection_head = Some((m.row, m.column));
                 if self.selection_anchor.is_some() {
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                 self.press_at(cx, m).await;
             }
             MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                let was_dragging_scrollbar = self.renderer.scrollbar_drag.is_some();
                 self.renderer.scrollbar_drag = None;
                 // The drag decided what to copy; the release is when it is
                 // decided. A TUI has no Ctrl+C for text the terminal itself
@@ -1018,11 +1077,15 @@ impl App {
                             self.background =
                                 Some(BackgroundNotice::fading(flashagent_tui::i18n::tr_fill("Copied {n} characters", &[("n", &picked.chars().count().to_string())]), 4));
                         }
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     }
                 }
+                let had_selection = self.selection_anchor.is_some();
                 self.selection_anchor = None;
                 self.selection_head = None;
+                if had_selection || was_dragging_scrollbar {
+                    self.renderer.mark_dirty();
+                }
             }
             _ => {}
         }
@@ -1096,7 +1159,7 @@ impl App {
         }
         if self.overlay.is_some() {
             if self.overlay.as_mut().is_some_and(|o| o.wheel(dir)) {
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             return;
         }
@@ -1109,7 +1172,7 @@ impl App {
         // The scrollbar's column is the transcript's own widget; a press
         // there never selects text or folds a row.
         if self.renderer.scrollbar_press(m.row, m.column) {
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         // A card owns the floor of the frame: the open overlay answers its
@@ -1121,7 +1184,7 @@ impl App {
             if self.renderer.scroll_marker_press(m.row) {
                 self.zone_flash = Some((m.row, 0, self.last_term_size.0 as usize, flashagent_tui::anim::now_ms()));
                 self.renderer.scroll_offset = 0;
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
                 return;
             }
             if let Some(line) = self.renderer.card_line(m.row) {
@@ -1129,6 +1192,7 @@ impl App {
                     // The card's own ✕ closes what Esc closes.
                     if self.renderer.overlay_close_hit(m.row, m.column) {
                         self.handle_overlay_key(cx, KeyCode::Esc, KeyModifiers::NONE).await;
+                        self.renderer.mark_dirty();
                         return;
                     }
                     // The row answers for a moment even where nothing else
@@ -1136,10 +1200,10 @@ impl App {
                     // otherwise read as lost.
                     self.click_flash = Some((line, flashagent_tui::anim::now_ms()));
                     self.overlay_click(cx, line, m.column as usize).await;
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 } else if let Some(hit) = self.renderer.card_hit(line, m.column as usize) {
                     self.card_click(cx, hit);
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
             // The card's paper is not transcript: a press on it, or on the
@@ -1156,15 +1220,14 @@ impl App {
         if self.renderer.mode_press(m.row, m.column) {
             self.zone_flash = self.renderer.mode_zone().map(|(row, from, to)| (row, from, to, flashagent_tui::anim::now_ms()));
             self.cycle_permission_mode(cx);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         // The context gauge at the end of the status line is a widget of its
         // own the same way: a press there opens what F1 opens.
         if self.renderer.gauge_press(m.row, m.column) {
             self.zone_flash = self.renderer.gauge_zone().map(|(row, from, to)| (row, from, to, flashagent_tui::anim::now_ms()));
-            self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone())));
-            self.renderer.request_reprint();
+            self.open_context_modal(cx);
             return;
         }
         // The provider's name opens what /provider opens; the model's name
@@ -1177,7 +1240,7 @@ impl App {
             } else {
                 self.open_overlay(Overlay::Provider(flashagent_tui::providers::provider_menu(&self.config)));
             }
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         if self.renderer.status_model_press(m.row, m.column) {
@@ -1187,14 +1250,14 @@ impl App {
             } else {
                 self.open_model_menu(cx.source);
             }
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         // The "more lines below" marker returns to the bottom, as End does.
         if self.renderer.scroll_marker_press(m.row) {
             self.zone_flash = Some((m.row, 0, self.last_term_size.0 as usize, flashagent_tui::anim::now_ms()));
             self.renderer.scroll_offset = 0;
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         // A press anywhere on the plan box sends it away; the next plan call
@@ -1204,7 +1267,7 @@ impl App {
             let row = m.row as usize;
             if row >= rows_from && row < rows_to && (from..to).contains(&(m.column as usize)) {
                 self.plan_hidden = true;
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
                 return;
             }
         }
@@ -1232,8 +1295,12 @@ impl App {
         }
         if let Some(row) = self.renderer.chat_row_at(m.row) {
             if let Some(zone) = self.chat.tool_action_zone_at(row, m.column as usize) {
+                let had_selection = self.selection_anchor.is_some();
                 self.selection_anchor = None;
                 self.selection_head = None;
+                if had_selection {
+                    self.renderer.mark_dirty();
+                }
                 self.zone_flash = Some((m.row, zone.from, zone.to, flashagent_tui::anim::now_ms()));
                 let before = self.count_chat_rows();
                 match zone.action {
@@ -1247,7 +1314,7 @@ impl App {
                     }
                 }
                 self.settle_block(before);
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
                 return;
             }
         }
@@ -1261,7 +1328,7 @@ impl App {
                             if let Some(item) = popup.items.get(at) {
                                 self.input.set(format!("{} ", item.trigger));
                                 self.autocomplete_idx = 0;
-                                self.renderer.request_reprint();
+                                self.renderer.mark_dirty();
                                 return;
                             }
                         }
@@ -1341,13 +1408,14 @@ impl App {
     fn settle_block(&mut self, before: usize) {
         let after = self.count_chat_rows();
         self.renderer.anchor_block(after as isize - before as isize);
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// A wheel notch moves one line, not three. `dir` is negative for up.
     fn wheel(&mut self, dir: i32) {
         self.wheel_momentum = (self.wheel_momentum + dir).clamp(-24, 24);
         self.renderer.scroll_by(dir);
+        self.renderer.mark_dirty();
     }
 
     /// Spends what is left of a wheel throw and lets it decay, so a trackpad
@@ -1421,7 +1489,7 @@ impl App {
             self.history_index = None;
             self.autocomplete_idx = 0;
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 }
 
@@ -1470,9 +1538,11 @@ mod tests {
         app.history = vec![ChatMessage::user("the open conversation")];
         app.chat.push_user("the open conversation");
         app.compacting = true;
+        let epoch = app.history_epoch;
         let applied = app.apply_compaction_result(
             "another-session",
             "the-open-one",
+            epoch,
             vec![ChatMessage::user("the stale result")],
             Err("stale failure".into()),
             "~/work",
@@ -1481,19 +1551,66 @@ mod tests {
         assert_eq!(app.history[0].content, "the open conversation", "the conversation on screen was replaced");
         assert!(app.compacting, "the open session's card was closed by someone else's result");
 
-        // The same result, for the session it was made for, lands.
+        // A result whose history_epoch is stale is also dropped without touching history.
+        app.bump_history_epoch();
+        let stale_epoch_applied = app.apply_compaction_result(
+            "the-open-one",
+            "the-open-one",
+            epoch,
+            vec![ChatMessage::user("stale epoch result")],
+            Ok(CompactionResult {
+                saved: 100,
+                window_before: 1000,
+                window_after: 900,
+                summary: "stale".into(),
+                input_tokens: 100,
+                output_tokens: 50,
+                archive: Vec::new(),
+            }),
+            "~/work",
+        );
+        assert!(!stale_epoch_applied, "a stale epoch result was applied");
+        assert_eq!(app.history[0].content, "the open conversation");
+
+        // An error result for the open session and current epoch fails the card
+        // WITHOUT overwriting `app.history`.
         app.chat.start_compaction_card();
+        let current_epoch = app.history_epoch;
         let applied = app.apply_compaction_result(
             "the-open-one",
             "the-open-one",
-            vec![ChatMessage::user("the new conversation")],
+            current_epoch,
+            vec![ChatMessage::user("should not overwrite on error")],
             Err("stream stalled after 300s".into()),
             "~/work",
         );
         assert!(applied);
-        assert_eq!(app.history[0].content, "the new conversation");
+        assert_eq!(app.history[0].content, "the open conversation", "error must not overwrite history");
         assert!(!app.compacting);
         assert!(app.chat.render(120).iter().any(|(_, row)| row.contains("stream stalled after 300s")));
+
+        // An Ok result for the open session and matching epoch DOES update history.
+        app.chat.start_compaction_card();
+        app.compacting = true;
+        let ok_applied = app.apply_compaction_result(
+            "the-open-one",
+            "the-open-one",
+            app.history_epoch,
+            vec![ChatMessage::user("compacted conversation")],
+            Ok(CompactionResult {
+                saved: 200,
+                window_before: 1000,
+                window_after: 800,
+                summary: "short summary".into(),
+                input_tokens: 100,
+                output_tokens: 50,
+                archive: Vec::new(),
+            }),
+            "~/work",
+        );
+        assert!(ok_applied);
+        assert_eq!(app.history[0].content, "compacted conversation");
+        assert!(!app.compacting);
     }
 
     #[test]

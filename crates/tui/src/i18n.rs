@@ -8,7 +8,9 @@
 //! A phrase the table does not hold shows in English -- a gap, not a bug, and
 //! the table can be filled line by line.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 /// The language the interface speaks. English is what a fresh config gets and
 /// what an unknown code falls back to.
@@ -75,14 +77,25 @@ pub fn tr(input: &str) -> &str {
     translate(current(), input)
 }
 
+static RU_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+
+fn ru_map() -> &'static HashMap<&'static str, &'static str> {
+    RU_MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(RU.len());
+        for &(en, ru) in RU {
+            map.entry(en).or_insert(ru);
+        }
+        map
+    })
+}
+
 /// `tr` with the language in hand, so tests read the table without moving the
 /// global.
 pub fn translate(lang: Lang, input: &str) -> &str {
-    let table = match lang {
-        Lang::English => return input,
-        Lang::Russian => RU,
-    };
-    table.iter().find(|(en, _)| *en == input).map_or(input, |(_, ru)| *ru)
+    match lang {
+        Lang::English => input,
+        Lang::Russian => ru_map().get(input).copied().unwrap_or(input),
+    }
 }
 
 /// A phrase with holes in it: the table holds the English with `{x}` and the
@@ -119,6 +132,7 @@ static RU: &[(&str, &str)] = &[
     ("Proposed change", "Предложенное изменение"),
     ("Requested change · original diff not retained", "Запрошенное изменение · исходный diff не сохранён"),
     ("No result retained", "Результат не сохранён"),
+    ("… [{omitted} bytes truncated]", "… [{omitted} байт обрезано]"),
     ("declined", "отклонено"),
     ("Copied tool output", "Вывод инструмента скопирован"),
     ("Clipboard copy failed", "Не удалось скопировать в буфер"),
@@ -1633,6 +1647,7 @@ static RU: &[(&str, &str)] = &[
     ("Reviews code and reports issues", "Проверяет код и находит проблемы"),
     ("Designs step-by-step plans", "Строит пошаговые планы"),
     ("Writes code and runs tests", "Пишет код и запускает тесты"),
+    ("General-purpose agent with your tools", "Универсальный агент с вашими инструментами"),
     ("Timeout (secs)", "Таймаут (сек)"),
     ("all workspace tools", "все инструменты проекта"),
     ("built-in · custom", "встроенная · изменена"),
@@ -1642,6 +1657,25 @@ static RU: &[(&str, &str)] = &[
     ("inherit", "наследовать"),
     ("none", "нет"),
     ("short summary", "краткое описание"),
+    ("Open interactive settings", "Открыть настройки"),
+    ("Regenerate the last assistant response from scratch", "Ответить агенту заново, с нуля"),
+    ("/retry continues from the failed step", "/retry продолжит с места, где произошёл сбой"),
+    ("The provider's message says what to change; /retry tries again once it is done.", "Что поменять, сказано в сообщении провайдера; после этого /retry."),
+    ("Wait a moment and run /retry, or switch provider with /provider.", "Подождите и запустите /retry или смените провайдера через /provider."),
+    ("Wait and run /retry, or switch to a local provider with /provider.", "Подождите и запустите /retry или перейдите на локальный сервер через /provider."),
+    ("The server dropped the connection. Often it ran out of memory. Its log will say. /retry tries again.", "Сервер оборвал соединение — часто ему не хватило памяти. Об этом скажет его лог. /retry повторяет."),
+    ("The provider ended the answer with the error below. /retry tries again.", "Провайдер закончил ответ ошибкой ниже. /retry повторяет."),
+    ("Its own log will say why; /retry tries again.", "Свой лог сервера скажет почему; /retry — повторить."),
+    ("{used} / {cap} ({pct}%) · {free} free", "{used} / {cap} ({pct}%) · свободно {free}"),
+    ("Usage: /rules [remove <number|name> | clear]", "Использование: /rules [remove <номер|имя> | clear]"),
+    ("Rule files", "Файлы правил"),
+    ("No rule files loaded", "Файлы правил не загружены"),
+    ("/rules remove <n> · /rules clear", "/rules remove <n> · /rules clear"),
+    ("Usage: /tools [enable|disable <name>]", "Использование: /tools [enable|disable <имя>]"),
+    ("Unknown tool '{name}' · /tools lists them", "Неизвестный инструмент «{name}» · /tools покажет список"),
+    ("Tool enabled: {name}", "Инструмент включён: {name}"),
+    ("Tool disabled: {name}", "Инструмент выключен: {name}"),
+    ("/tools disable <name> · /tools enable <name>", "/tools disable <имя> · /tools enable <имя>"),
 ];
 
 #[cfg(test)]

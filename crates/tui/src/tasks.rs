@@ -158,7 +158,7 @@ impl App {
         }
         self.refresh_tasks_overlay(cx);
         self.deliver_task_notices(cx);
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     pub(crate) fn flush_task_lines(&mut self) {
@@ -208,6 +208,7 @@ impl App {
         self.custom_placeholder = None;
         self.suggested_prompt = None;
         self.history.push(ChatMessage::user(message));
+        self.bump_history_epoch();
         self.renderer.scroll_to_bottom();
         // This turn is the app carrying a notice to the model, not a prompt the
         // user sent, and it is the same turn continuing: the children that made
@@ -252,7 +253,7 @@ impl App {
         // agents wrote two thousand of them is simply wrong.
         let spent: usize = self.agents.rows().iter().map(|r| r.usage.completion_tokens as usize).sum();
         self.token_tracker.on_subagent_usage(spent);
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// `/agents` and a click on a pinned row: the child's own chat, with its
@@ -265,7 +266,7 @@ impl App {
             view.refresh(&self.agents, width);
         }
         self.overlay = Some(Overlay::Agents(view));
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// The selected transcript follows the live events while the panel is open.
@@ -273,7 +274,7 @@ impl App {
         if let Some(Overlay::Agents(view)) = &mut self.overlay {
             let width = self.last_term_size.0 as usize;
             view.refresh(&self.agents, width);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
     }
 
@@ -317,14 +318,14 @@ impl App {
         }
 
         let Some(notice) = notice else {
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         };
         self.task_inbox.push(notice);
         self.refresh_agents_view();
         self.say(BackgroundNotice::fading(format!("Subagent {said} \u{b7} the agent will be told"), 6));
         self.deliver_task_notices(cx);
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// One of the three things the rest of the task can say. They arrive on one
@@ -334,7 +335,6 @@ impl App {
         match out {
             flashagent_core::SubagentOutbound::Finished(finished) => self.on_subagent_finished(cx, finished),
             flashagent_core::SubagentOutbound::Message(message) => self.on_agent_message(cx, message),
-            flashagent_core::SubagentOutbound::Review(review) => self.on_agent_review(cx, review),
         }
     }
 
@@ -369,46 +369,7 @@ impl App {
         self.background =
             Some(BackgroundNotice::fading(tr_fill("{from} \u{b7} message to {to}", &[("from", &message.from), ("to", &to)]), 6));
         self.deliver_task_notices(cx);
-        self.renderer.request_reprint();
-    }
-
-    /// The parent has checked a report and said so. This is the step that makes
-    /// a report usable: it is recorded, shown, and the model is told what was
-    /// verified rather than what was claimed.
-    pub(crate) fn on_agent_review(&mut self, cx: &LoopCtx<'_>, review: flashagent_core::SubagentReview) {
-        let role = self
-            .agents
-            .rows()
-            .into_iter()
-            .find(|r| r.id == review.agent)
-            .map(|r| r.role)
-            .unwrap_or_else(|| review.agent.clone());
-        self.agents.record_review(&review.agent, review.verdict, &review.note);
-        self.refresh_agents_view();
-        self.renderer.request_reprint();
-        let said = format!("{role} {} \u{b7} {}", review.agent, review.verdict.describe());
-        // A report and its review belong to the transcript, not only to a row in
-        // `/agents`: `notice_lines` reads a background task's message and says
-        // nothing about a sentence, so this line was never shown.
-        if self.running {
-            // Written now it would split the answer being streamed; it goes in
-            // with the lines a background task leaves behind.
-            self.task_lines.push(said);
-        } else {
-            self.chat.push_system(&said);
-        }
-        let notice = format!(
-            "[Review of subagent {} ({role}): {}, {}.]\n[This is an automatic notice from \
-             review_agent, not a message from the user. It is the check the parent did before \
-             acting: act on what it verified, and say so plainly if it refuted or only partly \
-             holds.]",
-            review.agent,
-            review.verdict.describe(),
-            review.note
-        );
-        self.task_inbox.push(notice);
-        self.deliver_task_notices(cx);
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Ctrl+B.
@@ -418,7 +379,7 @@ impl App {
         } else {
             BackgroundNotice::fading(flashagent_tui::i18n::tr("Ctrl+B moves a running shell command to the background; none is running"), 4)
         });
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     pub(crate) fn open_tasks(&mut self, cx: &LoopCtx<'_>) {
@@ -447,6 +408,7 @@ impl App {
             let shells = cx.tools_arc.shells();
             let output = modal.detail.as_ref().and_then(|(id, _)| shells.output(*id));
             modal.refresh(shells.tasks(), output);
+            self.renderer.mark_dirty();
         }
     }
 
@@ -482,7 +444,7 @@ impl App {
             )
             .warning(),
         );
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
         false
     }
 }

@@ -105,6 +105,12 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 pub fn usage_history_path() -> Option<PathBuf> {
+    if crate::paths::is_test_runner() {
+        return Some(std::env::temp_dir().join(format!(
+            "flashagent_test_usage_{}.json",
+            std::process::id()
+        )));
+    }
     std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .ok()

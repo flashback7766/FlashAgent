@@ -224,7 +224,7 @@ impl App {
         self.remember_notice(&text, false);
         self.custom_placeholder = Some(text);
         self.suggested_prompt = None;
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// The line under the composer, and a copy of it in the history: a notice

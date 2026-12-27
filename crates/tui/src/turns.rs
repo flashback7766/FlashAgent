@@ -43,6 +43,7 @@ impl App {
     /// except on the first turn: that call also names the session, and the
     /// picker shows the conversation under that name from the start. The name
     /// is taken from the opening exchange even if this call runs much later.
+    #[allow(dead_code)]
     pub(crate) fn schedule_recap(&mut self) {
         self.cancel_recap();
         let first_turn = self.history.iter().filter(|m| flashagent_core::is_prompt(m)).count() <= 1;
@@ -57,6 +58,7 @@ impl App {
     }
 
     /// What the app knows about work in flight, gathered for [`recap_blocked_by`].
+    #[allow(dead_code)]
     pub(crate) fn recap_blocked_by(&self, cx: &LoopCtx<'_>) -> Option<&'static str> {
         recap_blocked_by(RecapBusy {
             model_answering: self.running || self.active_turn_handle.is_some(),
@@ -69,6 +71,7 @@ impl App {
     }
 
     /// Once due, with no turn running and nothing else in flight.
+    #[allow(dead_code)]
     pub(crate) fn start_recap_if_due(&mut self, cx: &LoopCtx<'_>) {
         if self.recap_due.is_none_or(|due| std::time::Instant::now() < due) {
             return;
@@ -116,7 +119,7 @@ impl App {
             self.active_steer_tx = None;
             self.notice(tr("Interrupting…"));
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Keeps a compacted summary at the end of the system prompt.
@@ -440,9 +443,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         self.retry_generation = self.retry_generation.wrapping_add(1);
         self.reconnecting = None;
         self.retry_after_error = false;
-        self.history.push(flashagent_llm::ChatMessage::user(
-            "[The previous attempt stopped here because of a connection error. Continue from this point. Do not repeat a tool call whose result is already above; use that result. If the last step failed, correct it and continue. Do not start over.]"
-        ));
+        flashagent_core::prepare_resume_after_error(&mut self.history);
         self.chat.push_system(tr("Continuing from the failed step"));
         self.flush_switch_notice(cx.source);
         self.renderer.scroll_to_bottom();
@@ -465,6 +466,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         self.history.push(flashagent_llm::ChatMessage::user(
             "[Continue the task from where you stopped. Do not repeat tool calls whose results are already above; build on them and complete the remaining work.]"
         ));
+        self.bump_history_epoch();
         self.chat.push_system(tr("Continuing from where the turn stopped"));
         self.flush_switch_notice(cx.source);
         self.renderer.scroll_to_bottom();
@@ -497,6 +499,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         self.effort_memory.save();
         cx.source.set_effort_bias(steps);
         self.history.truncate(user_idx + 1);
+        self.bump_history_epoch();
         // Same message, same turn, so rewind reaches before the first attempt, even
         // after --resume.
         if let Some(store) = cx.perm.state().snapshots() {
@@ -596,12 +599,6 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         self.active_turn_handle = None;
         self.active_steer_tx = None;
         self.inflight_tool_args.clear();
-        // What the models were measured to be goes onto the disk at the end of
-        // the turn: a model that was measured in this turn is not measured
-        // again in the next one.
-        if let Some(path) = flashagent_llm::measurements_path() {
-            flashagent_llm::save_measurements(&path);
-        }
         // The lifetime counter takes the same point in the turn.
         self.flush_usage_history();
         // A turn can end while its mid-turn compaction is still writing (Esc,
@@ -661,6 +658,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         match res {
             Ok((h, reason)) => {
                 self.history = h;
+                self.bump_history_epoch();
                 self.turn_history = None;
                 self.retry_after_error = false;
                 self.auto_retry_attempt = 0;
@@ -672,14 +670,14 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                 // The turn just read all of it. A later change (interrupted turn closed,
                 // compaction) makes a new prefix, which is warmed.
                 self.note_prompt_cached(cx.source, cx.perm);
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
 
                 if reason == DoneReason::Cancelled {
                     flashagent_core::mark_cut_short(&mut self.history, flashagent_core::CutShort::ByUser);
                     self.suggested_prompt = None;
                     let interrupt_msg = flashagent_tui::i18n::tr("Request interrupted by user");
                     self.custom_placeholder = Some(interrupt_msg.to_string());
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 } else {
                     // Only when the next turn would not fit or the threshold is passed, and there
                     // is something worth summarising.
@@ -706,19 +704,21 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                         self.compact_command_with_growth(cx, "", false);
                     }
 
+                    // Derive a clean zero-LLM session title from the first user prompt
+                    // rather than firing an unrequested background LLM recap call.
+                    if self.session_title.is_none() {
+                        self.session_title = derive_session_title(&self.history);
+                    }
                     self.autosave(cx.session_id, cx.cwd_display);
 
-                    // Recap and suggestions come only from the background model call, never
-                    // from fallback strings.
                     self.suggested_prompt = None;
-                    self.renderer.request_reprint();
-
-                    self.schedule_recap();
+                    self.renderer.mark_dirty();
                 }
             }
             Err((e, h)) => {
                 // Keep the steps that already ran and changed files.
                 self.history = h;
+                self.bump_history_epoch();
                 self.turn_history = None;
                 self.retry_after_error = true;
                 self.apply_personality();
@@ -751,7 +751,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                         tokio::time::sleep(delay).await;
                         let _ = tx.send(UiEvent::Retry { generation });
                     });
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                     self.run_queued_commands(cx).await;
                     self.deliver_task_notices(cx);
                     return Flow::Next;

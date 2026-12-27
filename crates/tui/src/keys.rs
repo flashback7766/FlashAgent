@@ -20,12 +20,6 @@ impl App {
         if let Err(e) = self.config.save() {
             self.notice(flashagent_tui::i18n::tr_fill("Settings not saved: {e}", &[("e", &e.to_string())]));
         }
-        // What the models were measured to be goes with it: a model that was
-        // measured today is not measured again tomorrow, and the first
-        // request of the next session is counted with what was learned here.
-        if let Some(path) = flashagent_llm::measurements_path() {
-            flashagent_llm::save_measurements(&path);
-        }
     }
 
     /// Keeps the chosen effort across a restart. Without this the level lived
@@ -71,7 +65,7 @@ impl App {
             cx.update_busy.load(Ordering::SeqCst),
             self.pending_update.is_some(),
         );
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
         let checking = |channel: flashagent_core::config::UpdateChannel| {
             BackgroundNotice::fading(format!("{UPDATE_LINE_PREFIX}\u{b7} {}", flashagent_tui::i18n::tr_fill("checking the {channel} channel\u{2026}", &[("channel", channel.label())])), 30)
         };
@@ -196,7 +190,7 @@ impl App {
             }
             _ => {}
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Keys the overlays did not claim.
@@ -233,7 +227,7 @@ impl App {
             KeyCode::Esc => {
                 if let Some(cancel) = &self.compaction_cancel {
                     cancel.store(true, Ordering::Relaxed);
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                     return Some(Flow::Next);
                 }
                 // A steering draft goes first: a turn stopped to clear two words is lost work.
@@ -246,26 +240,26 @@ impl App {
                     if self.latest_suggestion.is_some() {
                         self.suggested_prompt = self.latest_suggestion.clone();
                     }
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 } else if !self.attachments.is_empty() {
                     self.attachments.clear();
                     self.say(BackgroundNotice::fading(tr("Attachments cleared").to_string(), 4));
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 } else if self.renderer.plan_zone.is_some() && !self.plan_hidden {
                     // The plan box is the next thing on the way out: a press
                     // sends it away until the plan changes again.
                     self.plan_hidden = true;
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 } else {
                     // Esc closes and cancels, and never quits: it is pressed twice to close a
                     // menu and then a card as often as to leave. Ctrl+D and Ctrl+C Ctrl+C quit.
                     self.suggested_prompt = None;
                     self.latest_suggestion = None;
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
             KeyCode::F(1) => {
-                self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone())));
+                self.open_context_modal(cx);
             }
             KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Char('\u{043a}') | KeyCode::Char('\u{041a}')
                 if mods.contains(KeyModifiers::CONTROL) =>
@@ -273,14 +267,14 @@ impl App {
                 // It did nothing and said nothing while an answer was written.
                 if self.running {
                     self.say(BackgroundNotice::fading(tr("Ctrl+R regenerates once the answer is done · Esc stops it now").to_string(), 4));
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 } else if cx.question_gate.pending().is_none()
                     && self.overlay.is_none()
                     && !self.regenerate(cx)
                 {
                     let now = std::time::Instant::now();
                     self.copy_toast = Some((tr("No previous turn to regenerate").to_string(), now));
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
             }
 
@@ -297,7 +291,7 @@ impl App {
                 if self.all_expanded {
                     self.last_expanded = false;
                 }
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
 
             // Ctrl+O: the last thinking block.
@@ -308,7 +302,7 @@ impl App {
                 if self.last_expanded {
                     self.all_expanded = false;
                 }
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
 
             // Ctrl+G: the prompt goes aside and comes back. A prompt written
@@ -383,21 +377,21 @@ impl App {
                     if !self.input.is_empty() {
                         flashagent_tui::clipboard::set_clipboard_text(&self.input);
                         self.copy_toast = Some((tr("Copied input to clipboard").to_string(), now));
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     } else if let Some(text) = self.chat.last_assistant_text() {
                         if is_double_tap {
                             return Some(Flow::Quit);
                         }
                         flashagent_tui::clipboard::set_clipboard_text(&text);
                         self.copy_toast = Some((tr("Copied assistant response (press Ctrl+C again to exit)").to_string(), now));
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     } else if is_double_tap {
                         return Some(Flow::Quit);
                     } else {
                         // Twice, as /help says: once quit a new session at a stray press.
                         self.copy_toast =
                             Some((flashagent_tui::i18n::tr("Press Ctrl+C again to exit").to_string(), now));
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     }
                 }
             }
@@ -418,7 +412,7 @@ impl App {
                         5,
                     ));
                 }
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
 
             KeyCode::Char('d') | KeyCode::Char('D')
@@ -445,7 +439,7 @@ impl App {
             ));
         }
         self.suggested_prompt = None;
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     fn handle_navigation_key(&mut self, cx: &mut LoopCtx<'_>, code: KeyCode, mods: KeyModifiers) -> Option<Flow> {
@@ -478,7 +472,7 @@ impl App {
                     if let Some(sug) = self.suggested_prompt.take() {
                         self.latest_suggestion = None;
                         self.input.set(sug);
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     }
                 } else if word_mods(mods) {
                     self.input.word_right();
@@ -608,7 +602,7 @@ impl App {
                         };
                         let _ = steer_tx.send(flashagent_core::Steer { text, images });
                         self.pending_steers.push((shown, pictures));
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     }
                 } else if (!self.input.is_empty() || !self.attachments.is_empty()) && !self.running {
                     // Enter takes what the popup highlights: "/he" and Enter is /help, as the
@@ -669,11 +663,11 @@ impl App {
                 }
                 'f' if self.input_history.is_empty() => {
                     self.say(BackgroundNotice::fading(tr("No earlier prompts to search yet"), 4));
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
                 'f' => {
                     self.history_search = Some(flashagent_tui::HistorySearch::start(self.input.to_string()));
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                 }
                 _ => {}
             },

@@ -104,6 +104,12 @@ impl Screen {
     /// frame is the one already shown.
     pub fn paint(&mut self, rows: &[String], cursor: Option<(u16, u16)>) {
         let (width, height) = crossterm::terminal::size().unwrap_or((100, 24));
+        self.paint_sized(rows, cursor, width, height);
+    }
+
+    /// Same as [`paint`], using caller-provided terminal dimensions to avoid
+    /// redundant `terminal::size()` ioctls per frame.
+    pub fn paint_sized(&mut self, rows: &[String], cursor: Option<(u16, u16)>, width: u16, height: u16) {
         let theme = crate::theme::current();
         self.use_theme(theme);
         if let Some(frame) = self.compose(rows, cursor, width, height) {

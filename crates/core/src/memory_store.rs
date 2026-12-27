@@ -437,7 +437,7 @@ impl Store {
             }
         })?;
         if text.len() > MAX_TOPIC_BYTES {
-            return Err(invalid(format!("{file} is larger than a memory; read it with read_file instead")));
+            return Err(invalid(format!("{file} is larger than a memory; read it with read instead")));
         }
         Ok(text)
     }
@@ -554,7 +554,7 @@ impl Store {
         let path = self.file_path(&entry.path());
         reject_symlink(&path)?;
         write_atomic_private(&path, entry.to_markdown().as_bytes())?;
-        self.index_upsert(entry)?;
+        self.index_upsert_locked(entry)?;
         Ok(())
     }
 
@@ -671,6 +671,10 @@ impl Store {
 
     fn index_upsert(&self, entry: &Entry) -> MemoryResult<()> {
         self.ensure_locked()?;
+        self.index_upsert_locked(entry)
+    }
+
+    fn index_upsert_locked(&self, entry: &Entry) -> MemoryResult<()> {
         let path = self.index_path();
         let existing = match read_nofollow(&path) {
             Ok(text) => text,

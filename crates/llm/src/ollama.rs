@@ -8,7 +8,6 @@
 //! a different `num_ctx` makes Ollama load the model again.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use crate::client::{pump, Client, EventStream, Malformed, WireDecoder};
-use crate::repair::repair_json;
+use crate::repair::parse_tool_args_object;
 use crate::thinking::{DiscoveredModel, ServerDiscovery, ServerKind, ThinkingProfile, ThinkingProtocol};
 use crate::types::{ChatMessage, FinishReason, LlmError, LlmEvent, Role, ToolSpec, TurnOptions, Usage};
 
@@ -137,7 +136,7 @@ fn body(client: &Client, messages: &[ChatMessage], tools: &[ToolSpec], options: 
 /// False for a model the server lists without the `tools` capability, or one
 /// that refused them: Ollama answers 400 to a request that carries tools.
 fn takes_tools(client: &Client, model: &str) -> bool {
-    let listed = client.discovery().and_then(|d| d.model(model).map(|m| m.supports_tools));
+    let listed = client.discovered_model_map(model, |m| m.supports_tools);
     listed.unwrap_or(true) && !NO_TOOLS.lock().contains(&(root(client), model.to_string()))
 }
 
@@ -145,8 +144,8 @@ fn takes_tools(client: &Client, model: &str) -> bool {
 /// on every request, since a change reloads the model.
 fn num_ctx(client: &Client, model: &str) -> usize {
     client
-        .discovery()
-        .and_then(|d| d.model(model).and_then(|m| m.context_length))
+        .discovered_model_map(model, |m| m.context_length)
+        .flatten()
         .or(client.endpoint().context_window)
         .unwrap_or(DEFAULT_NUM_CTX)
 }
@@ -208,10 +207,7 @@ fn messages_json(messages: &[ChatMessage]) -> Vec<Value> {
 
 /// Ollama takes arguments as an object, not as JSON text.
 fn arguments(args_json: &str) -> Value {
-    repair_json(args_json)
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+    parse_tool_args_object(args_json)
 }
 
 /// Ollama takes the base64 alone, without the `data:…;base64,` in front.
@@ -229,6 +225,9 @@ struct Decoder {
     partial: Vec<u8>,
     /// Calls so far: each arrives whole and takes the next index.
     calls: usize,
+    /// Splits inline `<think>`/`<thought>` tags out of `message.content` so
+    /// reasoning never leaks into visible text or tool-call parsing.
+    thought: crate::parse::ThoughtTags,
     finished: bool,
     /// A line with `done: true`, which is what says the body ended on purpose.
     ended: bool,
@@ -236,6 +235,12 @@ struct Decoder {
 }
 
 impl Decoder {
+    fn flush_thought(&mut self, out: &mut Vec<Result<LlmEvent, LlmError>>) {
+        let mut events = Vec::new();
+        self.thought.flush(&mut events);
+        out.extend(events.into_iter().map(Ok));
+    }
+
     fn line(&mut self, line: &[u8], out: &mut Vec<Result<LlmEvent, LlmError>>) {
         let line = line.trim_ascii();
         if line.is_empty() || self.finished {
@@ -253,6 +258,7 @@ impl Decoder {
         self.malformed.ok();
         // Failures after the 200 (out of memory, a crashed runner) arrive as a line.
         if let Some(msg) = crate::openai::stream_error(&v) {
+            self.flush_thought(out);
             self.finished = true;
             out.push(Err(LlmError::Stream(msg)));
             return;
@@ -263,18 +269,26 @@ impl Decoder {
                 _ => None,
             };
             if let Some(thinking) = take_text("thinking") {
-                out.push(Ok(LlmEvent::ReasoningDelta(thinking)));
+                let mut events = Vec::new();
+                self.thought.split(thinking, true, &mut events);
+                out.extend(events.into_iter().map(Ok));
             }
             if let Some(content) = take_text("content") {
-                out.push(Ok(LlmEvent::TextDelta(content)));
+                let mut events = Vec::new();
+                self.thought.split(content, false, &mut events);
+                out.extend(events.into_iter().map(Ok));
             }
             if let Some(Value::Array(calls)) = message.get_mut("tool_calls").map(Value::take) {
+                if !calls.is_empty() {
+                    self.flush_thought(out);
+                }
                 for call in calls {
                     out.push(Ok(self.tool_call(call)));
                 }
             }
         }
         if v.get("done").and_then(Value::as_bool) == Some(true) {
+            self.flush_thought(out);
             self.finished = true;
             self.ended = true;
             let count = |key: &str| v.get(key).and_then(Value::as_i64);
@@ -298,7 +312,7 @@ impl Decoder {
         let id = match call.get_mut("id").map(Value::take) {
             Some(Value::String(id)) if !id.is_empty() => id,
             // Before 0.12 Ollama gave calls no id; results are matched by it.
-            _ => new_call_id(),
+            _ => crate::client::random_call_id(),
         };
         let name = match function.get_mut("name").map(Value::take) {
             Some(Value::String(name)) => name,
@@ -318,22 +332,53 @@ impl Decoder {
 impl WireDecoder for Decoder {
     fn feed(&mut self, bytes: &[u8]) -> Vec<Result<LlmEvent, LlmError>> {
         let mut out = Vec::new();
+        if self.finished {
+            return out;
+        }
         // Only the new bytes are searched; a line cut between chunks waits in `partial`.
         let Some(last_newline) = bytes.iter().rposition(|&b| b == b'\n') else {
+            if self.partial.len().saturating_add(bytes.len()) > crate::client::MAX_FRAME_BYTES {
+                self.partial.clear();
+                self.finished = true;
+                out.push(Err(LlmError::Stream("NDJSON frame exceeded the byte limit".into())));
+                return out;
+            }
             self.partial.extend_from_slice(bytes);
             return out;
         };
         let (complete, rest) = bytes.split_at(last_newline + 1);
         let mut lines = complete.split(|&b| b == b'\n');
         if !self.partial.is_empty() {
+            let head = lines.next().unwrap_or_default();
+            if self.partial.len().saturating_add(head.len()) > crate::client::MAX_FRAME_BYTES {
+                self.partial.clear();
+                self.finished = true;
+                out.push(Err(LlmError::Stream("NDJSON frame exceeded the byte limit".into())));
+                return out;
+            }
             let mut first = std::mem::take(&mut self.partial);
-            first.extend_from_slice(lines.next().unwrap_or_default());
+            first.extend_from_slice(head);
             self.line(&first, &mut out);
         }
         for line in lines {
+            if self.finished {
+                return out;
+            }
+            if line.len() > crate::client::MAX_FRAME_BYTES {
+                self.finished = true;
+                out.push(Err(LlmError::Stream("NDJSON frame exceeded the byte limit".into())));
+                return out;
+            }
             self.line(line, &mut out);
         }
-        self.partial.extend_from_slice(rest);
+        if !self.finished {
+            if rest.len() > crate::client::MAX_FRAME_BYTES {
+                self.finished = true;
+                out.push(Err(LlmError::Stream("NDJSON frame exceeded the byte limit".into())));
+                return out;
+            }
+            self.partial.extend_from_slice(rest);
+        }
         out
     }
 
@@ -341,6 +386,7 @@ impl WireDecoder for Decoder {
         let mut out = Vec::new();
         let rest = std::mem::take(&mut self.partial);
         self.line(&rest, &mut out);
+        self.flush_thought(&mut out);
         // Ollama always ends with a `done: true` line. Without one the model
         // was still generating when the body stopped, and saying so beats
         // reporting half an answer as a whole one.
@@ -354,22 +400,10 @@ impl WireDecoder for Decoder {
     fn saw_terminal(&self) -> bool {
         self.ended
     }
-}
 
-/// Nine letters and digits, unique for the life of the process: some chat
-/// templates (Mistral's) insist on that shape if the session moves there.
-fn new_call_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    let mut n = seed.rotate_left(23) ^ NEXT.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    (0..9)
-        .map(|_| {
-            let c = ALPHABET[(n % ALPHABET.len() as u64) as usize] as char;
-            n /= ALPHABET.len() as u64;
-            c
-        })
-        .collect()
+    fn stream_complete(&self) -> bool {
+        self.ended || self.finished
+    }
 }
 
 /// What `/api/show` says about a model. It never changes for one digest, so
@@ -539,8 +573,7 @@ pub(crate) async fn discover(client: &Client, generation: u64) -> Option<ServerD
         })
         .collect();
     let wanted = client.endpoint().context_window;
-    let earlier = client.discovery();
-    let earlier_ctx = |name: &str| earlier.as_ref()?.models.iter().find(|m| m.id == name)?.context_length;
+    let earlier_ctx = |name: &str| client.discovered_model_map(name, |m| m.context_length).flatten();
 
     // Owned names: a closure over borrowed ones makes the future not provably `Send`.
     let (root, headers) = (&root, &headers);
@@ -798,6 +831,30 @@ mod tests {
         );
         let events = decode(&[body.as_bytes()]);
         assert!(matches!(&events[..], [Ok(LlmEvent::TextDelta(t)), Err(LlmError::Stream(e))] if t == "par" && e.contains("unexpectedly stopped")), "{events:?}");
+    }
+
+    #[test]
+    fn inline_think_and_thought_tags_are_split_out_of_ollama_content_and_respect_fences() {
+        let body = concat!(
+            r#"{"message":{"role":"assistant","content":"<thi"},"done":false}"#, "\n",
+            r#"{"message":{"role":"assistant","content":"nk>plan</thi"},"done":false}"#, "\n",
+            r#"{"message":{"role":"assistant","content":"nk>Answer\n```xml\n<think>example</think>\n```\n"},"done":false}"#, "\n",
+            r#"{"message":{"role":"assistant","content":"<thought>more</thought>Done"},"done":false}"#, "\n",
+            r#"{"message":{"role":"assistant","content":""},"done":true}"#, "\n",
+        );
+        let events = ok(decode(&[body.as_bytes()]));
+        let reasoning: String = events.iter().filter_map(|e| match e { LlmEvent::ReasoningDelta(t) => Some(t.as_str()), _ => None }).collect();
+        let text: String = events.iter().filter_map(|e| match e { LlmEvent::TextDelta(t) => Some(t.as_str()), _ => None }).collect();
+        assert_eq!(reasoning, "planmore");
+        assert_eq!(text, "Answer\n```xml\n<think>example</think>\n```\nDone");
+    }
+
+    #[test]
+    fn oversized_ndjson_frame_is_rejected() {
+        let mut d = Decoder::default();
+        let big = vec![b'a'; crate::client::MAX_FRAME_BYTES + 1];
+        let out = d.feed(&big);
+        assert!(matches!(out.as_slice(), [Err(LlmError::Stream(msg))] if msg.contains("byte limit")), "{out:?}");
     }
 
     #[test]

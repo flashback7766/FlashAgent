@@ -3,9 +3,7 @@
 
 pub mod ask_user;
 pub mod builtin_skills;
-pub mod env_tools;
 pub mod fs_tools;
-pub mod git;
 pub mod mcp;
 pub mod image_tool;
 pub mod memory_tools;
@@ -186,7 +184,11 @@ impl flashagent_core::loop_::PreparedWrite for PreparedEdit {
     }
 
     async fn execute(self: Box<Self>) -> ToolOutput {
-        text_output((*self).commit())
+        let this = *self;
+        match tokio::task::spawn_blocking(move || this.commit()).await {
+            Ok(res) => text_output(res),
+            Err(e) => text_output(Err(ToolError::Other(format!("the tool stopped unexpectedly: {e}")))),
+        }
     }
 }
 
@@ -206,7 +208,6 @@ struct SpecsKey {
     prompt_tokens: usize,
     model: String,
     web: bool,
-    vision: bool,
     disabled: Vec<String>,
 }
 
@@ -382,7 +383,6 @@ impl BuiltinTools {
             prompt_tokens: self.prompt_tokens.load(Ordering::Relaxed),
             model: self.model_name.read().ok().map(|m| m.clone()).unwrap_or_default(),
             web: self.web_enabled.load(Ordering::Relaxed),
-            vision: self.vision_supported.load(Ordering::Relaxed),
             disabled: self.disabled_tools(),
         }
     }
@@ -403,6 +403,8 @@ impl BuiltinTools {
         // owner switches tools off by hand.
         let web = self.web_enabled.load(Ordering::Relaxed);
 
+        let has_skills = !skill_tools::available_skill_names(&self.cwd, self.home.as_deref()).is_empty();
+
         // One list, read from the registry: a tool's name, its schema and what it
         // is for cannot disagree with each other any more.
         let mut specs: Vec<ToolSpec> = registry::TOOLS
@@ -413,7 +415,7 @@ impl BuiltinTools {
             .filter(|def| {
                 !matches!(
                     def.handler,
-                    Handler::Agent | Handler::SpawnAgent | Handler::SendMessage | Handler::ReviewAgent
+                    Handler::Agent | Handler::SpawnAgent | Handler::SendMessage
                 )
             })
             // `BuiltinTools` is what a subagent is given, so the parent-only
@@ -421,12 +423,14 @@ impl BuiltinTools {
             // `chat_reply` real; without it the tool is not on the table.
             .filter(|def| registry::offered(def, web, false, self.chat_enabled))
             // The Telegram tools are offered only when a bridge is wired,
-            // the GitHub tool only when a token and a repo are: a schema the
-            // model cannot use is a promise the call breaks.
+            // the GitHub tool only when a token and a repo are, and `skill`
+            // only when at least one skill exists: a schema the model cannot
+            // use is a promise the call breaks.
             .filter(|def| {
                 let wired = self.tg.is_some() || def.handler != registry::Handler::Telegram;
                 let gh_wired = self.gh.is_some() || def.handler != registry::Handler::GitHub;
-                wired && gh_wired
+                let skill_wired = has_skills || def.handler != registry::Handler::Skill;
+                wired && gh_wired && skill_wired
             })
             // A tool the owner has switched off is not on the table at all.
             .filter(|def| !self.tool_disabled(def.name))
@@ -470,7 +474,7 @@ impl BuiltinTools {
         specs
     }
 
-    fn prepare_edit(&self, call: &ToolCall) -> PreparedEdit {
+    fn prepare_edit(&self, call: &ToolCall, with_diff: bool) -> PreparedEdit {
         let args = parse_args::<EditToolArgs>(&call.args_json, &call.name);
         let single = args.as_ref().is_ok_and(|a| a.files.is_empty());
         let files = args.and_then(|args| {
@@ -483,11 +487,15 @@ impl BuiltinTools {
                 fs_tools::plan_edits(&self.cwd, &args.targets())
             }
         });
-        let diff = files.as_ref().ok().map(|files| {
-            files.iter().map(|file| {
-                flashagent_core::unified(Some(&file.original), &file.new, &self.shown_path(&file.path), 3)
-            }).collect::<Vec<_>>().join("\n")
-        });
+        let diff = if with_diff {
+            files.as_ref().ok().map(|files| {
+                files.iter().map(|file| {
+                    flashagent_core::unified(Some(&file.original), &file.new, &self.shown_path(&file.path), 3)
+                }).collect::<Vec<_>>().join("\n")
+            })
+        } else {
+            None
+        };
         PreparedEdit { files, diff, single }
     }
 
@@ -507,7 +515,7 @@ impl BuiltinTools {
                         let old = fs_tools::read_raw(&self.cwd, path);
                         Some(flashagent_core::unified(old.as_deref(), new, &self.shown_path(path), 3))
                     }
-                    "replace" => self.prepare_edit(call).diff,
+                    "replace" => self.prepare_edit(call, true).diff,
                     "patch" => {
                         let path = v.get("path")?.as_str()?;
                         let patch_text = v.get("patch")?.as_str()?;
@@ -562,9 +570,9 @@ impl BuiltinTools {
                     if a.path.trim().is_empty() {
                         return Err(ToolError::Other("read: mode image needs one path".into()));
                     }
-                    let args = serde_json::json!({ "path": a.path }).to_string();
+                    let path = a.path;
                     let vision = self.vision_supported();
-                    let opened = self.off_runtime(move |cwd| Ok(image_tool::view_image(cwd, &args, vision))).await;
+                    let opened = self.off_runtime(move |cwd| Ok(image_tool::view_image(cwd, &path, vision))).await;
                     Ok(Answer::Picture(opened.unwrap_or_else(|e| ToolOutput {
                         content: format!("error: {e}"),
                         is_error: true,
@@ -588,32 +596,46 @@ impl BuiltinTools {
                         if a.path.trim().is_empty() {
                             return Err(ToolError::Other("edit mode write needs a path".into()));
                         }
-                        fs_tools::write_file(&self.cwd, &a.path, &content).map(Answer::Text)
+                        let path = a.path;
+                        self.off_runtime(move |cwd| fs_tools::write_file(cwd, &path, &content))
+                            .await
+                            .map(Answer::Text)
                     }
-                    "replace" => self.prepare_edit(call).commit().map(Answer::Text),
+                    "replace" => {
+                        self.off_runtime(move |cwd| {
+                            let single = a.files.is_empty();
+                            let files = if single {
+                                if a.path.trim().is_empty() || a.edits.is_empty() {
+                                    return Err(ToolError::Other(
+                                        "edit mode replace needs a path and edits, or files to edit several".into(),
+                                    ));
+                                }
+                                fs_tools::plan_edit(cwd, &a.path, &a.edits)?
+                            } else {
+                                fs_tools::plan_edits(cwd, &a.targets())?
+                            };
+                            let summary = fs_tools::write_planned(&files)?;
+                            Ok(if single {
+                                format!("applied {} edit(s) to {}", files[0].replacements, files[0].path)
+                            } else {
+                                summary
+                            })
+                        })
+                        .await
+                        .map(Answer::Text)
+                    }
                     "patch" => {
                         let patch_text = a.patch.ok_or_else(|| ToolError::Other("edit mode patch needs a patch".into()))?;
                         if a.path.trim().is_empty() {
                             return Err(ToolError::Other("edit mode patch needs a path".into()));
                         }
-                        patch::patch_file(&self.cwd, &a.path, &patch_text).map(Answer::Text)
+                        let path = a.path;
+                        self.off_runtime(move |cwd| patch::patch_file(cwd, &path, &patch_text))
+                            .await
+                            .map(Answer::Text)
                     }
                     other => Err(ToolError::Other(format!(
                         "edit: unknown mode '{other}'; use write, replace or patch"
-                    ))),
-                }
-            }
-            Handler::Git => {
-                let a: GitArgs = parse_args(&call.args_json, &call.name)?;
-                let action = a.action.trim().to_ascii_lowercase();
-                match action.as_str() {
-                    "status" => git::git_status(&self.cwd, a.path.as_deref()).await.map(Answer::Text),
-                    "diff" => git::git_diff(&self.cwd, a.staged.unwrap_or(false), a.path.as_deref()).await.map(Answer::Text),
-                    "log" => git::git_log(&self.cwd, a.path.as_deref(), a.limit).await.map(Answer::Text),
-                    "show" => git::git_show(&self.cwd, a.rev.as_deref(), a.path.as_deref()).await.map(Answer::Text),
-                    "blame" => git::git_blame(&self.cwd, a.rev.as_deref(), a.path.as_deref()).await.map(Answer::Text),
-                    other => Err(ToolError::Other(format!(
-                        "git: unknown action '{other}'; use status, diff, log, show or blame"
                     ))),
                 }
             }
@@ -621,7 +643,6 @@ impl BuiltinTools {
                 let a: ShellArgs = parse_args(&call.args_json, &call.name)?;
                 self.run_shell(a).await.map(Answer::Text)
             }
-            Handler::EnvInfo => env_tools::env_info(&self.cwd).await.map(Answer::Text),
             Handler::UserInteraction => {
                 let a: ask_user::UserInteractionArgs = parse_args(&call.args_json, &call.name)?;
                 ask_user::run_user_interaction(
@@ -672,7 +693,11 @@ impl BuiltinTools {
             }
             Handler::Memory => {
                 let a: memory_tools::MemoryArgs = parse_args(&call.args_json, &call.name)?;
-                memory_tools::memory(&self.cwd, self.home.as_deref(), &self.is_goal_mode, a).map(Answer::Text)
+                let home = self.home.clone();
+                let is_goal_mode = self.is_goal_mode.clone();
+                self.off_runtime(move |cwd| memory_tools::memory(cwd, home.as_deref(), &is_goal_mode, a))
+                    .await
+                    .map(Answer::Text)
             }
             Handler::Web => {
                 if !self.web_enabled.load(Ordering::Relaxed) {
@@ -702,12 +727,17 @@ impl BuiltinTools {
                         let headers: Vec<(String, String)> = a.headers.into_iter().map(|h| (h.name, h.value)).collect();
                         web::request_text(&method, &url, &headers, a.body.as_deref()).await.map(Answer::Text)
                     }
-                    other => Err(ToolError::Other(format!("web: unknown action '{other}'; use search, fetch or request"))),
+                    other => Err(ToolError::Other(format!("web: unknown action '{other}'; use search or fetch"))),
                 }
             }
             Handler::Skill => {
                 let a: SkillArgs = parse_args(&call.args_json, &call.name)?;
-                skill_tools::skill(&self.cwd, self.home.as_deref(), a.action.trim(), a.name.as_deref()).map(Answer::Text)
+                let home = self.home.clone();
+                self.off_runtime(move |cwd| {
+                    skill_tools::skill(cwd, home.as_deref(), a.action.trim(), a.name.as_deref())
+                })
+                .await
+                .map(Answer::Text)
             }
             Handler::Task => {
                 let a: TaskArgs = parse_args(&call.args_json, &call.name)?;
@@ -716,14 +746,14 @@ impl BuiltinTools {
             Handler::Agent => Err(ToolError::Other(
                 "agent is not available in this set: it is added by the app, one level up.".into(),
             )),
-            // `spawn_agent`, `send_message` and `review_agent` have handlers here
+            // `spawn_agent` and `send_message` have handlers here
             // so the registry covers every tool the model is ever offered, but
             // their code lives in the core crate: they need the mailbox and the
             // loop, and this is the plain toolset a child is given.
             Handler::SpawnAgent => Err(ToolError::Other(
                 "spawn_agent is not available in this set: it is added by the app, one level up.".into(),
             )),
-            Handler::SendMessage | Handler::ReviewAgent => Err(ToolError::Other(format!(
+            Handler::SendMessage => Err(ToolError::Other(format!(
                 "{} is not available in this set: it is added by the app, one level up.",
                 def.name
             ))),
@@ -809,7 +839,7 @@ impl WritePreview for BuiltinTools {
         if args.targets().iter().any(|(path, _)| !flashagent_core::path_is_inside(&self.cwd, path)) {
             return None;
         }
-        Some(Box::new(self.prepare_edit(call)))
+        Some(Box::new(self.prepare_edit(call, true)))
     }
 
     /// A quoted near match outside the project would itself be an unapproved read.
@@ -824,7 +854,7 @@ impl WritePreview for BuiltinTools {
         if args.targets().iter().any(|(path, _)| !flashagent_core::path_is_inside(&self.cwd, path)) {
             return None;
         }
-        self.prepare_edit(call).files.err().map(|e| truncate_output(format!("error: {e}")))
+        self.prepare_edit(call, false).files.err().map(|e| truncate_output(format!("error: {e}")))
     }
 }
 
@@ -905,7 +935,7 @@ impl ReadArgs {
             if self.path.trim().is_empty() {
                 return Err(ToolError::Other("read needs a path, or files to read several".into()));
             }
-            return fs_tools::read_file(cwd, &self.path, self.offset.unwrap_or(0), self.limit.unwrap_or(2000));
+            return fs_tools::read_file(cwd, &self.path, self.offset.unwrap_or(1).saturating_sub(1), self.limit.unwrap_or(2000));
         }
         let mut items: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
         if !self.path.trim().is_empty() {
@@ -1004,15 +1034,6 @@ impl EditToolArgs {
         targets.extend(self.files.into_iter().map(|f| (f.path, f.edits)));
         targets
     }
-}
-
-#[derive(Deserialize)]
-struct GitArgs {
-    action: String,
-    path: Option<String>,
-    staged: Option<bool>,
-    rev: Option<String>,
-    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -1411,13 +1432,13 @@ mod tests {
         })
         .unwrap();
         let specs = tools.specs();
-        assert_eq!(specs.len(), 12); // the unified set, web on, agent added one level up
+        assert_eq!(specs.len(), 10); // the unified set, web on, agent added one level up
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"user_interaction"));
         assert!(names.contains(&"search"));
-        assert!(names.contains(&"git"));
+        assert!(!names.contains(&"git"));
         assert!(names.contains(&"edit"));
-        assert!(names.contains(&"env_info"));
+        assert!(!names.contains(&"env_info"));
         assert!(names.contains(&"memory"));
         assert!(names.contains(&"web"));
         assert!(names.contains(&"web"));

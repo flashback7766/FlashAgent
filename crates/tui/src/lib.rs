@@ -38,7 +38,6 @@ pub mod usage_view;
 #[cfg(test)]
 mod untranslated;
 mod tool_cards;
-pub mod tips;
 pub mod image_cost;
 pub mod i18n;
 pub mod memory_view;
@@ -68,7 +67,6 @@ pub use select::{ConfirmChoice, ConfirmSelect, SelectItem, SelectMenu};
 pub use settings::{effort_for_model, SettingsAction, SettingsView};
 pub use startup::{StartupAction, TrustScreen, TrustScreenMode};
 pub use tasks_view::{TasksAction, TasksModal};
-pub use tips::{split_tip_at_word_boundary, TipAnimator};
 pub use wizard::{run_wizard, run_wizard_channel, SetupWizard};
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseEvent};
@@ -162,6 +160,9 @@ pub enum UiEvent {
         /// was started from, and a result that lands after a switch of sessions
         /// would otherwise be written into the conversation on screen.
         session: String,
+        /// The history epoch when compaction started; prevents stale results
+        /// from overwriting newer turns, `/clear`, `/rewind`, or `/resume`.
+        epoch: u64,
         history: Vec<ChatMessage>,
         card: Result<CompactionResult, String>,
     },
@@ -200,6 +201,26 @@ pub enum ToolGroupKind {
 }
 
 pub mod tool_views;
+
+/// Cap retained tool output stored in ChatView for rendering/copy so long
+/// sessions with huge tool outputs do not grow RAM without bound.
+pub const MAX_RETAINED_TOOL_RESULT_BYTES: usize = 64 * 1024;
+
+pub(crate) fn cap_tool_result(text: &str) -> String {
+    if text.len() <= MAX_RETAINED_TOOL_RESULT_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_RETAINED_TOOL_RESULT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    let note = crate::i18n::tr_fill(
+        "… [{omitted} bytes truncated]",
+        &[("omitted", &omitted.to_string())],
+    );
+    format!("{}\n{note}", &text[..end])
+}
 
 /// One retained call, alone or inside an adjacent read/search group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +350,13 @@ struct SettledRenderCache {
     boundary: usize,
     width: usize,
     expansion: ReasoningExpansion,
+    /// The `last_user_idx` this cache was built for (relevant under `verbose: last`).
+    last_user_idx: usize,
+    /// Turn-independent prefix (`0..boundary.min(last_user_idx)`) that stays
+    /// valid even when a new user turn arrives under `verbose: last`.
+    stable_boundary: usize,
+    stable_rows: usize,
+    stable_zones: usize,
 }
 
 /// For each row of the last `render_split`, settled then live, the line a click
@@ -1573,42 +1601,62 @@ impl ChatView {
     ) -> (SettledLines, Vec<RenderLine>) {
         let expansion = expansion.into();
         let boundary = self.settled_boundary();
+        let last_user_idx = self.lines.iter().rposition(|l| l.kind == LineKind::User).unwrap_or(0);
+        // Under `verbose: last`, everything strictly before `last_user_idx` is
+        // permanently collapsed (`is_last_turn == false`). Within the same turn
+        // the whole `0..boundary` cache is reused directly; when a new user turn
+        // arrives, the `0..stable_boundary` prefix stays valid and only the
+        // previous turn is re-rendered.
+        let stable_target = if expansion.last && !expansion.all {
+            boundary.min(last_user_idx)
+        } else {
+            boundary
+        };
         let mut settled: Vec<RenderLine> = Vec::new();
         let mut live = Vec::new();
         let mut previous_block: Option<Block> = None;
-        let last_user_idx = self.lines.iter().rposition(|l| l.kind == LineKind::User).unwrap_or(0);
 
         // The rows for the lines before the boundary do not change when the
         // boundary moves forward: the same lines, drawn the same way. So the
         // cache is kept when it covers fewer lines than the new boundary, and
         // only the lines after it are drawn again.
-        //
-        // It is only true when the expansion does not depend on which turn is
-        // the last one: "verbose: last" expands the newest turn, and a new
-        // question would collapse the turn the cached rows were drawn for.
-        let turn_independent = expansion.all || !expansion.last;
         let cached_prefix = {
             let cache = self.settled_cache.lock();
-            if turn_independent
-                // A boundary of zero is how the cache is thrown away: the lines
-                // it holds are then older than the ones on screen.
-                && cache.boundary > 0
-                && cache.boundary <= boundary
-                && cache.width == width
-                && cache.expansion == expansion
-                && !cache.lines.is_empty()
-            {
-                Some((cache.boundary, cache.lines.clone(), cache.owners.clone(), cache.tool_zones.clone()))
+            if cache.width == width && cache.expansion == expansion && !cache.lines.is_empty() {
+                let same_turn = expansion.all || !expansion.last || cache.last_user_idx == last_user_idx;
+                if same_turn && cache.boundary > 0 && cache.boundary <= boundary {
+                    Some((
+                        cache.boundary,
+                        cache.lines.clone(),
+                        cache.owners.clone(),
+                        cache.tool_zones.clone(),
+                        cache.stable_rows,
+                        cache.stable_zones,
+                    ))
+                } else if !same_turn
+                    && cache.stable_boundary > 0
+                    && cache.stable_boundary <= stable_target
+                    && cache.stable_rows <= cache.lines.len()
+                    && cache.stable_rows <= cache.owners.len()
+                    && cache.stable_zones <= cache.tool_zones.len()
+                {
+                    Some((
+                        cache.stable_boundary,
+                        std::sync::Arc::new(cache.lines[..cache.stable_rows].to_vec()),
+                        std::sync::Arc::new(cache.owners[..cache.stable_rows].to_vec()),
+                        std::sync::Arc::new(cache.tool_zones[..cache.stable_zones].to_vec()),
+                        cache.stable_rows,
+                        cache.stable_zones,
+                    ))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         };
         // The lines the cached rows already cover.
         let cached_boundary = cached_prefix.as_ref().map(|(b, ..)| *b).unwrap_or(0);
-        let cached_settled_match = match &cached_prefix {
-            Some((b, lines, owners, zones)) if *b == boundary => Some((lines.clone(), owners.clone(), zones.clone())),
-            _ => None,
-        };
         // Where each line's rows start, in settled or live, for `RowOwners`.
         let mut starts: Vec<(bool, usize, usize, bool)> = Vec::new();
         let mut tool_zones: Vec<(bool, ToolActionZone)> = Vec::new();
@@ -1623,7 +1671,7 @@ impl ChatView {
             let short = crate::tool_views::clip_ellipsis(clause, 60);
             short.trim().to_string()
         }
-        let push_reasoning = |target: &mut Vec<RenderLine>, text: &str, secs: Option<u64>, is_streaming: bool, is_expanded: bool, full: bool, _stage: &str| {
+        let push_reasoning = |target: &mut Vec<RenderLine>, text: &str, secs: Option<u64>, is_streaming: bool, is_expanded: bool, full: bool| {
             if !is_expanded {
                 let chevron = "\x1b[38;2;135;130;125m›\x1b[0m";
                 let text_styled = if is_streaming {
@@ -1727,9 +1775,6 @@ impl ChatView {
             }
         };
 
-        let mut turn_reasoning_stages = Vec::<String>::new();
-        let mut turn_tools_executed = 0usize;
-        let mut last_tool_group: Option<ToolGroupKind> = None;
         let mut current_turn_user_idx = 0usize;
 
         let has_cached = cached_prefix.is_some();
@@ -1741,42 +1786,17 @@ impl ChatView {
             0
         };
 
+        let mut new_stable_rows = 0usize;
+        let mut new_stable_zones = 0usize;
+
         for (i, line) in self.lines.iter().enumerate().skip(scan_from) {
+            if i >= cached_boundary && i < boundary && i == stable_target {
+                new_stable_rows = settled.len();
+                new_stable_zones = tool_zones.iter().filter(|(s, _)| *s).count();
+            }
             if i < cached_boundary && has_cached {
                 if line.kind == LineKind::User {
                     current_turn_user_idx = i;
-                    turn_reasoning_stages.clear();
-                    turn_tools_executed = 0;
-                    last_tool_group = None;
-                } else if line.kind == LineKind::Tool || line.kind == LineKind::ToolError {
-                    turn_tools_executed += 1;
-                    if let Some(ref tg) = line.tool_group {
-                        last_tool_group = Some(tg.clone());
-                    }
-                } else if line.kind == LineKind::Reasoning {
-                    turn_reasoning_stages.push(resolve_reasoning_stage(
-                        &line.text,
-                        &turn_reasoning_stages,
-                        last_tool_group.as_ref(),
-                        turn_tools_executed,
-                    ));
-                } else if line.kind == LineKind::Assistant {
-                    let (think_opt, _) = extract_thinking_from_text(&line.text);
-                    if let Some(think_text) = think_opt {
-                        let slice_start = current_turn_user_idx.min(i);
-                        let has_native_reasoning = self.lines[slice_start..i]
-                            .iter()
-                            .any(|l| l.kind == LineKind::Reasoning);
-                        if !has_native_reasoning {
-                            // The English name is kept: the no-repeat check compares against it.
-                            turn_reasoning_stages.push(resolve_reasoning_stage(
-                                &think_text,
-                                &turn_reasoning_stages,
-                                last_tool_group.as_ref(),
-                                turn_tools_executed,
-                            ));
-                        }
-                    }
                 }
                 previous_block = Some(block_of(line.kind));
                 continue;
@@ -1798,7 +1818,6 @@ impl ChatView {
                     // The rows the cache holds are the ones above, when the
                     // boundary moved and the new rows start after them.
                     .or_else(|| cached_prefix.as_ref().and_then(|(_, rows, ..)| rows.last()))
-                    .or_else(|| cached_settled_match.as_ref().and_then(|(rows, ..)| rows.last()))
                     .map(blank)
             };
             let target = if i < boundary { &mut settled } else { &mut live };
@@ -1822,29 +1841,14 @@ impl ChatView {
 
             if line.kind == LineKind::User {
                 current_turn_user_idx = i;
-                turn_reasoning_stages.clear();
-                turn_tools_executed = 0;
-                last_tool_group = None;
-            } else if line.kind == LineKind::Tool || line.kind == LineKind::ToolError {
-                turn_tools_executed += 1;
-                if let Some(ref tg) = line.tool_group {
-                    last_tool_group = Some(tg.clone());
-                }
             }
 
             if line.kind == LineKind::Reasoning {
-                let stage = resolve_reasoning_stage(
-                    &line.text,
-                    &turn_reasoning_stages,
-                    last_tool_group.as_ref(),
-                    turn_tools_executed,
-                );
-                turn_reasoning_stages.push(stage.clone());
                 // Once the answer below it has words, the thought is over, though a
                 // server that interleaves may still add to it.
                 let answer_begun = self.streaming.is_some_and(|a| a > i && !self.lines[a].text.trim().is_empty());
                 let is_streaming = self.streaming_reasoning == Some(i) && !answer_begun;
-                push_reasoning(target, &line.text, line.reasoning_secs, is_streaming, is_expanded, line.full, &stage);
+                push_reasoning(target, &line.text, line.reasoning_secs, is_streaming, is_expanded, line.full);
                 continue;
             }
 
@@ -1868,15 +1872,8 @@ impl ChatView {
                         .iter()
                         .any(|l| l.kind == LineKind::Reasoning);
                     if !has_native_reasoning {
-                        let stage = resolve_reasoning_stage(
-                            &think_text,
-                            &turn_reasoning_stages,
-                            last_tool_group.as_ref(),
-                            turn_tools_executed,
-                        );
-                        turn_reasoning_stages.push(stage.clone());
                         let is_streaming = self.streaming == Some(i);
-                        push_reasoning(target, &think_text, line.reasoning_secs, is_streaming, is_expanded, line.full, &stage);
+                        push_reasoning(target, &think_text, line.reasoning_secs, is_streaming, is_expanded, line.full);
                     }
                     if answer.is_empty() {
                         continue;
@@ -1976,6 +1973,10 @@ impl ChatView {
                 target.push((LineKind::System, String::new()));
             }
         }
+        if stable_target >= boundary {
+            new_stable_rows = settled.len();
+            new_stable_zones = tool_zones.iter().filter(|(s, _)| *s).count();
+        }
         let owners_of = |rows: &[RenderLine], settled_rows: bool| {
             let mut owners: Vec<Option<Click>> = vec![None; rows.len()];
             let marks: Vec<(usize, usize, bool)> = starts.iter().filter(|(s, ..)| *s == settled_rows).map(|(_, at, i, control)| (*at, *i, *control)).collect();
@@ -2030,13 +2031,20 @@ impl ChatView {
         let live_tool_zones = tool_zones.iter().filter(|(settled, _)| !settled).map(|(_, zone)| *zone).collect();
         let zones_of_settled = || tool_zones.iter().filter(|(settled, _)| *settled).map(|(_, zone)| *zone).collect::<Vec<_>>();
         let (settled, settled_owners, settled_tool_zones) = match cached_prefix {
-            // The whole settled part is cached: nothing to draw.
-            Some((cached_boundary, lines, owners, zones)) if cached_boundary == boundary => (lines, owners, zones),
+            // The whole settled part is cached: nothing to draw or clone.
+            Some((cached_b, lines, owners, zones, ..)) if cached_b == boundary => (lines, owners, zones),
             // The boundary moved forward: the rows for the lines before it are
             // the same, so they are kept and the new ones are added after.
-            Some((_, lines, owners, zones)) => {
+            Some((cached_b, lines, owners, zones, prev_stable_rows, prev_stable_zones)) => {
                 let new_owners = owners_of(&settled, true);
                 let offset = lines.len();
+                let (total_stable_rows, total_stable_zones) = if stable_target < cached_b {
+                    (prev_stable_rows, prev_stable_zones)
+                } else if stable_target == cached_b {
+                    (lines.len(), zones.len())
+                } else {
+                    (lines.len() + new_stable_rows, zones.len() + new_stable_zones)
+                };
                 let mut rows = lines.as_ref().clone();
                 rows.extend(settled.iter().cloned());
                 let rows = std::sync::Arc::new(rows);
@@ -2054,6 +2062,10 @@ impl ChatView {
                     cache.boundary = boundary;
                     cache.width = width;
                     cache.expansion = expansion;
+                    cache.last_user_idx = last_user_idx;
+                    cache.stable_boundary = stable_target;
+                    cache.stable_rows = total_stable_rows;
+                    cache.stable_zones = total_stable_zones;
                 }
                 (rows, all_owners, all_zones)
             }
@@ -2069,6 +2081,10 @@ impl ChatView {
                     cache.boundary = boundary;
                     cache.width = width;
                     cache.expansion = expansion;
+                    cache.last_user_idx = last_user_idx;
+                    cache.stable_boundary = stable_target;
+                    cache.stable_rows = new_stable_rows;
+                    cache.stable_zones = new_stable_zones;
                 }
                 (settled, owners, zones)
             }
@@ -2480,6 +2496,13 @@ mod tests {
             let l = cells(*r).into_iter().collect::<String>();
             l.chars().skip(*f).take(t - f).collect::<String>() == "Ctrl+D"
         }));
+        // Rendered rows must stay 1-to-1 with card.lines so click/hover hitboxes
+        // never drift by dropped empty lines.
+        let mut chat = ChatView::default();
+        let expected_len = card.lines.len();
+        chat.update_welcome_card(card);
+        let (settled, live) = chat.render_split(120, ReasoningExpansion::default());
+        assert_eq!(settled.len() + live.len(), expected_len, "welcome card lines dropped during render");
     }
 
     #[test]
@@ -3112,39 +3135,6 @@ mod tests {
         let dump: String = settled.iter().chain(live.iter()).map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
         assert!(dump.contains("Сначала посмотрю структуру проекта"), "the model's reasoning is shown as it wrote it: {dump}");
         assert!(dump.contains("Готово."), "the model's own answer is shown as it wrote it: {dump}");
-    }
-
-    #[test]
-    fn reasoning_stage_tracks_labeled_steps() {
-        // Numbered steps: latest wins.
-        let t = "Thinking Process:\n1. Analyze the Request: the user said hi\n2. Determine the Goal: be polite";
-        assert_eq!(reasoning_stage(t).as_deref(), Some("Determine the Goal"));
-        assert_eq!(
-            reasoning_stage("* Examine Available Tools: read_file, grep").as_deref(),
-            Some("Examine Available Tools")
-        );
-        let t_stage = "Some freeform thinking...\n[Stage: Exploring Codebase]\nLooking at files...";
-        assert_eq!(reasoning_stage(t_stage).as_deref(), Some("Exploring Codebase"));
-        let t_heading = "Thinking...\n### Planning Architecture\nDetails here";
-        assert_eq!(reasoning_stage(t_heading).as_deref(), Some("Planning Architecture"));
-        // Real LM Studio Gemma 4 output.
-        let t_gemma = "Thinking Process:\n\n\
-                       1.  **Analyze the Request:** The user asked to \"Say hello in 2 words.\"\n\
-                       2.  **Identify the Goal:** Provide a greeting.\n\
-                       5.  **Final Output Generation.**";
-        assert_eq!(reasoning_stage(t_gemma).as_deref(), Some("Final Output Generation"));
-
-        let t_user = "**Updating Welcome Card Functions**\n\
-                      The existing welcome_card function needs modification...\n\n\
-                      **Constructing Welcome Card Display**\n\
-                      The function initializes a welcome card...\n\n\
-                      **Displaying Runtime Context**\n\
-                      The current working directory, along with the active execution mode...";
-        assert_eq!(reasoning_stage(t_user).as_deref(), Some("Displaying Runtime Context"));
-
-        assert_eq!(reasoning_stage("just thinking about task aloud"), None);
-        // A bare `Note: ...` sentence is not a step.
-        assert_eq!(reasoning_stage("Note: this is just a long sentence with a colon"), None);
     }
 
     #[test]
@@ -3914,45 +3904,6 @@ hm".into()));
         assert!(joined.contains("Full implementation of agent loop"));
 
         assert!(joined.contains("1)"));
-    }
-
-    #[test]
-    fn test_resolve_reasoning_stage_deduplication_and_progression() {
-        let mut prior = Vec::new();
-
-        let s1 = resolve_reasoning_stage("The user wants to make a coding test", &prior, None, 0);
-        assert_eq!(s1, "Understanding user request");
-        prior.push(s1);
-
-        // After a search the text is about results, even if it says "the user wants".
-        let explore_searches = ToolGroupKind::Explore { files: 0, searches: 2, last_target: "main.rs".into(), is_running: false };
-        let s2 = resolve_reasoning_stage("The user wants me to check X. Found 2 matches.", &prior, Some(&explore_searches), 1);
-        assert_eq!(s2, "Evaluating Search Results");
-        prior.push(s2);
-
-        let explore_files = ToolGroupKind::Explore { files: 3, searches: 0, last_target: "lib.rs".into(), is_running: false };
-        let s3 = resolve_reasoning_stage("The user wants X. Looking at lib.rs...", &prior, Some(&explore_files), 2);
-        assert_eq!(s3, "Analyzing File Contents");
-        prior.push(s3);
-
-        // Must advance instead of repeating "Analyzing File Contents".
-        let s4 = resolve_reasoning_stage("The user wants X. Reading more files...", &prior, Some(&explore_files), 3);
-        assert_ne!(s4, "Analyzing File Contents");
-        assert_ne!(s4, "Understanding user request");
-        assert_eq!(s4, "Deepening Code Search");
-        prior.push(s4);
-
-        let unique_count = prior.iter().collect::<std::collections::HashSet<_>>().len();
-        assert_eq!(unique_count, 4);
-    }
-
-    #[test]
-    fn test_resolve_reasoning_stage_overrides_initial_marker_after_tools() {
-        let prior = vec!["Analyzing Request".to_string()];
-        let explore = ToolGroupKind::Explore { files: 0, searches: 2, last_target: "grep".into(), is_running: false };
-        // The prompt's example heading after tools have run.
-        let stage = resolve_reasoning_stage("**Understanding the Request**\nI see the search results...", &prior, Some(&explore), 1);
-        assert_eq!(stage, "Evaluating Search Results");
     }
 
     #[test]

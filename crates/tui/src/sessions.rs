@@ -221,40 +221,43 @@ impl App {
         if self.last_autosave.is_some_and(|last| last.elapsed() < AUTOSAVE_GAP) {
             return;
         }
-        // The running turn's own history, not this app's copy of it. `self.history`
-        // is only replaced when the turn ends, so writing that here wrote the
-        // same pre-turn bytes every five seconds and lost the whole turn to a
-        // crash, which is the thing this function exists to prevent.
-        let Some(shared) = self.turn_history.clone() else { return };
-        let snapshot = shared.snapshot();
-        let model = self.current_model.clone();
-        // The turn has not ended, so whatever the last message holds is a
-        // snapshot of an unfinished answer. Written into the file, so a resume
-        // knows not to read it as the conclusion.
-        let err = sessions_dir()
-            .ok_or_else(|| flashagent_tui::i18n::tr("no home directory to save sessions in").to_string())
-            .and_then(|dir| {
-                save_session_full_orchestrated_in(
-                    &dir,
-                    cx.session_id,
-                    &model,
-                    cx.cwd_display,
-                    &snapshot,
-                    &self.archive,
-                    true,
-                    self.session_title.as_deref(),
-                    Some(self.cost.totals()),
-                    self.config.active_orchestrator.as_deref(),
-                )
-            })
-            .err();
-        if let Some(why) = err {
-            self.notice(tr_fill(
-                "Session not saved: {why} · retrying after the next turn and on exit",
-                &[("why", &why)],
-            ));
+        if self.autosave_in_flight.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let Some(shared) = self.turn_history.clone() else {
+            self.autosave_in_flight.store(false, Ordering::Release);
+            return;
+        };
+        let Some(dir) = sessions_dir() else {
+            self.autosave_in_flight.store(false, Ordering::Release);
+            return;
+        };
+        let snapshot = shared.snapshot();
+        let archive = self.archive.clone();
+        let model = self.current_model.clone();
+        let session_id = cx.session_id.to_string();
+        let cwd_display = cx.cwd_display.to_string();
+        let title = self.session_title.clone();
+        let totals = self.cost.totals().clone();
+        let orchestrator = self.config.active_orchestrator.clone();
+        let in_flight = self.autosave_in_flight.clone();
         self.last_autosave = Some(std::time::Instant::now());
+        // Offload full-session JSON serialization + disk write off the UI event loop.
+        tokio::task::spawn_blocking(move || {
+            let _ = save_session_full_orchestrated_in(
+                &dir,
+                &session_id,
+                &model,
+                &cwd_display,
+                &snapshot,
+                &archive,
+                true,
+                title.as_deref(),
+                Some(&totals),
+                orchestrator.as_deref(),
+            );
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     /// `--resume <id>` before the first frame. False, with the reason in the
@@ -268,6 +271,7 @@ impl App {
                 self.session_title = saved.title.clone().filter(|t| !t.trim().is_empty());
                 let saved_orch = saved.orchestrator.clone();
                 let restored = restore_session(saved, &mut self.chat, &mut self.history, &mut self.archive);
+                self.bump_history_epoch();
                 strip_legacy_memory(&mut self.history, memory_block);
                 if let Some(orch_name) = saved_orch {
                     if let Some(preset) = self.config.orchestrator_preset(&orch_name).cloned() {
@@ -363,6 +367,11 @@ impl App {
                 .with_goal_mode(self.goal_active),
         );
         self.history = vec![ChatMessage::system(base_system)];
+        if let Some(cancel) = self.compaction_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.compacting = false;
+        self.bump_history_epoch();
         self.chat.clear();
         // The name comes with the session: the one being opened is listed under
         // the name it had, or under none: never under the name the session
@@ -438,7 +447,7 @@ impl App {
         } else {
             self.open_overlay(Overlay::Sessions(SelectMenu::new(flashagent_tui::i18n::tr("Resume a session"), items).with_noun(flashagent_tui::select::Noun::SESSIONS)));
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 }
 

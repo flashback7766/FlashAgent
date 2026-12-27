@@ -45,7 +45,7 @@ const CHECKSUMS_ASSET: &str = "SHA256SUMS";
 
 pub const DEFAULT_RELEASES_API: &str = "https://api.github.com/repos/flashback7766/FlashAgent/releases";
 
-pub const BACKGROUND_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(240);
+pub const BACKGROUND_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// E.g. "b200" or "v0.1.0".
 pub fn current_version() -> &'static str {
@@ -159,13 +159,14 @@ fn find_platform_asset_for<'a>(assets: &'a [ReleaseAsset], os: &str, arch: &str)
             assets.iter().find(|a| a.name.contains("android") && (a.name.contains("aarch64") || a.name.contains("arm64")) && a.name.ends_with(".tar.gz"))
         }
         ("windows", "x86_64") => {
-            if let Some(a) = assets.iter().find(|a| a.name.ends_with(".exe") && a.name.contains("windows")) {
-                return Some(a);
-            }
-            if let Some(a) = assets.iter().find(|a| a.name.contains("windows") && (a.name.contains("x86_64") || a.name.contains("amd64")) && a.name.ends_with(".zip")) {
-                return Some(a);
-            }
-            assets.iter().find(|a| a.name.contains("windows") && a.name.ends_with(".zip"))
+            assets
+                .iter()
+                .find(|a| {
+                    a.name.ends_with(".exe")
+                        && a.name.contains("windows")
+                        && (a.name.contains("x86_64") || a.name.contains("amd64"))
+                })
+                .or_else(|| assets.iter().find(|a| a.name.ends_with(".exe") && a.name.contains("windows")))
         }
         // No fallback to "any archive": it would install a binary for another platform.
         _ => None,
@@ -239,7 +240,12 @@ pub async fn check_for_updates(channel: UpdateChannel, api_url: &str) -> anyhow:
     })
 }
 
-/// Handles tar.gz or a bare binary.
+/// An archive must never be written in place of the executable (a .zip saved
+/// as flashagent.exe bricks the install).
+const UNSUPPORTED_PACKAGES: [&str; 5] = [".zip", ".zst", ".deb", ".AppImage", ".tar.xz"];
+
+/// Handles tar.gz or a bare binary from in-memory bytes (used by unit tests).
+#[cfg(test)]
 fn extract_binary_bytes(asset_name: &str, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
     if asset_name.ends_with(".tar.gz") {
         use flate2::read::GzDecoder;
@@ -269,14 +275,64 @@ fn extract_binary_bytes(asset_name: &str, payload: &[u8]) -> anyhow::Result<Vec<
         anyhow::bail!("No executable binary found in archive {asset_name}");
     }
 
-    // An archive must never be written in place of the executable (a .zip saved
-    // as flashagent.exe bricks the install).
-    const PACKAGES: [&str; 5] = [".zip", ".zst", ".deb", ".AppImage", ".tar.xz"];
-    if PACKAGES.iter().any(|ext| asset_name.ends_with(ext)) {
+    if UNSUPPORTED_PACKAGES.iter().any(|ext| asset_name.ends_with(ext)) {
         anyhow::bail!("{asset_name} is a package, not a binary; update with your package manager or the installer");
     }
 
     Ok(payload.to_vec())
+}
+
+/// Streams a downloaded asset file (`tar.gz` or bare binary) directly into `dst`
+/// without buffering the release payload in memory, sets executable permissions
+/// on Unix, and calls `sync_all`.
+fn stage_binary_from_asset(asset_name: &str, src: &Path, dst: &Path) -> anyhow::Result<()> {
+    if UNSUPPORTED_PACKAGES.iter().any(|ext| asset_name.ends_with(ext)) {
+        anyhow::bail!("{asset_name} is a package, not a binary; update with your package manager or the installer");
+    }
+
+    let mut out = std::fs::File::create(dst)?;
+    if asset_name.ends_with(".tar.gz") {
+        use flate2::read::GzDecoder;
+        use tar::Archive;
+
+        let src_file = std::fs::File::open(src)?;
+        let gz = GzDecoder::new(src_file);
+        let mut archive = Archive::new(gz);
+        let mut found = false;
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path()?;
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            if matches!(name.as_str(), "flashagent-tui" | "flashagent") {
+                let written = std::io::copy(&mut entry, &mut out)?;
+                if written == 0 {
+                    anyhow::bail!("binary {name} in {asset_name} is empty");
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            anyhow::bail!("No executable binary found in archive {asset_name}");
+        }
+    } else {
+        let mut src_file = std::fs::File::open(src)?;
+        let written = std::io::copy(&mut src_file, &mut out)?;
+        if written == 0 {
+            anyhow::bail!("downloaded binary {asset_name} is empty");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    }
+    out.sync_all()?;
+    Ok(())
 }
 
 /// In `sha256sum` format. The manifest is written before upload and GitHub
@@ -294,12 +350,13 @@ fn expected_checksum(manifest: &str, asset_name: &str) -> Option<String> {
     })
 }
 
+fn digest_hex(digest: &ring::digest::Digest) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    digest_hex(&ring::digest::digest(&ring::digest::SHA256, bytes))
 }
 
 /// The asset's checksum from the release's manifest. A download from the
@@ -321,8 +378,12 @@ async fn published_checksum(client: &reqwest::Client, checksums_url: Option<&str
         .ok_or_else(|| anyhow::anyhow!("{asset_name} is not listed in {CHECKSUMS_ASSET}"))
 }
 
+#[cfg(test)]
 fn check_checksum(asset_name: &str, payload: &[u8], expected: &str) -> anyhow::Result<()> {
-    let actual = sha256_hex(payload);
+    check_digest(asset_name, &sha256_hex(payload), expected)
+}
+
+fn check_digest(asset_name: &str, actual: &str, expected: &str) -> anyhow::Result<()> {
     if actual != expected {
         anyhow::bail!("checksum mismatch for {asset_name}: expected {expected}, got {actual}");
     }
@@ -424,10 +485,11 @@ fn resolve_install_target() -> anyhow::Result<PathBuf> {
     Ok(target)
 }
 
-/// A replaced binary is parked beside the new one while it still runs (on
-/// Windows) and kept as a rollback copy (on unix); nothing removed it, so
-/// every update left a full copy behind and uninstall found the folder not
-/// empty. Removed at the next start.
+/// On Windows, a replaced binary is parked beside the new one while it still
+/// runs because a running `.exe` cannot be overwritten; remove those leftovers
+/// at the next start. On Unix, atomic `rename` replaces the binary directly
+/// without creating `.bak` files.
+#[cfg(windows)]
 pub fn remove_stale_backups(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -440,29 +502,46 @@ pub fn remove_stale_backups(dir: &Path) {
     }
 }
 
+#[cfg(not(windows))]
+pub fn remove_stale_backups(_dir: &Path) {}
+
 pub fn remove_stale_backups_beside_exe() {
+    #[cfg(windows)]
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| std::fs::canonicalize(e).ok()).and_then(|e| e.parent().map(Path::to_path_buf)) {
         remove_stale_backups(&dir);
     }
 }
 
+#[cfg(test)]
 fn atomic_replace_executable(target: &Path, new_binary_bytes: &[u8]) -> anyhow::Result<()> {
     replace_executable(target, new_binary_bytes, place_binary)
 }
 
+fn atomic_replace_executable_from_asset(target: &Path, asset_name: &str, src: &Path) -> anyhow::Result<()> {
+    replace_executable_staged(target, |temp| stage_binary_from_asset(asset_name, src, temp), place_binary)
+}
+
 /// Writes the download next to its destination and only then puts it in place.
-/// The current binary is parked first on every platform, so a failed install
-/// can put it back; a temp file never survives the attempt.
+/// The current binary is parked first on Windows, so a failed install can put
+/// it back; a temp file never survives the attempt.
+#[cfg(test)]
 fn replace_executable(
     target: &Path,
     new_binary_bytes: &[u8],
     place: impl FnOnce(&Path, &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    replace_executable_staged(target, |temp| Ok(write_synced(temp, new_binary_bytes)?), place)
+}
+
+fn replace_executable_staged(
+    target: &Path,
+    stage: impl FnOnce(&Path) -> anyhow::Result<()>,
+    place: impl FnOnce(&Path, &Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let temp_file = parent.join(format!(".flashagent-update.{}.tmp", std::process::id()));
-    let old_backup = parent.join(format!(".flashagent-old.{}.bak", std::process::id()));
 
-    let result = install_executable(target, &temp_file, &old_backup, new_binary_bytes, place);
+    let result = install_executable(target, &temp_file, stage, place);
     if result.is_err() {
         // A half-written update must not stay behind for the next start to
         // mistake for something worth keeping.
@@ -532,20 +611,21 @@ impl Drop for UpdateLock {
 fn install_executable(
     target: &Path,
     temp_file: &Path,
-    old_backup: &Path,
-    new_binary_bytes: &[u8],
+    stage: impl FnOnce(&Path) -> anyhow::Result<()>,
     place: impl FnOnce(&Path, &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let _lock = UpdateLock::acquire(target.parent().unwrap_or_else(|| Path::new(".")))?;
-    write_synced(temp_file, new_binary_bytes)?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let _lock = UpdateLock::acquire(parent)?;
+    stage(temp_file)?;
 
     #[cfg(windows)]
     {
+        let old_backup = parent.join(format!(".flashagent-old.{}.bak", std::process::id()));
         // A running .exe cannot be overwritten, but can be renamed; the name
         // has to be free while the new file is moved in.
         let parked = target.is_file();
         if parked {
-            park_running_binary(target, old_backup)?;
+            park_running_binary(target, &old_backup)?;
         }
 
         match place(temp_file, target) {
@@ -554,7 +634,7 @@ fn install_executable(
                 if parked {
                     // A failed copy can leave part of the new build at the path.
                     let _ = std::fs::remove_file(target);
-                    if let Err(restore) = std::fs::rename(old_backup, target) {
+                    if let Err(restore) = std::fs::rename(&old_backup, target) {
                         anyhow::bail!(
                             "{e}; the old binary at {} could not be put back: {restore}",
                             target.display()
@@ -570,26 +650,10 @@ fn install_executable(
 
     #[cfg(not(windows))]
     {
-        // The install path must name a complete binary at every instant. Moving
-        // the old file aside first would leave a gap: a crash in it leaves
-        // nothing to start. A copy keeps the old build for a rollback while the
-        // single rename swaps the names atomically, so a failure leaves the old
-        // file exactly where it was.
-        let had_old = target.is_file();
-        if had_old {
-            let old = std::fs::read(target)?;
-            if let Err(e) = write_synced(old_backup, &old) {
-                // A rollback copy that cannot be written is worth a diagnosis,
-                // but the replacement itself is still safe.
-                eprintln!("warning: could not keep a rollback copy of {}: {e}", target.display());
-            }
-        }
-
+        // On Unix, `rename` replaces the target atomically while any running
+        // process keeps its unlinked inode; a failure leaves `target` untouched.
         if let Err(e) = place(temp_file, target) {
             let _ = std::fs::remove_file(temp_file);
-            if had_old {
-                let _ = std::fs::remove_file(old_backup);
-            }
             return Err(e);
         }
         Ok(())
@@ -615,6 +679,7 @@ fn place_binary(temp_file: &Path, target: &Path) -> anyhow::Result<()> {
 /// `sync_all` before the rename: otherwise a power cut can install a file
 /// whose contents never left the page cache, and there would be no old binary
 /// left to fall back to.
+#[cfg(test)]
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(path)?;
@@ -676,47 +741,63 @@ pub async fn download_and_apply_with_progress(
         .user_agent(format!("FlashAgent-Updater/{}", current_version()))
         .build()?;
 
-    let payload = download(&client, download_url, asset_name, &mut on_progress).await?;
+    let downloaded = download(&client, download_url, asset_name, &mut on_progress).await?;
 
     on_progress(UpdateProgress::Verifying);
     let expected = published_checksum(&client, checksums_url, asset_name).await?;
-    let asset = asset_name.to_string();
-    let payload = off_runtime(move || check_checksum(&asset, &payload, &expected).map(|()| payload)).await?;
+    check_digest(asset_name, &downloaded.sha256, &expected)?;
 
     on_progress(UpdateProgress::Installing);
     let asset_name_for_slot = asset_name.to_string();
     let asset = asset_name.to_string();
     let target_path = off_runtime(move || {
-        let binary_bytes = extract_binary_bytes(&asset, &payload)?;
         let target_path = resolve_install_target()?;
-        atomic_replace_executable(&target_path, &binary_bytes)?;
+        atomic_replace_executable_from_asset(&target_path, &asset, &downloaded.path)?;
         Ok(target_path)
     })
     .await?;
     if let Ok(mut installed) = INSTALLED_THIS_RUN.lock() {
         let target = crate::Version::find_in(&asset_name_for_slot)
             .map(|v| v.to_string())
-            .unwrap_or_else(|| asset_name_for_slot);
+            .unwrap_or(asset_name_for_slot);
         *installed = Some(target);
     }
     Ok(target_path)
 }
 
-/// The size a server declares reserves memory only up to this: a wrong
-/// Content-Length must not ask for more than the machine has.
-const MAX_RESERVED_DOWNLOAD: u64 = 64 * 1024 * 1024;
-
 /// Far above any release (they are about 10 MB): a server that streams without
-/// end, or claims to, is refused rather than read into memory.
+/// end, or claims to, is refused rather than filling the disk.
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 
-/// Streamed, so the caller can show progress.
+/// A downloaded release asset stored on disk, removed automatically when dropped.
+#[derive(Debug)]
+struct DownloadedAsset {
+    path: PathBuf,
+    #[cfg_attr(not(test), allow(dead_code))]
+    len: u64,
+    sha256: String,
+}
+
+impl Drop for DownloadedAsset {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn next_download_temp_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(".flashagent-dl-{}-{id}.tmp", std::process::id()))
+}
+
+/// Streamed directly to a temporary file while computing its SHA-256 digest.
 async fn download(
     client: &reqwest::Client,
     url: &str,
     asset_name: &str,
     on_progress: &mut impl FnMut(UpdateProgress),
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<DownloadedAsset> {
     download_capped(client, url, asset_name, MAX_DOWNLOAD, on_progress).await
 }
 
@@ -726,7 +807,9 @@ async fn download_capped(
     asset_name: &str,
     limit: u64,
     on_progress: &mut impl FnMut(UpdateProgress),
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<DownloadedAsset> {
+    use tokio::io::AsyncWriteExt;
+
     let too_big = || anyhow::anyhow!("Refused {asset_name}: larger than {} MB, which no release is", limit / (1024 * 1024));
     let mut resp = client.get(url).send().await?;
     if !resp.status().is_success() {
@@ -736,21 +819,46 @@ async fn download_capped(
     if total.is_some_and(|t| t > limit) {
         return Err(too_big());
     }
-    let mut payload: Vec<u8> = Vec::with_capacity(total.unwrap_or(0).min(MAX_RESERVED_DOWNLOAD) as usize);
+    let path = next_download_temp_path();
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    // Ensure partial files are cleaned up on any early error or cancellation.
+    struct TempGuard(Option<PathBuf>);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut guard = TempGuard(Some(path.clone()));
+
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut received: u64 = 0;
     let mut last_report = std::time::Instant::now();
     on_progress(UpdateProgress::Downloading { received: 0, total });
     while let Some(chunk) = resp.chunk().await? {
-        if (payload.len() + chunk.len()) as u64 > limit {
+        if received.saturating_add(chunk.len() as u64) > limit {
+            drop(file);
             return Err(too_big());
         }
-        payload.extend_from_slice(&chunk);
+        file.write_all(&chunk).await?;
+        hasher.update(&chunk);
+        received += chunk.len() as u64;
         if last_report.elapsed() >= PROGRESS_INTERVAL {
             last_report = std::time::Instant::now();
-            on_progress(UpdateProgress::Downloading { received: payload.len() as u64, total });
+            on_progress(UpdateProgress::Downloading { received, total });
         }
     }
-    on_progress(UpdateProgress::Downloading { received: payload.len() as u64, total });
-    Ok(payload)
+    file.flush().await?;
+    drop(file);
+    on_progress(UpdateProgress::Downloading { received, total });
+    let sha256 = digest_hex(&hasher.finish());
+    guard.0 = None;
+    Ok(DownloadedAsset { path, len: received, sha256 })
 }
 
 /// Returns the installed version on success, and reports it with each stage,
@@ -773,12 +881,6 @@ pub async fn check_and_apply_background_with_progress(
                 on_progress(&target, stage)
             })
             .await?;
-            // What landed is the release just installed, not the build it
-            // replaced: the slot is read back as "an update to … is already on
-            // the disk".
-            if let Ok(mut installed) = INSTALLED_THIS_RUN.lock() {
-                *installed = Some(target.clone());
-            }
             Ok(Some(target))
         }
         UpdateStatus::UpToDate { .. } => Ok(None),
@@ -1096,6 +1198,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_parked_old_binary_is_removed_later() {
         let dir = tempfile::tempdir().unwrap();
@@ -1119,7 +1222,10 @@ mod tests {
         assert_eq!(read_back, b"version-new");
 
         let old_backup = dir.join(format!(".flashagent-old.{}.bak", std::process::id()));
-        assert_eq!(std::fs::read(&old_backup).unwrap(), b"version-old", "the previous build is kept for a rollback");
+        #[cfg(windows)]
+        assert_eq!(std::fs::read(&old_backup).unwrap(), b"version-old", "the previous build is kept while running");
+        #[cfg(not(windows))]
+        assert!(!old_backup.exists(), "Unix replaces atomically without copying a .bak file");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1157,16 +1263,42 @@ mod tests {
         let result = download_capped(&reqwest::Client::new(), &url, "flashagent", 1024, &mut |_| {}).await;
         assert!(result.expect_err("more than the limit arrived").to_string().contains("flashagent"));
         let url = serve_once("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", &[b'x'; 1000]).await;
-        assert_eq!(download_capped(&reqwest::Client::new(), &url, "flashagent", 1024, &mut |_| {}).await.unwrap().len(), 1000);
+        let downloaded = download_capped(&reqwest::Client::new(), &url, "flashagent", 1024, &mut |_| {}).await.unwrap();
+        assert_eq!(downloaded.len, 1000);
+        assert_eq!(std::fs::read(&downloaded.path).unwrap().len(), 1000);
     }
 
     #[tokio::test]
     async fn a_download_reports_what_arrived() {
         let url = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", b"hello").await;
         let mut last = None;
-        let payload = download(&reqwest::Client::new(), &url, "flashagent", &mut |p| last = Some(p)).await.unwrap();
-        assert_eq!(payload, b"hello");
+        let downloaded = download(&reqwest::Client::new(), &url, "flashagent", &mut |p| last = Some(p)).await.unwrap();
+        let path = downloaded.path.clone();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        assert_eq!(downloaded.sha256, sha256_hex(b"hello"));
         assert_eq!(last, Some(UpdateProgress::Downloading { received: 5, total: Some(5) }));
+        drop(downloaded);
+        assert!(!path.exists(), "temporary download file must be cleaned up on drop");
+    }
+
+    #[test]
+    fn windows_asset_selection_skips_unsupported_zip_packages() {
+        let asset = |name: &str| ReleaseAsset {
+            name: name.into(),
+            browser_download_url: format!("https://example.com/{name}"),
+        };
+        let only_zip = vec![asset("flashagent-b218-windows-x86_64.zip")];
+        assert!(find_platform_asset_for(&only_zip, "windows", "x86_64").is_none());
+
+        let with_exe = vec![
+            asset("flashagent-b218-windows-x86_64.zip"),
+            asset("flashagent-b218-windows-x86_64.exe"),
+        ];
+        assert_eq!(
+            find_platform_asset_for(&with_exe, "windows", "x86_64").map(|a| a.name.as_str()),
+            Some("flashagent-b218-windows-x86_64.exe")
+        );
+        assert_eq!(BACKGROUND_UPDATE_INTERVAL, std::time::Duration::from_secs(3600));
     }
 
     #[test]

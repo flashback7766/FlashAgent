@@ -511,6 +511,7 @@ impl AgentLoop {
         // A stalled scratchpad reply and the nudge answering it: sent with the next
         // request only, and stored only if the answer is bound to them.
         let mut transient: Vec<ChatMessage> = Vec::new();
+        let mut transient_is_report_nudge = false;
         let mut turn_opts = self.config.base_turn_options.clone();
         let mut steer_rx = self.steer_rx.lock().unwrap_or_else(|p| p.into_inner()).take();
 
@@ -564,6 +565,7 @@ impl AgentLoop {
                              {APP_NOTICE_CLOSING}"
                         )));
                         transient.clear();
+                        transient_is_report_nudge = false;
                         continuing = false;
                         events(LoopEvent::SteeringInjected(WRAP_UP_NOTE.to_string()));
                     } else {
@@ -594,6 +596,7 @@ impl AgentLoop {
                 events(LoopEvent::SteeringInjected(steer.text.clone()));
                 history.push(steer_as_message(steer));
                 transient.clear();
+                transient_is_report_nudge = false;
                 continuing = false;
             }
 
@@ -605,12 +608,16 @@ impl AgentLoop {
                 let prompt_tokens = last_prompt_tokens.map(|seen| {
                     seen.saturating_add(estimated.saturating_sub(last_prompt_baseline.unwrap_or(estimated)))
                 });
-                if compactor.will_compact(&history, prompt_tokens) {
+                let announced = compactor.will_compact(&history, prompt_tokens);
+                if announced {
                     events(LoopEvent::CompactionStarted);
                 }
                 let done = tokio::select! {
                     done = compactor.compact(&mut history, prompt_tokens) => done,
                     _ = wait_cancel(&self.cancel) => {
+                        if announced {
+                            events(LoopEvent::Compacted { saved: 0 });
+                        }
                         held_answer_back(&mut transient, &mut history);
                         events(LoopEvent::Done(DoneReason::Cancelled));
                         return Ok((history.into_shared(), DoneReason::Cancelled));
@@ -627,11 +634,9 @@ impl AgentLoop {
                         history.sync();
                         // The UI reads this handle when it resets the context gauge.
                         events(LoopEvent::Compacted { saved });
-                        // The old figure describes a history that is gone.
-                        // A reminder that was waiting for the next request died
-                        // with the clear below, and the counter already spent
-                        // it. The turn still owes the model its one reminder.
-                        if !transient.is_empty() {
+                        // A report reminder that was waiting for the next request died
+                        // with the clear below, and the counter already spent it.
+                        if transient_is_report_nudge {
                             report_nudges = 0;
                         }
                         transient.clear();
@@ -645,7 +650,11 @@ impl AgentLoop {
                         events(LoopEvent::Compacted { saved: 0 });
                         compact_not_before = step + COMPACT_RETRY_AFTER;
                     }
-                    Compaction::NotNeeded => {}
+                    Compaction::NotNeeded => {
+                        if announced {
+                            events(LoopEvent::Compacted { saved: 0 });
+                        }
+                    }
                 }
             }
 
@@ -854,6 +863,7 @@ impl AgentLoop {
             }
 
             let sent_transient = std::mem::take(&mut transient);
+            transient_is_report_nudge = false;
 
             let assistant_msg = ChatMessage {
                 role: Role::Assistant,
@@ -1043,6 +1053,7 @@ impl AgentLoop {
                 if let Some(nudge) = unreported_call_nudge(&history, &specs) {
                     report_nudges += 1;
                     transient = vec![ChatMessage::user(app_notice(&nudge))];
+                    transient_is_report_nudge = true;
                 }
             }
 
@@ -1103,54 +1114,6 @@ impl AgentLoop {
                     events(LoopEvent::Done(DoneReason::Cancelled));
                     return Ok((history.into_shared(), DoneReason::Cancelled));
                 }
-                if wave.len() == 1 {
-                    let call = &typed_calls[wave[0]];
-                    events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
-                    let exec = tools.execute(call);
-                    tokio::pin!(exec);
-                    let out = tokio::select! {
-                        out = &mut exec => out,
-                        _ = wait_cancel(&self.cancel) => {
-                            // A file change under way goes on to its end even when dropped, and the
-                            // model was told it had not run; it then redid a change already made.
-                            // So it is let finish (for two seconds at most, in case it still waits
-                            // on an approval) and the model hears what it did. Anything else may
-                            // have done part of its work, unless it has just ended.
-                            let finished = if finishes_when_stopped(&call.name) {
-                                tokio::time::timeout(Duration::from_secs(2), &mut exec).await.ok()
-                            } else {
-                                futures::FutureExt::now_or_never(&mut exec)
-                            };
-                            let (content, is_error) = finished.map_or((STOPPED_RESULT.to_string(), true), |out| (out.content, out.is_error));
-                            events(LoopEvent::ToolFinished {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                is_error,
-                                result_len: content.chars().count(),
-                                result: Some(content.clone()),
-                            });
-                            history.push(ChatMessage::tool_result(call.id.clone(), content));
-                            for rem_wave in &waves[wave_idx + 1..] {
-                                for &idx in rem_wave {
-                                    history.push(ChatMessage::tool_result(typed_calls[idx].id.clone(), CANCELLED_RESULT));
-                                }
-                            }
-                            history.sync();
-                            history.append(&mut image_msgs);
-                            events(LoopEvent::Done(DoneReason::Cancelled));
-                            return Ok((history.into_shared(), DoneReason::Cancelled));
-                        }
-                    };
-                    events(LoopEvent::ToolFinished {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        is_error: out.is_error,
-                        result_len: out.content.chars().count(),
-                        result: Some(out.content.clone()),
-                    });
-                    record_completed_output(call, out, &mut history, &mut image_msgs, &mut failing, &mut call_failed);
-                    continue;
-                }
 
                 let n = wave.len();
                 let mut results: Vec<Option<ToolOutput>> = (0..n).map(|_| None).collect();
@@ -1196,6 +1159,11 @@ impl AgentLoop {
                             }
                         }
                         _ = wait_cancel(&self.cancel) => {
+                            // A file change under way goes on to its end even when dropped, and the
+                            // model was told it had not run; it then redid a change already made.
+                            // So it is let finish (for two seconds at most, in case it still waits
+                            // on an approval) and the model hears what it did. Anything else may
+                            // have done part of its work, unless it has just ended.
                             let grace_writes = wave.iter().any(|&idx| finishes_when_stopped(&typed_calls[idx].name));
                             if grace_writes {
                                 let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1617,6 +1585,86 @@ pub enum CutShort {
     Interrupted,
 }
 
+/// Note sent when resuming after a partial assistant reply was cut off by a
+/// connection error. Kept as a single shared constant so retry deduplication
+/// always recognises it.
+pub const RETRY_AFTER_ERROR_NOTE: &str = "[The previous attempt stopped here because of a connection error. Continue from this point. Do not repeat a tool call whose result is already above; use that result. If the last step failed, correct it and continue. Do not start over.]";
+
+const ERROR_BEFORE_REPLY: &str = "[No reply: the model server failed before you answered.]";
+const ERROR_AFTER_RESULTS: &str = "[The model server failed after these results, before you replied to them.]";
+const ERROR_MID_REPLY: &str = "[The reply broke off here: the connection to the model server failed, and any tool call you had started was not run.]";
+
+/// True when an assistant message is only an error placeholder (or a tiny
+/// aborted fragment like 1–2 tokens followed by the mid-reply error marker)
+/// with no tool calls. Keeping such stubs across retries creates a few-shot
+/// pattern where small/medium models mimic `[The reply broke off here...]` as
+/// their own answer.
+fn is_empty_or_tiny_error_assistant(msg: &ChatMessage) -> bool {
+    if msg.role != Role::Assistant || !msg.tool_calls.is_empty() {
+        return false;
+    }
+    let trimmed = msg.content.trim();
+    if trimmed == ERROR_BEFORE_REPLY || trimmed == ERROR_AFTER_RESULTS || trimmed == ERROR_MID_REPLY {
+        return true;
+    }
+    if let Some(before) = trimmed.strip_suffix(ERROR_MID_REPLY) {
+        let non_ws = before.chars().filter(|c| !c.is_whitespace()).count();
+        return non_ws < 16;
+    }
+    false
+}
+
+/// Collapses redundant failed-retry tails (`[RETRY_AFTER_ERROR_NOTE, empty error assistant]`)
+/// before a new user message is pushed, so a resumed or retried session never
+/// hands the model multiple consecutive `[The reply broke off here...]` turns.
+pub fn collapse_failed_retry_tail(history: &mut Vec<ChatMessage>) {
+    loop {
+        let len = history.len();
+        if len >= 2
+            && is_empty_or_tiny_error_assistant(&history[len - 1])
+            && history[len - 2].role == Role::User
+            && history[len - 2].content.trim() == RETRY_AFTER_ERROR_NOTE
+        {
+            history.truncate(len - 2);
+            continue;
+        }
+        if len >= 1
+            && history[len - 1].role == Role::User
+            && history[len - 1].content.trim() == RETRY_AFTER_ERROR_NOTE
+        {
+            history.pop();
+            continue;
+        }
+        break;
+    }
+}
+
+/// Prepares `history` for an automatic or manual retry after a server error.
+/// Strips empty/tiny aborted assistant error stubs and any duplicate retry
+/// prompts so:
+/// - if the failure happened before meaningful assistant text, the model retries
+///   directly from the real prompt or tool results (zero fake error turns and
+///   100% prompt-cache prefix reuse);
+/// - if a substantial partial reply already arrived, it is preserved once and
+///   followed by a single `RETRY_AFTER_ERROR_NOTE`.
+pub fn prepare_resume_after_error(history: &mut Vec<ChatMessage>) {
+    loop {
+        let Some(last) = history.last() else { return };
+        if is_empty_or_tiny_error_assistant(last) {
+            history.pop();
+            continue;
+        }
+        if last.role == Role::User && last.content.trim() == RETRY_AFTER_ERROR_NOTE {
+            history.pop();
+            continue;
+        }
+        break;
+    }
+    if matches!(history.last().map(|m| m.role), Some(Role::Assistant)) {
+        history.push(ChatMessage::user(RETRY_AFTER_ERROR_NOTE));
+    }
+}
+
 /// Where a turn ended early, written into the history at that point, so the
 /// next reply knows its last one was cut short or never came: a small model
 /// took a half sentence for its finished answer, and a user's "go on" for a
@@ -1631,11 +1679,7 @@ pub fn mark_cut_short(history: &mut Vec<ChatMessage>, how: CutShort) {
             "[The user stopped this turn after these results, before you replied to them.]",
             "[The user stopped this reply here.]",
         ),
-        CutShort::ByError => (
-            "[No reply: the model server failed before you answered.]",
-            "[The model server failed after these results, before you replied to them.]",
-            "[The reply broke off here: the connection to the model server failed, and any tool call you had started was not run.]",
-        ),
+        CutShort::ByError => (ERROR_BEFORE_REPLY, ERROR_AFTER_RESULTS, ERROR_MID_REPLY),
         CutShort::Abandoned => {
             let note = "[The user stopped this turn, and it did not stop in time, so its steps are missing here. Tools it ran may have changed files: check before repeating anything.]";
             (note, note, note)
@@ -1682,44 +1726,63 @@ enum ToolParallelClass {
     Serial,
 }
 
-fn normalize_write_path(raw: &str) -> Option<String> {
+fn normalize_write_path(raw: &str, cwd: &std::path::Path) -> Option<String> {
+    use std::path::{Component, PathBuf};
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let replaced = trimmed.replace('\\', "/");
-    let is_abs = replaced.starts_with('/');
-    let mut parts = Vec::new();
-    for seg in replaced.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
+    let resolved = crate::paths::resolve_path(cwd, trimmed);
+    let abs = if resolved.is_absolute() {
+        resolved
+    } else if cwd.is_absolute() {
+        cwd.join(resolved)
+    } else {
+        std::path::absolute(&resolved).ok()?
+    };
+    let mut normal = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normal.pop() {
+                    return None;
+                }
+            }
+            other => {
+                normal.push(other.as_os_str());
+                match normal.canonicalize() {
+                    Ok(path) => normal = path,
+                    Err(_) if std::fs::symlink_metadata(&normal).is_ok_and(|m| m.file_type().is_symlink()) => {
+                        return None;
+                    }
+                    Err(_) => {}
+                }
+            }
         }
-        if seg == ".." {
-            return None;
-        }
-        parts.push(seg);
     }
-    if parts.is_empty() && !is_abs {
+    if normal.as_os_str().is_empty() {
         return None;
     }
-    let norm = if is_abs { format!("/{}", parts.join("/")) } else { parts.join("/") };
+    let norm = normal.to_string_lossy().replace('\\', "/");
     #[cfg(windows)]
     let norm = norm.to_ascii_lowercase();
     Some(norm)
 }
 
-fn extract_write_paths(args: &serde_json::Value) -> Option<Vec<String>> {
+fn extract_write_paths(args: &serde_json::Value, cwd: &std::path::Path) -> Option<Vec<String>> {
     if args.get("patch").is_some() {
         return None;
     }
-    let top_path = args.get("path").and_then(|v| v.as_str()).and_then(normalize_write_path);
+    let top_path = args.get("path").and_then(|v| v.as_str()).and_then(|s| normalize_write_path(s, cwd));
     if args.get("path").is_some() && top_path.is_none() {
         return None;
     }
     let mut out = Vec::new();
     if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
         for item in files {
-            let p = item.get("path").and_then(|v| v.as_str()).and_then(normalize_write_path)?;
+            let raw = item.get("path").or_else(|| item.get("file_path")).and_then(|v| v.as_str())?;
+            let p = normalize_write_path(raw, cwd)?;
             if !out.contains(&p) {
                 out.push(p);
             }
@@ -1727,8 +1790,8 @@ fn extract_write_paths(args: &serde_json::Value) -> Option<Vec<String>> {
     }
     if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
         for item in edits {
-            if let Some(raw) = item.get("path") {
-                let p = raw.as_str().and_then(normalize_write_path)?;
+            if let Some(raw) = item.get("path").or_else(|| item.get("file_path")) {
+                let p = raw.as_str().and_then(|s| normalize_write_path(s, cwd))?;
                 if !out.contains(&p) {
                     out.push(p);
                 }
@@ -1752,14 +1815,15 @@ fn extract_write_paths(args: &serde_json::Value) -> Option<Vec<String>> {
 /// Classifies a single tool call for wave scheduling: pure reads share read
 /// waves, writes with known disjoint paths share write waves, and anything
 /// stateful/side-effectful runs alone.
-fn classify_tool_call(call: &ToolCall) -> ToolParallelClass {
-    match call.name.as_str() {
-        "read" | "search" | "git" | "env_info" | "skill"
+fn classify_tool_call(call: &ToolCall, cwd: &std::path::Path) -> ToolParallelClass {
+    let name = crate::registry::canonical_name(&call.name);
+    match name {
+        "read" | "search" | "skill"
         | "read_file" | "outline_file" | "view_image" | "list_dir"
         | "glob" | "grep" | "git_status" | "git_diff"
         | "web_search" | "web_fetch" => ToolParallelClass::ParallelRead,
         "web" => {
-            let action = flashagent_llm::effective_args(&call.args_json, &call.name)
+            let action = flashagent_llm::effective_args(&call.args_json, name)
                 .and_then(|a| a.get("action").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
             if matches!(action.as_deref(), Some("search" | "fetch")) {
                 ToolParallelClass::ParallelRead
@@ -1768,7 +1832,7 @@ fn classify_tool_call(call: &ToolCall) -> ToolParallelClass {
             }
         }
         "memory" => {
-            let cmd = flashagent_llm::effective_args(&call.args_json, &call.name)
+            let cmd = flashagent_llm::effective_args(&call.args_json, name)
                 .and_then(|a| a.get("command").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
             if matches!(cmd.as_deref(), Some("view")) {
                 ToolParallelClass::ParallelRead
@@ -1777,7 +1841,7 @@ fn classify_tool_call(call: &ToolCall) -> ToolParallelClass {
             }
         }
         "task" => {
-            let action = flashagent_llm::effective_args(&call.args_json, &call.name)
+            let action = flashagent_llm::effective_args(&call.args_json, name)
                 .and_then(|a| a.get("action").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
             if matches!(action.as_deref(), Some("list" | "output" | "status")) {
                 ToolParallelClass::ParallelRead
@@ -1786,7 +1850,7 @@ fn classify_tool_call(call: &ToolCall) -> ToolParallelClass {
             }
         }
         "agent" => {
-            let action = flashagent_llm::effective_args(&call.args_json, &call.name)
+            let action = flashagent_llm::effective_args(&call.args_json, name)
                 .and_then(|a| a.get("action").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
             if matches!(action.as_deref(), Some("spawn" | "spawn_agent")) {
                 ToolParallelClass::ParallelRead
@@ -1795,9 +1859,9 @@ fn classify_tool_call(call: &ToolCall) -> ToolParallelClass {
             }
         }
         "edit" | "write_file" | "edit_file" | "patch_file" => {
-            let args = flashagent_llm::effective_args(&call.args_json, &call.name);
+            let args = flashagent_llm::effective_args(&call.args_json, name);
             args.as_ref()
-                .and_then(extract_write_paths)
+                .and_then(|a| extract_write_paths(a, cwd))
                 .map(ToolParallelClass::ParallelDisjointWrite)
                 .unwrap_or(ToolParallelClass::Serial)
         }
@@ -1806,6 +1870,11 @@ fn classify_tool_call(call: &ToolCall) -> ToolParallelClass {
 }
 
 fn plan_tool_waves(calls: &[ToolCall]) -> Vec<Vec<usize>> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    plan_tool_waves_in(calls, &cwd)
+}
+
+fn plan_tool_waves_in(calls: &[ToolCall], cwd: &std::path::Path) -> Vec<Vec<usize>> {
     enum WaveKind {
         Read,
         Write(HashSet<String>),
@@ -1813,7 +1882,7 @@ fn plan_tool_waves(calls: &[ToolCall]) -> Vec<Vec<usize>> {
     let mut waves: Vec<Vec<usize>> = Vec::new();
     let mut cur: Option<WaveKind> = None;
     for (idx, call) in calls.iter().enumerate() {
-        match classify_tool_call(call) {
+        match classify_tool_call(call, cwd) {
             ToolParallelClass::Serial => {
                 cur = None;
                 waves.push(vec![idx]);
@@ -2978,7 +3047,10 @@ mod tests {
     #[async_trait]
     impl Compactor for ScriptedCompactor {
         fn will_compact(&self, _history: &[ChatMessage], _prompt_tokens: Option<usize>) -> bool {
-            !self.answers.lock().unwrap().is_empty()
+            matches!(
+                self.answers.lock().unwrap().first(),
+                Some(Compaction::Saved(_) | Compaction::Failed)
+            )
         }
 
         async fn compact(&self, history: &mut Vec<ChatMessage>, prompt_tokens: Option<usize>) -> Compaction {
@@ -3799,6 +3871,55 @@ mod tests {
         mark_cut_short(&mut h, CutShort::Abandoned);
         assert!(h.last().unwrap().content.contains("may have changed files"));
         assert!(!is_prompt(h.last().unwrap()));
+    }
+
+    #[test]
+    fn repeated_failed_retries_do_not_accumulate_error_stubs() {
+        // 1. After tool results, three consecutive connection failures with
+        //    0–1 aborted tokens must not pile up fake assistant error turns.
+        let mut h = vec![ChatMessage::system("s"), ChatMessage::user("scan jar")];
+        let mut asked = ChatMessage::assistant("");
+        asked.tool_calls = vec![ToolCall { id: "c".into(), name: "read".into(), args_json: "{}".into() }];
+        h.push(asked);
+        h.push(ChatMessage::tool_result("c", "class ChessScreen {}"));
+        for _ in 0..3 {
+            let mut partial = ChatMessage::assistant("");
+            partial.reasoning = Some("The".into());
+            h.push(partial);
+            mark_cut_short(&mut h, CutShort::ByError);
+            prepare_resume_after_error(&mut h);
+        }
+        assert_eq!(h.len(), 4, "empty error stubs should strip back to tool result: {h:?}");
+        assert_eq!(h.last().unwrap().role, Role::Tool);
+
+        // 2. When a substantial partial reply arrived, it is preserved once and
+        //    followed by a single retry instruction even across multiple retries.
+        let mut h = vec![ChatMessage::system("s"), ChatMessage::user("explain it")];
+        h.push(ChatMessage::assistant("I checked ChessScreen.java and found three network calls."));
+        mark_cut_short(&mut h, CutShort::ByError);
+        prepare_resume_after_error(&mut h);
+        assert_eq!(h.len(), 4);
+        assert_eq!(h[3].content, RETRY_AFTER_ERROR_NOTE);
+        // Second failure drops after 1 token: retry note + tiny stub collapse.
+        h.push(ChatMessage::assistant("4f\"));"));
+        mark_cut_short(&mut h, CutShort::ByError);
+        prepare_resume_after_error(&mut h);
+        assert_eq!(h.len(), 4, "retry note must not duplicate: {h:?}");
+        assert_eq!(h[3].content, RETRY_AFTER_ERROR_NOTE);
+
+        // 3. Before a fresh user message, historical chained retry pairs collapse.
+        let mut h = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("scan jar"),
+            ChatMessage::assistant(ERROR_BEFORE_REPLY),
+            ChatMessage::user(RETRY_AFTER_ERROR_NOTE),
+            ChatMessage::assistant(ERROR_MID_REPLY),
+            ChatMessage::user(RETRY_AFTER_ERROR_NOTE),
+            ChatMessage::assistant(ERROR_MID_REPLY),
+        ];
+        collapse_failed_retry_tail(&mut h);
+        assert_eq!(h.len(), 3, "redundant retry pairs should collapse: {h:?}");
+        assert_eq!(h[2].content, ERROR_BEFORE_REPLY);
     }
 
     #[test]

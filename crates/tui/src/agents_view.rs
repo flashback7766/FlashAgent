@@ -202,8 +202,6 @@ impl AgentsView {
             let mark = if here { format!("{accent}›{reset}") } else { " ".to_string() };
             let state = if row.done.is_none() {
                 format!("{live}{}{reset}", tr("running"))
-            } else if row.review.is_some() {
-                format!("{dim}{} · {}{reset}", tr("answered"), tr("reviewed"))
             } else {
                 format!("{dim}{}{reset}", tr("answered"))
             };

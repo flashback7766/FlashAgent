@@ -64,21 +64,29 @@ fn expand_env_vars(raw: &str) -> String {
             if chars.peek() == Some(&'{') {
                 chars.next(); // consume '{'
                 let mut var_name = String::new();
+                let mut closed = false;
                 for c in chars.by_ref() {
                     if c == '}' {
+                        closed = true;
                         break;
                     }
                     var_name.push(c);
                 }
-                match std::env::var(&var_name) {
-                    Ok(val) => result.push_str(&val),
-                    // The variable is not set: the text stays as it was written.
-                    // An empty string would give the server an empty token
-                    // where a token was meant.
-                    Err(_) => {
-                        result.push_str("${");
-                        result.push_str(&var_name);
-                        result.push('}');
+                if !closed {
+                    // Unclosed `${FOO` stays literal without inventing a `}`.
+                    result.push_str("${");
+                    result.push_str(&var_name);
+                } else {
+                    match std::env::var(&var_name) {
+                        Ok(val) => result.push_str(&val),
+                        // The variable is not set: the text stays as it was written.
+                        // An empty string would give the server an empty token
+                        // where a token was meant.
+                        Err(_) => {
+                            result.push_str("${");
+                            result.push_str(&var_name);
+                            result.push('}');
+                        }
                     }
                 }
             } else {
@@ -145,7 +153,7 @@ pub fn load_mcp_configs_with_origin(cwd: &Path) -> (HashMap<String, McpServerCon
     let mut from_project = HashSet::new();
 
     // ~/.flashagent/mcp.json
-    if let Some(home) = dirs_next().or_else(|| std::env::var("HOME").ok().map(PathBuf::from)) {
+    if let Some(home) = flashagent_core::memory_store::home_dir() {
         let global_path = home.join(".flashagent").join("mcp.json");
         if global_path.is_file() {
             if let Some(parsed) = std::fs::read_to_string(&global_path).ok().and_then(|c| parse_servers(&c)) {
@@ -180,17 +188,6 @@ pub fn load_mcp_configs_with_origin(cwd: &Path) -> (HashMap<String, McpServerCon
     }
 
     (servers, loaded_paths, from_project)
-}
-
-fn dirs_next() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var("USERPROFILE").ok().map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("HOME").ok().map(PathBuf::from)
-    }
 }
 
 /// Writes to the project `.mcp.json`, editing it in place: servers this
@@ -256,6 +253,9 @@ mod tests {
         std::env::set_var("TEST_MCP_FOO", "hello_world");
         assert_eq!(expand_env_vars("value_${TEST_MCP_FOO}_ok"), "value_hello_world_ok");
         assert_eq!(expand_env_vars("value_$TEST_MCP_FOO/path"), "value_hello_world/path");
+        // Unclosed `${...` stays literal, even when the env var exists.
+        assert_eq!(expand_env_vars("prefix_${TEST_MCP_FOO"), "prefix_${TEST_MCP_FOO");
+        assert_eq!(expand_env_vars("prefix_${UNSET_UNCLOSED_XYZ"), "prefix_${UNSET_UNCLOSED_XYZ");
     }
 
     /// The config file is replaced in one step: a failure in the middle of a

@@ -1,18 +1,20 @@
 use serde_json::Value;
 
 use crate::repair::{is_whole_json, repair_json};
-use crate::types::{FinishReason, LlmEvent};
+use crate::types::{FinishReason, LlmError, LlmEvent};
 
 /// Server-sent events as the standard reads them: a line ends at CRLF, LF or
 /// a lone CR (servers mix them), an empty line ends the event, its `data:`
-/// lines are joined with newlines, and comments (`: OPENROUTER PROCESSING`)
-/// and other fields (`event:`, `id:`) are skipped. `[DONE]` is returned as
-/// the payload `"[DONE]"`. Each byte is looked at once, however the body is
-/// cut into chunks.
+/// lines are joined with newlines, `event:` names the event, and comments
+/// (`: OPENROUTER PROCESSING`) and other fields (`id:`, `retry:`) are skipped.
+/// `[DONE]` is returned as the payload `"[DONE]"`. Each byte is looked at once,
+/// however the body is cut into chunks.
 #[derive(Default)]
 pub struct SseDecoder {
     /// An unfinished line.
     line: Vec<u8>,
+    /// The `event` name of the event being read, if set.
+    event: Option<String>,
     /// The `data` of the event being read; bytes, so a character cut
     /// between two chunks is whole again before it is decoded.
     data: Vec<u8>,
@@ -23,7 +25,7 @@ pub struct SseDecoder {
 }
 
 impl SseDecoder {
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<(Option<String>, String)>, LlmError> {
         let mut out = Vec::new();
         let mut rest = chunk;
         if std::mem::take(&mut self.after_cr) {
@@ -35,18 +37,18 @@ impl SseDecoder {
         }
         while let Some(end) = rest.iter().position(|&b| b == b'\n' || b == b'\r') {
             if self.line.len().saturating_add(end) > crate::client::MAX_FRAME_BYTES {
-                self.line.clear();
-                self.data.clear();
-                return vec![r#"{"error":{"message":"SSE frame exceeded the byte limit"}}"#.to_string()];
+                self.reset_frame();
+                return Err(LlmError::Stream("SSE frame exceeded the byte limit".into()));
             }
             if self.line.is_empty() {
-                self.take_line(&rest[..end], &mut out);
+                self.take_line(&rest[..end], &mut out)?;
             } else {
                 let mut line = std::mem::take(&mut self.line);
                 line.extend_from_slice(&rest[..end]);
-                self.take_line(&line, &mut out);
+                let res = self.take_line(&line, &mut out);
                 line.clear();
                 self.line = line;
+                res?;
             }
             let cr = rest[end] == b'\r';
             rest = &rest[end + 1..];
@@ -59,58 +61,75 @@ impl SseDecoder {
             }
         }
         if self.line.len().saturating_add(rest.len()) > crate::client::MAX_FRAME_BYTES {
-            self.line.clear();
-            self.data.clear();
-            return vec![r#"{"error":{"message":"SSE frame exceeded the byte limit"}}"#.to_string()];
+            self.reset_frame();
+            return Err(LlmError::Stream("SSE frame exceeded the byte limit".into()));
         }
         self.line.extend_from_slice(rest);
-        out
+        Ok(out)
     }
 
     /// The body has ended: an event the server did not close with an empty
     /// line is still delivered.
-    pub fn finish(&mut self) -> Vec<String> {
+    pub fn finish(&mut self) -> Result<Vec<(Option<String>, String)>, LlmError> {
         let mut out = Vec::new();
         let line = std::mem::take(&mut self.line);
         if !line.is_empty() {
-            self.take_line(&line, &mut out);
+            self.take_line(&line, &mut out)?;
         }
         self.dispatch(&mut out);
-        out
+        Ok(out)
     }
 
-    fn take_line(&mut self, line: &[u8], out: &mut Vec<String>) {
+    fn reset_frame(&mut self) {
+        self.line.clear();
+        self.event = None;
+        self.data.clear();
+        self.has_data = false;
+    }
+
+    fn take_line(&mut self, line: &[u8], out: &mut Vec<(Option<String>, String)>) -> Result<(), LlmError> {
         let line = if std::mem::replace(&mut self.seen_line, true) { line } else { line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line) };
         if line.is_empty() {
-            return self.dispatch(out);
+            self.dispatch(out);
+            return Ok(());
         }
         let (field, value) = match line.iter().position(|&b| b == b':') {
-            Some(0) => return,
+            Some(0) => return Ok(()),
             Some(colon) => (&line[..colon], &line[colon + 1..]),
             None => (line, &line[line.len()..]),
         };
-        if field == b"data" {
-            if self.data.len().saturating_add(value.len()).saturating_add(1) > crate::client::MAX_FRAME_BYTES {
-                self.data.clear();
-                self.has_data = false;
-                out.push(r#"{"error":{"message":"SSE event exceeded the byte limit"}}"#.to_string());
-                return;
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        match field {
+            b"event" => {
+                self.event = Some(String::from_utf8_lossy(value).into_owned());
             }
-            if self.has_data {
-                self.data.push(b'\n');
+            b"data" => {
+                if self.data.len().saturating_add(value.len()).saturating_add(1) > crate::client::MAX_FRAME_BYTES {
+                    self.event = None;
+                    self.data.clear();
+                    self.has_data = false;
+                    return Err(LlmError::Stream("SSE event exceeded the byte limit".into()));
+                }
+                if self.has_data {
+                    self.data.push(b'\n');
+                }
+                self.data.extend_from_slice(value);
+                self.has_data = true;
             }
-            self.data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
-            self.has_data = true;
+            _ => {}
         }
+        Ok(())
     }
 
-    fn dispatch(&mut self, out: &mut Vec<String>) {
+    fn dispatch(&mut self, out: &mut Vec<(Option<String>, String)>) {
+        let event = self.event.take();
         if !std::mem::take(&mut self.has_data) {
             return;
         }
         let data = std::mem::take(&mut self.data);
         if !data.is_empty() {
-            out.push(String::from_utf8(data).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
+            let payload = String::from_utf8(data).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            out.push((event, payload));
         }
     }
 }
@@ -125,8 +144,6 @@ pub struct ChunkParser {
     /// told apart from the previous one by its name once that one is whole.
     tool_args: Vec<String>,
     thought: ThoughtTags,
-    raw_text: String,
-    unsafe_measurement: bool,
     /// Readers stop at the first `Done`, so there is only one: a finish
     /// reason followed by `[DONE]` must not end the stream twice.
     done: bool,
@@ -136,8 +153,30 @@ pub struct ChunkParser {
     lost: bool,
 }
 
+const THINK_OPEN: &str = "<think>";
 const THOUGHT_OPEN: &str = "<thought>";
-const THOUGHT_CLOSE: &str = "</thought>";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Think,
+    Thought,
+}
+
+impl TagKind {
+    const fn open(self) -> &'static str {
+        match self {
+            TagKind::Think => THINK_OPEN,
+            TagKind::Thought => THOUGHT_OPEN,
+        }
+    }
+
+    const fn close(self) -> &'static str {
+        match self {
+            TagKind::Think => "</think>",
+            TagKind::Thought => "</thought>",
+        }
+    }
+}
 
 /// The calls a turn may have at once, and the bound on the slots a call may
 /// be given: an index below the cap is the slot of its call, and a mangled
@@ -146,29 +185,76 @@ const THOUGHT_CLOSE: &str = "</thought>";
 /// apart, and the table must not grow with the fragments.
 const MAX_TOOL_INDEX: usize = 64;
 
-/// Gemini writes thought summaries into the text between `<thought>` and
-/// `</thought>`, besides or instead of marking them as thought. The tags are
-/// never shown, and what is between them is reasoning. Text marked as thought
-/// is reasoning whole, but its tags still count: a model may open one there
-/// and close it at the start of its answer. Such a tag only ends at its
+/// Models write inline reasoning between `<think>...</think>` or
+/// `<thought>...</thought>`, besides or instead of marking chunks as thought.
+/// The tags are never shown, and what is between them is reasoning. Tags
+/// inside markdown fenced code blocks (```` ``` ```` at line start) are
+/// ignored so code examples are never treated as thinking. Text marked as
+/// thought is reasoning whole, but its tags still count: a model may open one
+/// there and close it at the start of its answer. Such a tag only ends at its
 /// close, and the unmarked text before that is still the answer, so a close
 /// that never comes cannot swallow it.
 #[derive(Default)]
 pub(crate) struct ThoughtTags {
     state: Tagged,
-    /// A tag cut between two pieces, waiting for the rest, and whether it
-    /// came in marked text.
+    /// A partial tag or fence prefix cut between two pieces, waiting for the
+    /// rest, and whether it came in marked text.
     carry: String,
     carry_marked: bool,
+    /// Whether unmarked answer text is currently inside a markdown ``` fence.
+    fence_open: bool,
+    mid_line: bool,
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Tagged {
     #[default]
     Answer,
-    Thought,
+    Thought(TagKind),
     /// Opened in text marked as thought.
-    OpenedInThought,
+    OpenedInThought(TagKind),
+}
+
+fn find_line_start_fence(s: &str, mid_line: bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if !mid_line && bytes.starts_with(b"```") {
+        return Some(0);
+    }
+    let mut offset = 0;
+    while let Some(nl) = s[offset..].find('\n') {
+        let next = offset + nl + 1;
+        if bytes[next..].starts_with(b"```") {
+            return Some(next);
+        }
+        offset = next;
+    }
+    None
+}
+
+fn trailing_fence_prefix(s: &str, mid_line: bool) -> usize {
+    let tail = match s.rfind('\n') {
+        Some(nl) => &s[nl + 1..],
+        None if !mid_line => s,
+        None => return 0,
+    };
+    if tail == "`" || tail == "``" {
+        tail.len()
+    } else {
+        0
+    }
+}
+
+fn trailing_tag_prefix(s: &str, tags: &[&str]) -> usize {
+    let mut keep = 0usize;
+    for tag in tags {
+        for n in (1..tag.len()).rev() {
+            if s.ends_with(&tag[..n]) {
+                keep = keep.max(n);
+                break;
+            }
+        }
+    }
+    keep
 }
 
 impl ThoughtTags {
@@ -176,7 +262,15 @@ impl ThoughtTags {
         if text.is_empty() {
             return;
         }
-        if self.state == Tagged::Answer && self.carry.is_empty() && !text.contains('<') {
+        if self.state == Tagged::Answer
+            && !self.fence_open
+            && self.carry.is_empty()
+            && !text.contains('<')
+            && (marked || !text.contains('`'))
+        {
+            if !marked {
+                self.mid_line = !text.ends_with('\n');
+            }
             events.push(if marked { LlmEvent::ReasoningDelta(text) } else { LlmEvent::TextDelta(text) });
             return;
         }
@@ -186,45 +280,112 @@ impl ThoughtTags {
         let joined = std::mem::take(&mut self.carry) + &text;
         let mut rest = joined.as_str();
         loop {
-            let tag = if self.state == Tagged::Answer { THOUGHT_OPEN } else { THOUGHT_CLOSE };
-            match rest.find(tag) {
-                Some(at) => {
-                    self.emit(&rest[..at], marked, events);
-                    self.state = match (self.state, marked) {
-                        (Tagged::Answer, true) => Tagged::OpenedInThought,
-                        (Tagged::Answer, false) => Tagged::Thought,
-                        _ => Tagged::Answer,
-                    };
-                    rest = &rest[at + tag.len()..];
+            if rest.is_empty() {
+                self.carry_marked = marked;
+                return;
+            }
+            match self.state {
+                Tagged::Answer => {
+                    if !marked && self.fence_open {
+                        match find_line_start_fence(rest, self.mid_line) {
+                            Some(pos) => {
+                                let end = pos + 3;
+                                self.emit(&rest[..end], false, events);
+                                self.fence_open = false;
+                                rest = &rest[end..];
+                            }
+                            None => {
+                                let keep = trailing_fence_prefix(rest, self.mid_line);
+                                let cut = rest.len() - keep;
+                                self.emit(&rest[..cut], false, events);
+                                self.carry = rest[cut..].to_string();
+                                self.carry_marked = false;
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    let fence_pos = if marked { None } else { find_line_start_fence(rest, self.mid_line) };
+                    let tag_match = [TagKind::Think, TagKind::Thought]
+                        .into_iter()
+                        .filter_map(|k| rest.find(k.open()).map(|at| (at, k)))
+                        .min_by_key(|(at, _)| *at);
+                    match (fence_pos, tag_match) {
+                        (Some(fpos), Some((tpos, _))) if fpos < tpos => {
+                            let end = fpos + 3;
+                            self.emit(&rest[..end], false, events);
+                            self.fence_open = true;
+                            rest = &rest[end..];
+                        }
+                        (Some(fpos), None) => {
+                            let end = fpos + 3;
+                            self.emit(&rest[..end], false, events);
+                            self.fence_open = true;
+                            rest = &rest[end..];
+                        }
+                        (_, Some((tpos, kind))) => {
+                            self.emit(&rest[..tpos], marked, events);
+                            self.state = if marked {
+                                Tagged::OpenedInThought(kind)
+                            } else {
+                                Tagged::Thought(kind)
+                            };
+                            rest = &rest[tpos + kind.open().len()..];
+                        }
+                        (None, None) => {
+                            let mut keep = trailing_tag_prefix(rest, &[THINK_OPEN, THOUGHT_OPEN]);
+                            if !marked {
+                                keep = keep.max(trailing_fence_prefix(rest, self.mid_line));
+                            }
+                            let cut = rest.len() - keep;
+                            self.emit(&rest[..cut], marked, events);
+                            self.carry = rest[cut..].to_string();
+                            self.carry_marked = marked;
+                            return;
+                        }
+                    }
                 }
-                None => {
-                    // Hold what may be the start of the tag.
-                    let keep = (1..tag.len()).rev().find(|&n| rest.ends_with(&tag[..n])).unwrap_or(0);
-                    let cut = rest.len() - keep;
-                    self.emit(&rest[..cut], marked, events);
-                    self.carry = rest[cut..].to_string();
-                    self.carry_marked = marked;
-                    return;
+                Tagged::Thought(kind) | Tagged::OpenedInThought(kind) => {
+                    let close = kind.close();
+                    match rest.find(close) {
+                        Some(at) => {
+                            self.emit(&rest[..at], marked, events);
+                            self.state = Tagged::Answer;
+                            if !marked {
+                                self.mid_line = false;
+                            }
+                            rest = &rest[at + close.len()..];
+                        }
+                        None => {
+                            let keep = trailing_tag_prefix(rest, &[close]);
+                            let cut = rest.len() - keep;
+                            self.emit(&rest[..cut], marked, events);
+                            self.carry = rest[cut..].to_string();
+                            self.carry_marked = marked;
+                            return;
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// Before whatever comes next, and at the end: a held `<` was just text.
+    /// Before whatever comes next, and at the end: a held `<` or `` ` `` was just text.
     pub(crate) fn flush(&mut self, events: &mut Vec<LlmEvent>) {
         let carry = std::mem::take(&mut self.carry);
         self.emit(&carry, self.carry_marked, events);
     }
 
-    fn emit(&self, piece: &str, marked: bool, events: &mut Vec<LlmEvent>) {
+    fn emit(&mut self, piece: &str, marked: bool, events: &mut Vec<LlmEvent>) {
         if piece.is_empty() {
             return;
         }
-        events.push(if marked || self.state == Tagged::Thought {
-            LlmEvent::ReasoningDelta(piece.to_string())
+        if marked || matches!(self.state, Tagged::Thought(_)) {
+            events.push(LlmEvent::ReasoningDelta(piece.to_string()));
         } else {
-            LlmEvent::TextDelta(piece.to_string())
-        });
+            self.mid_line = !piece.ends_with('\n');
+            events.push(LlmEvent::TextDelta(piece.to_string()));
+        }
     }
 }
 
@@ -250,20 +411,6 @@ impl ChunkParser {
             self.lost = true;
         }
         events
-    }
-
-    pub(crate) fn measurement(&self, usage: &crate::types::Usage) -> crate::types::CompletionMeasurement {
-        use crate::types::CompletionMeasurement::{Text, Unavailable};
-        if self.unsafe_measurement || !self.done || self.raw_text.is_empty() { return Unavailable; }
-        usage.completion.filter(|n| *n >= 0).map_or(Unavailable, Text)
-    }
-
-    pub(crate) fn calibrate(&self, model: &str, usage: &crate::types::Usage) {
-        if let crate::types::CompletionMeasurement::Text(tokens) = self.measurement(usage) {
-            if tokens > 0 {
-                crate::tokenizer::note_measured(model, &self.raw_text, tokens as usize);
-            }
-        }
     }
 
     /// The body ended without `[DONE]` or a finish reason: a held `<` was text.
@@ -348,18 +495,33 @@ impl ChunkParser {
             // of them must not hide the number in the next.
             let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_i64).filter(|n| *n >= 0);
             let cache_written = usage.get("cache_creation_input_tokens").and_then(Value::as_i64).filter(|n| *n >= 0);
-            let cached = usage
+            let openai_cached = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(Value::as_i64)
                 .or_else(|| usage.get("cached_tokens").and_then(Value::as_i64))
-                .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_i64))
+                .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_i64));
+            let cached = openai_cached
                 .or(cache_read)
                 .or_else(|| timings.map(|(_, cached)| cached));
-            // Anthropic-style fields report uncached input separately, even
-            // when the cache hit is smaller than that input.
+            // OpenAI gateways (LiteLLM, OpenRouter, etc.) already include cached
+            // tokens inside `prompt_tokens` even when forwarding Anthropic's
+            // `cache_read_input_tokens`. Only add cache fields when the usage is
+            // Anthropic-style (`input_tokens`) or when `prompt_tokens` is smaller
+            // than the cache counts (proving uncached-only reporting).
+            let anthropic_style = usage.get("input_tokens").is_some() && openai_cached.is_none();
+            let total_tokens = usage.get("total_tokens").and_then(Value::as_i64).filter(|n| *n >= 0);
+            let total_matches_prompt = matches!((prompt, completion, total_tokens), (Some(p), Some(c), Some(t)) if p.saturating_add(c) == t);
             if let Some(p) = prompt.filter(|n| *n >= 0) {
-                prompt = Some(p.saturating_add(cache_read.unwrap_or(0)).saturating_add(cache_written.unwrap_or(0)));
+                let read = cache_read.unwrap_or(0);
+                let written = cache_written.unwrap_or(0);
+                let extra = read.saturating_add(written);
+                if extra > 0
+                    && !total_matches_prompt
+                    && (anthropic_style || p < read || (openai_cached.is_none() && p < written))
+                {
+                    prompt = Some(p.saturating_add(extra));
+                }
             }
             let mtp = mtp.or_else(|| {
                 let details = usage.get("completion_tokens_details")?;
@@ -430,23 +592,6 @@ impl ChunkParser {
                 // A reply that was not streamed has a message instead of a delta.
                 let key = if choice.get("delta").is_some() { "delta" } else { "message" };
                 if let Some(delta) = choice.get_mut(key) {
-                    let prev_len = self.raw_text.len();
-                    if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                        self.raw_text.push_str(text);
-                    }
-                    if !self.unsafe_measurement {
-                        let mut scan_from = prev_len.saturating_sub(THOUGHT_OPEN.len().saturating_sub(1));
-                        while scan_from > 0 && !self.raw_text.is_char_boundary(scan_from) {
-                            scan_from -= 1;
-                        }
-                        if delta.get("tool_calls").is_some_and(|calls| !calls.is_null())
-                            || delta.get("function_call").is_some_and(|call| !call.is_null())
-                            || ["reasoning", "reasoning_content", "reasoning_details"].iter().any(|key| delta.get(*key).is_some_and(|v| !v.is_null()))
-                            || self.raw_text[scan_from..].contains(THOUGHT_OPEN)
-                        {
-                            self.unsafe_measurement = true;
-                        }
-                    }
                     self.delta(delta, events);
                 }
                 if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str).filter(|r| !r.is_empty()) {
@@ -456,12 +601,7 @@ impl ChunkParser {
             }
         }
         for event in usage {
-            if let LlmEvent::Usage(mut usage) = event {
-                // The adapter pairs raw output, before the loop extracts calls
-                // or trims repeated continuation prefixes. Hidden output is not
-                // a measurement of the visible answer.
-                self.unsafe_measurement |= v.pointer("/usage/completion_tokens_details/reasoning_tokens").and_then(Value::as_i64).is_some_and(|n| n > 0);
-                usage.completion_measurement = self.measurement(&usage);
+            if let LlmEvent::Usage(usage) = event {
                 events.push(LlmEvent::Usage(usage.normalized()));
             }
         }
@@ -860,12 +1000,13 @@ impl TextToolScanner {
         open
     }
 
-    fn in_fence_at(&self, pos: usize) -> bool {
-        self.fence_open_after(&self.buf[..pos])
+    fn fence_cursor(&self) -> FenceCursor<'_> {
+        FenceCursor::new(&self.buf, self.fence_open, self.mid_line)
     }
 
     fn find_outside_fence(&self, pat: &str) -> Option<usize> {
-        self.buf.match_indices(pat).map(|(p, _)| p).find(|&p| !self.in_fence_at(p))
+        let mut cursor = self.fence_cursor();
+        self.buf.match_indices(pat).map(|(p, _)| p).find(|&p| !cursor.in_fence_at(p))
     }
 
     fn calls_or_text(&self, body: &str, raw: String) -> Vec<ScannerEvent> {
@@ -904,6 +1045,7 @@ impl TextToolScanner {
     }
 
     fn find_bare_start(&self) -> Option<usize> {
+        let mut cursor = self.fence_cursor();
         let line_starts = std::iter::once(0)
             .filter(|_| !self.mid_line)
             .chain(self.buf.match_indices('\n').map(|(p, _)| p + 1));
@@ -918,7 +1060,7 @@ impl TextToolScanner {
                 || trimmed.strip_prefix('[').is_some_and(|after| {
                     is_tool_call_start(after) || after.trim_start().strip_prefix('{').is_some_and(is_tool_call_start)
                 }))
-                && !self.in_fence_at(at)
+                && !cursor.in_fence_at(at)
             {
                 return Some(start);
             }
@@ -968,6 +1110,7 @@ impl TextToolScanner {
         // line of its own with the key on the next (pretty-printed), or a
         // ```json fence whose call has not come yet. Once its start went out,
         // the rest was no longer at a line start and the call was never seen.
+        let mut cursor = self.fence_cursor();
         let line_starts = std::iter::once(0)
             .filter(|_| !self.mid_line)
             .chain(self.buf.match_indices('\n').map(|(p, _)| p + 1));
@@ -975,7 +1118,7 @@ impl TextToolScanner {
             if start >= self.buf.len() {
                 continue;
             }
-            if could_become_call(&self.buf[start..]) && !self.in_fence_at(start) {
+            if could_become_call(&self.buf[start..]) && !cursor.in_fence_at(start) {
                 hold = hold.max(self.buf.len() - start);
                 break;
             }
@@ -1032,41 +1175,51 @@ impl TextToolScanner {
         Some((rest[open..open + len].to_string(), START_CALL_FENCE.len() + open + len + close))
     }
 
-/// A bare call is an object or an array at the start of a line: the shape a
-/// model writes when the server has no native tool-call field. A `json` fence
-/// holding an object is an example; one holding an array is a batch of calls.
-fn find_bare(&self) -> Option<(String, usize)> {
-    let start = self.find_bare_start()?;
-    if start != 0 {
-        return None;
+    /// A bare call is an object or an array at the start of a line: the shape a
+    /// model writes when the server has no native tool-call field.
+    fn find_bare(&self) -> Option<(String, usize)> {
+        let start = self.find_bare_start()?;
+        if start != 0 {
+            return None;
+        }
+        let rest = &self.buf;
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let offset = rest.len() - trimmed.len();
+        let len = balanced_len(trimmed)?;
+        Some((trimmed[..len].to_string(), offset + len))
     }
-    let rest = &self.buf;
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    let offset = rest.len() - trimmed.len();
-    if let Some(after_fence) = trimmed.strip_prefix("```") {
-        let after_lang = after_fence.strip_prefix("json").unwrap_or(after_fence);
-        let header_len = after_lang.as_ptr() as usize - trimmed.as_ptr() as usize;
-        let (after_nl, nl_len) = if let Some(s) = after_lang.strip_prefix("\r\n") {
-            (s, 2)
-        } else {
-            let s = after_lang.strip_prefix('\n')?;
-            (s, 1)
-        };
-        let inner = after_nl.trim_start_matches([' ', '\t']);
-        let inner_offset = after_nl.len() - inner.len();
-        let json_len = balanced_len(inner)?;
-        let after_json = &inner[json_len..];
-        let close_fence_len = if let Some(p) = after_json.find("```") {
-            p + 3
-        } else {
-            0
-        };
-        let consumed = offset + header_len + nl_len + inner_offset + json_len + close_fence_len;
-        return Some((inner[..json_len].to_string(), consumed));
-    }
-    let len = balanced_len(trimmed)?;
-    Some((trimmed[..len].to_string(), offset + len))
 }
+
+/// Incremental fence-state cursor over `buf` so scanning multiple candidate
+/// positions in one pass stays O(N) instead of rescanning from byte 0.
+struct FenceCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    open: bool,
+    line_start: bool,
+}
+
+impl<'a> FenceCursor<'a> {
+    fn new(buf: &'a str, fence_open: bool, mid_line: bool) -> Self {
+        Self {
+            bytes: buf.as_bytes(),
+            pos: 0,
+            open: fence_open,
+            line_start: !mid_line,
+        }
+    }
+
+    fn in_fence_at(&mut self, target: usize) -> bool {
+        let target = target.min(self.bytes.len());
+        while self.pos < target {
+            if self.line_start && self.bytes[self.pos..].starts_with(b"```") {
+                self.open = !self.open;
+            }
+            self.line_start = self.bytes[self.pos] == b'\n';
+            self.pos += 1;
+        }
+        self.open
+    }
 }
 
 /// String-aware; None while the value is still open.
@@ -1220,12 +1373,18 @@ fn is_tool_call_start(s: &str) -> bool {
     TOOL_CALL_KEYS.iter().any(|c| trimmed.starts_with(c))
 }
 
-const TOOL_CALL_KEYS: [&str; 24] = [
-        "\"name\"", "'name'", "\"tool\"", "'tool'", "\"function\"", "'function'",
-        "\"ask_user\"", "'ask_user'", "\"run_shell\"", "'run_shell'",
-        "\"read_file\"", "'read_file'", "\"write_file\"", "'write_file'",
-        "\"edit_file\"", "'edit_file'", "\"patch_file\"", "'patch_file'",
-        "\"list_dir\"", "'list_dir'", "\"glob\"", "'glob'", "\"grep\"", "'grep'",
+const TOOL_CALL_KEYS: &[&str] = &[
+    "\"name\"", "'name'", "\"tool\"", "'tool'", "\"function\"", "'function'",
+    // Current FlashAgent tool names.
+    "\"read\"", "'read'", "\"edit\"", "'edit'", "\"search\"", "'search'",
+    "\"git\"", "'git'", "\"web\"", "'web'", "\"run_shell\"", "'run_shell'",
+    "\"plan\"", "'plan'", "\"memory\"", "'memory'", "\"task\"", "'task'",
+    "\"skill\"", "'skill'", "\"agent\"", "'agent'", "\"user_interaction\"", "'user_interaction'",
+    // Legacy / other-agent tool names.
+    "\"ask_user\"", "'ask_user'", "\"read_file\"", "'read_file'",
+    "\"write_file\"", "'write_file'", "\"edit_file\"", "'edit_file'",
+    "\"patch_file\"", "'patch_file'", "\"list_dir\"", "'list_dir'",
+    "\"glob\"", "'glob'", "\"grep\"", "'grep'",
 ];
 
 #[cfg(test)]
@@ -1336,14 +1495,17 @@ mod tests {
         let ev = p.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"}"}}]}}]}"#);
         assert!(matches!(&ev[0], LlmEvent::ToolCallDelta { id: Some(id), name: Some(name), .. } if id == "c1" && name == "read_file"), "{ev:?}");
         let mut d = SseDecoder::default();
-        assert_eq!(d.feed(b"data: A\r\n\r\ndata: B\r\n\r\n: ping\n\n"), vec!["A", "B"]);
+        assert_eq!(
+            d.feed(b"data: A\r\n\r\ndata: B\r\n\r\n: ping\n\n").unwrap(),
+            vec![(None, "A".to_string()), (None, "B".to_string())]
+        );
     }
 
     #[test]
     fn sse_decoder_handles_split_chunks() {
         let mut d = SseDecoder::default();
-        assert!(d.feed(b"data: {\"a\"").is_empty());
-        let got = d.feed(b":1}\n\ndata: [DONE]\n\n");
+        assert!(d.feed(b"data: {\"a\"").unwrap().is_empty());
+        let got: Vec<String> = d.feed(b":1}\n\ndata: [DONE]\n\n").unwrap().into_iter().map(|(_, d)| d).collect();
         assert_eq!(got, vec![r#"{"a":1}"#, "[DONE]"]);
     }
 
@@ -1351,9 +1513,9 @@ mod tests {
         let mut d = SseDecoder::default();
         let mut out = Vec::new();
         for piece in pieces {
-            out.extend(d.feed(piece));
+            out.extend(d.feed(piece).unwrap().into_iter().map(|(_, d)| d));
         }
-        out.extend(d.finish());
+        out.extend(d.finish().unwrap().into_iter().map(|(_, d)| d));
         out
     }
 
@@ -1385,9 +1547,9 @@ mod tests {
     #[test]
     fn the_last_event_is_delivered_even_without_a_closing_empty_line() {
         let mut d = SseDecoder::default();
-        assert_eq!(d.feed(b"data: {\"a\":1}\n\ndata: [DONE]"), vec![r#"{"a":1}"#]);
-        assert_eq!(d.finish(), vec!["[DONE]"]);
-        assert!(d.finish().is_empty(), "delivered once");
+        assert_eq!(d.feed(b"data: {\"a\":1}\n\ndata: [DONE]").unwrap(), vec![(None, r#"{"a":1}"#.to_string())]);
+        assert_eq!(d.finish().unwrap(), vec![(None, "[DONE]".to_string())]);
+        assert!(d.finish().unwrap().is_empty(), "delivered once");
         assert_eq!(sse_in_pieces(&[b"data: x\n"]), vec!["x"]);
     }
 
@@ -1400,11 +1562,11 @@ mod tests {
         let mut d = SseDecoder::default();
         let mut out = Vec::new();
         for byte in body.as_bytes() {
-            out.extend(d.feed(std::slice::from_ref(byte)));
+            out.extend(d.feed(std::slice::from_ref(byte)).unwrap().into_iter().map(|(_, d)| d));
         }
         assert_eq!(out, vec![text]);
         let many: String = (0..20_000).map(|i| format!("data: {i}\n\n")).collect();
-        assert_eq!(SseDecoder::default().feed(many.as_bytes()).len(), 20_000);
+        assert_eq!(SseDecoder::default().feed(many.as_bytes()).unwrap().len(), 20_000);
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
@@ -2098,6 +2260,56 @@ mod tests {
         assert_eq!(mtp.total_draft_tokens, 16);
         assert_eq!(mtp.accepted_draft_tokens, 13);
         assert!((mtp.acceptance_rate() - 81.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn think_and_thought_tags_split_across_chunks_and_ignore_fenced_code() {
+        let input = "<think>step 1</think>Answer\n```xml\n<think>literal</think>\n<thought>also literal</thought>\n```\n<thought>step 2</thought>End";
+        let chunk = |t: &str| serde_json::json!({ "choices": [ { "delta": { "content": t } } ] }).to_string();
+        for size in [1, 3, 7, input.len()] {
+            let mut p = ChunkParser::default();
+            let mut events = Vec::new();
+            for piece in pieces(input, size) {
+                events.extend(p.feed(&chunk(&piece)));
+            }
+            events.extend(p.feed("[DONE]"));
+            assert_eq!(reasoning_of(&events), "step 1step 2", "chunk size {size}");
+            assert_eq!(
+                text_of(&events),
+                "Answer\n```xml\n<think>literal</think>\n<thought>also literal</thought>\n```\nEnd",
+                "chunk size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_gateway_cache_read_is_not_double_counted_when_prompt_tokens_includes_it() {
+        // OpenAI/LiteLLM gateway echoing both prompt_tokens_details and cache_read_input_tokens.
+        let u = usage_of(
+            r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":900},"cache_read_input_tokens":900}}"#,
+        );
+        assert_eq!((u.prompt, u.cached), (Some(1000), Some(900)));
+
+        // OpenAI gateway with prompt_tokens >= cache_read_input_tokens and no input_tokens.
+        let u = usage_of(
+            r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"cache_read_input_tokens":800}}"#,
+        );
+        assert_eq!((u.prompt, u.cached), (Some(1000), Some(800)));
+
+        // OpenAI gateway with total_tokens confirming prompt_tokens already includes cache counts.
+        let u = usage_of(
+            r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"cache_read_input_tokens":600,"cache_creation_input_tokens":200}}"#,
+        );
+        assert_eq!((u.prompt, u.cached), (Some(1000), Some(600)));
+    }
+
+    #[test]
+    fn scanner_recognizes_current_flashagent_bare_tool_names() {
+        for tool in ["read", "edit", "search", "web", "run_shell", "plan", "memory", "task", "skill", "agent", "user_interaction"] {
+            let input = format!("\n{{\"{tool}\": {{\"arg\": 1}}}}");
+            let (_, calls) = scan(&[&input]);
+            assert_eq!(calls, vec![tool.to_string()], "tool {tool} was not recognized");
+        }
     }
 }
 

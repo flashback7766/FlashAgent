@@ -161,11 +161,6 @@ impl Fields {
     }
 }
 
-/// The host of an endpoint, without its port, scheme or path.
-fn host_of(url: &str) -> Option<&str> {
-    url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().filter(|h| !h.is_empty())
-}
-
 /// Where the API lives. A bare `http://host:port` means its `/v1`: that is
 /// where every local server that copies OpenAI serves it (LM Studio, vLLM,
 /// llama.cpp, Ollama, LocalAI, …), and several serve nothing at the root.
@@ -173,8 +168,7 @@ fn host_of(url: &str) -> Option<&str> {
 pub(crate) fn api_base(client: &Client) -> String {
     let base = client.base_url();
     let base = base.strip_suffix("/responses").unwrap_or(&base).to_string();
-    let has_path = base.split_once("://").map_or(base.as_str(), |(_, rest)| rest).contains('/');
-    if has_path { base } else { format!("{base}/v1") }
+    if crate::protocol::has_non_empty_path(&base) { base } else { format!("{base}/v1") }
 }
 
 pub(crate) fn headers(client: &Client) -> reqwest::header::HeaderMap {
@@ -209,7 +203,6 @@ pub(crate) async fn stream(
     let busy = client.busy();
     let url = format!("{}/chat/completions", api_base(client));
     let headers = headers(client);
-    let model = client.model();
     let mut learned = client.learned.read().clone();
     let known = learned.clone();
     let mut fields = learned.fields.unwrap_or(Fields::All);
@@ -265,12 +258,11 @@ pub(crate) async fn stream(
             }
         }
     };
-    Ok(pump(resp, busy, Decoder { model, ..Default::default() }))
+    Ok(pump(resp, busy, Decoder::default()))
 }
 
 #[derive(Default)]
 struct Decoder {
-    model: String,
     usage: Option<crate::types::Usage>,
     sse: SseDecoder,
     parser: ChunkParser,
@@ -278,6 +270,7 @@ struct Decoder {
     /// ignored `stream: true` and answered with one JSON reply.
     whole_reply: Option<bool>,
     reply: Vec<u8>,
+    saw_done: bool,
     failed: bool,
     malformed: Malformed,
 }
@@ -290,6 +283,7 @@ impl Decoder {
                 break;
             }
             if payload.trim() == "[DONE]" {
+                self.saw_done = true;
                 self.parser.end(&mut events);
                 continue;
             }
@@ -334,16 +328,29 @@ impl Decoder {
 
 impl WireDecoder for Decoder {
     fn feed(&mut self, bytes: &[u8]) -> Vec<Result<LlmEvent, LlmError>> {
+        if self.failed {
+            return Vec::new();
+        }
         if self.whole_reply.is_none() {
             let first = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).iter().find(|b| !b.is_ascii_whitespace());
             self.whole_reply = first.map(|&b| b == b'{');
         }
         if self.whole_reply == Some(true) {
+            if self.reply.len().saturating_add(bytes.len()) > crate::client::MAX_FRAME_BYTES {
+                self.reply.clear();
+                self.failed = true;
+                return vec![Err(LlmError::Stream("response body exceeded the byte limit".into()))];
+            }
             self.reply.extend_from_slice(bytes);
             return Vec::new();
         }
-        let payloads = self.sse.feed(bytes);
-        self.payloads(payloads)
+        match self.sse.feed(bytes) {
+            Ok(events) => self.payloads(events.into_iter().map(|(_, d)| d).collect()),
+            Err(err) => {
+                self.failed = true;
+                vec![Err(err)]
+            }
+        }
     }
 
     fn finish(&mut self) -> Vec<Result<LlmEvent, LlmError>> {
@@ -357,14 +364,18 @@ impl WireDecoder for Decoder {
                 reply.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
             }
         } else {
-            self.sse.finish()
+            match self.sse.finish() {
+                Ok(events) => events.into_iter().map(|(_, d)| d).collect(),
+                Err(err) => {
+                    self.failed = true;
+                    return vec![Err(err)];
+                }
+            }
         };
         let mut out = self.payloads(payloads);
         if !self.failed {
             out.extend(self.parser.finish().into_iter().map(Ok));
-            if let Some(mut usage) = self.usage.take() {
-                usage.completion_measurement = self.parser.measurement(&usage);
-                if !self.model.is_empty() { self.parser.calibrate(&self.model, &usage); }
+            if let Some(usage) = self.usage.take() {
                 out.push(Ok(LlmEvent::Usage(usage)));
             }
             // No finish reason and no `[DONE]`: the body stopped mid-answer.
@@ -380,6 +391,10 @@ impl WireDecoder for Decoder {
 
     fn saw_terminal(&self) -> bool {
         self.parser.saw_terminal()
+    }
+
+    fn stream_complete(&self) -> bool {
+        self.saw_done || self.failed
     }
 }
 
@@ -401,6 +416,10 @@ fn body_at(
         || current_profile.protocol == ThinkingProtocol::LmStudio
         || current_profile.protocol == ThinkingProtocol::BooleanFlag;
 
+    // Always replay `reasoning_content` across turns (not just the latest tool
+    // chain) so prompt/KV prefix caching stays warm on local servers
+    // (FlashInference/llama.cpp/vLLM) and cloud providers alike. Providers that
+    // reject `reasoning_content` in input messages are caught by `no_reasoning_replay`.
     let mut has_system = false;
     let mut msgs: Vec<serde_json::Value> = messages
         .iter()
@@ -484,7 +503,7 @@ fn body_at(
     // the ledger records nothing. Its host, not its protocol or its port: every
     // one of these servers speaks the same protocol, and the field is refused
     // by name elsewhere.
-    if host_of(&client.base_url()).is_some_and(|h| h.eq_ignore_ascii_case("openrouter.ai") || h.ends_with(".openrouter.ai")) {
+    if crate::protocol::host_matches(&client.base_url(), "openrouter.ai") {
         body["usage"] = serde_json::json!({ "include": true });
     }
 
@@ -603,21 +622,7 @@ async fn discover_gemini(client: &Client, generation: u64) -> Option<ServerDisco
 /// A server on this machine or network answers at once; a cloud API's list
 /// (OpenRouter's is 750 KB) needs seconds.
 fn listing_timeout(base: &str) -> Duration {
-    let rest = base.split_once("://").map_or(base, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host_port.strip_prefix('[') {
-        Some(inner) => inner.split(']').next().unwrap_or(""),
-        None => host_port.split(':').next().unwrap_or(""),
-    };
-    let near = host == "localhost"
-        || host.ends_with(".local")
-        || host.ends_with(".localhost")
-        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-            std::net::IpAddr::V6(v6) => v6.is_loopback(),
-        });
-    Duration::from_millis(if near { 1500 } else { 15_000 })
+    Duration::from_millis(if crate::protocol::is_local_url(base) { 1500 } else { 15_000 })
 }
 
 /// OpenCode serves one catalog for the console and one for Go, and neither
@@ -627,12 +632,12 @@ fn listing_timeout(base: &str) -> Duration {
 /// The host is the same, so the catalog is derived from it and a base copied
 /// out of the docs still lists its models.
 fn opencode_catalogs(base: &str) -> Vec<String> {
-    let Some(host) = host_of(base) else { return Vec::new() };
-    if host != "opencode.ai" && !host.ends_with(".opencode.ai") {
+    if !crate::protocol::host_matches(base, "opencode.ai") {
         // A lookalike in the path or another host is another server.
         return Vec::new();
     }
-    let path = base.split_once("://").map_or(base, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
+    let Some(parsed) = crate::protocol::parse_url(base) else { return Vec::new() };
+    let path = parsed.path().trim_start_matches('/');
     let catalog = if path.starts_with("inference/go/") {
         "inference/go/v1"
     } else if path.starts_with("inference/") {
@@ -640,8 +645,8 @@ fn opencode_catalogs(base: &str) -> Vec<String> {
     } else {
         return Vec::new();
     };
-    let scheme = base.split("://").next().filter(|s| *s == "http" || *s == "https").unwrap_or("https");
-    let url = format!("{scheme}://{host}/{catalog}/models");
+    let origin = crate::protocol::url_origin(base);
+    let url = format!("{origin}/{catalog}/models");
     // A base that is the catalog's own is already probed as `{base}/models`.
     (url != format!("{base}/models")).then_some(url).into_iter().collect()
 }
@@ -746,9 +751,6 @@ fn apply_listing(
     };
 
     let mut models = crate::thinking::parse_server_models(val);
-    if host_of(&client.base_url()).is_some_and(|h| h.eq_ignore_ascii_case("agentrouter.org")) {
-        crate::thinking::fill_agentrouter_metadata(&mut models);
-    }
     if let Some(extra) = extra_v0 {
         models = crate::thinking::merge_server_models(models, crate::thinking::parse_server_models(extra));
     }
@@ -758,65 +760,15 @@ fn apply_listing(
     client.settle_discovery(generation, models, kind, Some(url.to_string()))
 }
 
-/// The 1×1 is the control for the 64×64.
-const PROBE_TINY: &[u8] = &[
-    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1,
-    0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, 0, 0, 0, 12, b'I', b'D', b'A', b'T', 0x08,
-    0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0, 0,
-    0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-];
-
-/// Two requests, with and without a picture, give the difference; the 1×1
-/// is the control.
+/// Live probing via `/chat/completions` is disabled: sending synthetic base64
+/// PNG probes thrashes local KV caches and burns cloud credits.
 pub(crate) async fn measure_image_cost(
-client: &Client,
-probe_png: &[u8], width: u32, height: u32) -> Option<(f32, f32)> {
-    let _busy = client.busy();
-    let url = format!("{}/chat/completions", api_base(client));
-    let headers = headers(client);
-    let ask = |images: Vec<String>| {
-        let mut msg = ChatMessage::user("x");
-        msg.images = images;
-        serde_json::json!({
-            "model": client.model(),
-            "messages": [ {
-                "role": "user",
-                "content": if msg.images.is_empty() {
-                    serde_json::json!("x")
-                } else {
-                    serde_json::json!([
-                        { "type": "text", "text": "x" },
-                        { "type": "image_url", "image_url": { "url": msg.images[0] } }
-                    ])
-                }
-            } ],
-            "max_tokens": 1,
-            "stream": false,
-        })
-    };
-
-    let prompt_tokens = |v: &serde_json::Value| -> Option<f32> {
-        v.get("usage")?.get("prompt_tokens")?.as_f64().map(|n| n as f32)
-    };
-
-    let data_url = |bytes: &[u8]| format!("data:image/png;base64,{}", crate::base64_encode(bytes));
-
-    let plain: serde_json::Value = client.post(&url, &headers, &ask(Vec::new())).await.ok()?.json().await.ok()?;
-    let with_image: serde_json::Value =
-        client.post(&url, &headers, &ask(vec![data_url(probe_png)])).await.ok()?.json().await.ok()?;
-    let with_tiny: serde_json::Value =
-        client.post(&url, &headers, &ask(vec![data_url(PROBE_TINY)])).await.ok()?.json().await.ok()?;
-
-    let base = prompt_tokens(&plain)?;
-    let big = prompt_tokens(&with_image)? - base;
-    let tiny = prompt_tokens(&with_tiny)? - base;
-    if big <= 0.0 {
-        return None;
-    }
-    // A flat-rate model lands on per_pixel ≈ 0 by itself.
-    let pixels = (width as f32) * (height as f32);
-    let per_pixel = ((big - tiny) / pixels).max(0.0);
-    Some((per_pixel, tiny.max(0.0)))
+    _client: &Client,
+    _probe_png: &[u8],
+    _width: u32,
+    _height: u32,
+) -> Option<(f32, f32)> {
+    None
 }
 
 pub(crate) fn stream_error(v: &serde_json::Value) -> Option<String> {
@@ -1580,9 +1532,10 @@ mod tests {
         })
         .await;
         let b = client(format!("{url}/v1"), "deepseek-reasoner");
-        let mut earlier = ChatMessage::assistant("4");
-        earlier.reasoning = Some("2+2 is 4".into());
-        let history = [ChatMessage::user("2+2?"), earlier, ChatMessage::user("and 3+3?")];
+        let mut active = ChatMessage::assistant("");
+        active.reasoning = Some("let me run a tool".into());
+        active.tool_calls = vec![crate::types::ToolCall { id: "c1".into(), name: "read".into(), args_json: "{}".into() }];
+        let history = [ChatMessage::user("check a.rs"), active, ChatMessage::tool_result("c1", "ok")];
         let opts = TurnOptions { top_p: Some(0.9), ..Default::default() };
         for _ in 0..2 {
             assert_eq!(text_of(&collect(b.stream_with_options(&history, &[], &opts).await.unwrap()).await), "ok");
@@ -1590,6 +1543,46 @@ mod tests {
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 3, "one refusal, then never again");
         assert!(log[2].json()["top_p"].is_number(), "nothing else was given up: {}", log[2].body);
+    }
+
+    #[test]
+    fn reasoning_content_is_replayed_across_all_turns_to_preserve_kv_cache() {
+        let b = client("http://localhost:1234/v1", "qwen3-coder");
+        let mut old_step = ChatMessage::assistant("");
+        old_step.reasoning = Some("old tool thought".into());
+        old_step.tool_calls = vec![crate::types::ToolCall { id: "c0".into(), name: "read".into(), args_json: "{}".into() }];
+        let mut old_reply = ChatMessage::assistant("Done with turn 1.");
+        old_reply.reasoning = Some("old final thought".into());
+
+        let mut active_step = ChatMessage::assistant("");
+        active_step.reasoning = Some("current turn thought".into());
+        active_step.tool_calls = vec![crate::types::ToolCall { id: "c1".into(), name: "read".into(), args_json: "{}".into() }];
+
+        let history = [
+            ChatMessage::user("turn 1"),
+            old_step,
+            ChatMessage::tool_result("c0", "file1"),
+            old_reply,
+            ChatMessage::user("turn 2"),
+            active_step,
+            ChatMessage::tool_result("c1", "file2"),
+        ];
+        let payload = body(&b, &history, &[], &TurnOptions::default());
+        let msgs = payload["messages"].as_array().unwrap();
+        // Skip optional synthetic system prompt at index 0 if present.
+        let assistants: Vec<&serde_json::Value> = msgs.iter().filter(|m| m["role"] == "assistant").collect();
+        assert_eq!(assistants.len(), 3);
+        assert_eq!(assistants[0]["reasoning_content"], "old tool thought", "prior tool-call step must keep reasoning_content for KV cache");
+        assert_eq!(assistants[1]["reasoning_content"], "old final thought", "prior completed reply must keep reasoning_content for KV cache");
+        assert_eq!(assistants[2]["reasoning_content"], "current turn thought", "active tool-call chain keeps reasoning_content");
+    }
+
+    #[tokio::test]
+    async fn measure_image_cost_does_not_fire_http_probes() {
+        let (url, log) = test_server::serve(|_| ("200 OK", "application/json", "{}".into())).await;
+        let b = client(format!("{url}/v1"), "m");
+        assert_eq!(b.measure_image_cost(&[0u8; 16], 64, 64).await, None);
+        assert!(log.lock().unwrap().is_empty(), "must never send live HTTP probes");
     }
 
     #[tokio::test]

@@ -77,9 +77,9 @@ struct RawStep {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawPlanArgs {
-    #[serde(default, alias = "action")]
+    #[serde(default)]
     action: Option<String>,
-    #[serde(default, alias = "plan", alias = "todos", alias = "items")]
+    #[serde(default, alias = "plan", alias = "todos")]
     items: Option<Vec<serde_json::Value>>,
     #[serde(default, alias = "step", alias = "item", alias = "targets", alias = "ids")]
     steps: Option<serde_json::Value>,
@@ -118,11 +118,12 @@ fn values_to_list(val: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
 }
 
 /// One step's reference, read out of `done`/`in_progress`/`pending` arguments:
-/// a number is a 0-based index, a string is text (or numeric index), and an
-/// object wrapper like `{"step": ...}` is unwrapped cleanly.
+/// a number is a 1-based index (0 is treated as 1 for compatibility), a string
+/// is text (or numeric index), and an object wrapper like `{"step": ...}` is
+/// unwrapped cleanly.
 fn step_ref(value: &serde_json::Value) -> Option<StepRef> {
     if let Some(n) = value.as_u64() {
-        return Some(StepRef::Index(n as usize));
+        return Some(StepRef::Index((n as usize).saturating_sub(1)));
     }
     if let Some(s) = value.as_str() {
         let text = sanitize_step_text(s);
@@ -145,45 +146,33 @@ fn step_ref(value: &serde_json::Value) -> Option<StepRef> {
 /// Read the call. `None` when the arguments do not parse (a bad call).
 pub fn parse_plan_args(args_json: &str) -> Option<PlanAction> {
     fn read(value: serde_json::Value) -> Option<PlanAction> {
-        let raw: RawPlanArgs = match serde_json::from_value(value) {
-            Ok(raw) => raw,
-            Err(_) => return None,
-        };
+        let raw: RawPlanArgs = serde_json::from_value(value).ok()?;
         let action = raw.action.as_deref().map(|s| s.trim().to_ascii_lowercase());
         let step_values = values_to_list(raw.steps.as_ref());
         let collect_steps = |vals: &[serde_json::Value]| -> Vec<PlanStep> {
             vals.iter().filter_map(step_from_value).collect()
         };
-        let items_vec = raw.items.as_deref().map(collect_steps).unwrap_or_default();
-        let steps_list = if !items_vec.is_empty() {
-            items_vec.clone()
-        } else {
-            collect_steps(&step_values)
-        };
-        let collect_refs = || -> Vec<StepRef> {
+        let steps_list = raw
+            .items
+            .as_deref()
+            .map(collect_steps)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| collect_steps(&step_values));
+        let mark = |status: PlanStatus| -> Option<PlanAction> {
             let mut refs: Vec<StepRef> = step_values.iter().filter_map(step_ref).collect();
             if refs.is_empty() {
                 if let Some(items) = &raw.items {
                     refs = items.iter().filter_map(step_ref).collect();
                 }
             }
-            refs
+            (!refs.is_empty()).then_some(PlanAction::Mark { status, refs })
         };
         match action.as_deref() {
             Some("create" | "new" | "start") => Some(PlanAction::Create(steps_list)),
             Some("change" | "update" | "edit" | "replace") => Some(PlanAction::Change(steps_list)),
-            Some("done" | "complete" | "completed") => {
-                let refs = collect_refs();
-                (!refs.is_empty()).then_some(PlanAction::Mark { status: PlanStatus::Completed, refs })
-            }
-            Some("in_progress" | "in-progress" | "start step" | "begin" | "doing") => {
-                let refs = collect_refs();
-                (!refs.is_empty()).then_some(PlanAction::Mark { status: PlanStatus::InProgress, refs })
-            }
-            Some("pending" | "todo" | "uncheck") => {
-                let refs = collect_refs();
-                (!refs.is_empty()).then_some(PlanAction::Mark { status: PlanStatus::Pending, refs })
-            }
+            Some("done" | "complete" | "completed") => mark(PlanStatus::Completed),
+            Some("in_progress" | "in-progress" | "start step" | "begin" | "doing") => mark(PlanStatus::InProgress),
+            Some("pending" | "todo" | "uncheck") => mark(PlanStatus::Pending),
             Some("clear" | "reset") => Some(PlanAction::Clear),
             None if raw.items.is_some() || raw.steps.is_some() => {
                 Some(if steps_list.is_empty() { PlanAction::Clear } else { PlanAction::Change(steps_list) })
@@ -200,16 +189,17 @@ fn find_step_index(steps: &[PlanStep], r: &StepRef) -> Option<usize> {
         StepRef::Index(i) => (*i < steps.len()).then_some(*i),
         StepRef::Text(text) => {
             let trimmed = text.trim();
+            if let Ok(n) = trimmed.strip_prefix('#').unwrap_or(trimmed).parse::<usize>() {
+                let idx = n.saturating_sub(1);
+                if idx < steps.len() {
+                    return Some(idx);
+                }
+            }
             if let Some(i) = steps.iter().position(|s| s.text == trimmed) {
                 return Some(i);
             }
             if let Some(i) = steps.iter().position(|s| s.text.trim().eq_ignore_ascii_case(trimmed)) {
                 return Some(i);
-            }
-            if let Ok(i) = trimmed.strip_prefix('#').unwrap_or(trimmed).parse::<usize>() {
-                if i < steps.len() {
-                    return Some(i);
-                }
             }
             if trimmed.chars().count() >= 3 {
                 let needle = trimmed.to_ascii_lowercase();
@@ -359,36 +349,6 @@ pub fn run_plan_stateful(state: &mut Vec<PlanStep>, args_json: &str) -> Result<S
     }
 }
 
-/// Runs a call. The UI applies every call to its own copy; stateless callers
-/// get confirmation of what parsed.
-pub fn run_plan(args_json: &str) -> Result<String, ToolError> {
-    let Some(action) = parse_plan_args(args_json) else {
-        return Err(ToolError::Other(
-            "plan needs `action` (create, change, done, in_progress, pending or clear); create and change take `items`, mark actions take `steps`".into(),
-        ));
-    };
-    match action {
-        PlanAction::Clear => Ok("Plan cleared".to_string()),
-        PlanAction::Create(steps) if steps.is_empty() => {
-            Err(ToolError::Other("plan create needs `items`: a list of {text, status}".into()))
-        }
-        PlanAction::Create(steps) => Ok(format!("Plan created: {} step(s)", steps.len())),
-        PlanAction::Change(steps) => {
-            let done = steps.iter().filter(|s| s.status == PlanStatus::Completed).count();
-            let doing = steps.iter().filter(|s| s.status == PlanStatus::InProgress).count();
-            Ok(format!("Plan changed: {} step(s) ({done} done, {doing} in progress)", steps.len()))
-        }
-        PlanAction::Mark { status, refs } => {
-            let what = match status {
-                PlanStatus::Completed => "done",
-                PlanStatus::InProgress => "in progress",
-                PlanStatus::Pending => "pending",
-            };
-            Ok(format!("Marked {} step(s) {}", refs.len(), what))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,14 +411,15 @@ mod tests {
 
     #[test]
     fn the_answers_say_what_happened() {
-        assert_eq!(run_plan(r#"{"action":"create","items":[{"text":"a"},{"text":"b"}]}"#).unwrap(), "Plan created: 2 step(s)");
-        assert!(run_plan(r#"{"action":"change","items":[{"text":"a","status":"done"},{"text":"b"}]}"#)
+        let mut state = Vec::new();
+        assert!(run_plan_stateful(&mut state, r#"{"action":"create","items":[{"text":"a"},{"text":"b"}]}"#).unwrap().starts_with("Plan created: 2 step(s)"));
+        assert!(run_plan_stateful(&mut state, r#"{"action":"change","items":[{"text":"a","status":"done"},{"text":"b"}]}"#)
             .unwrap()
             .contains("1 done"));
-        assert_eq!(run_plan(r#"{"action":"done","steps":["a"]}"#).unwrap(), "Marked 1 step(s) done");
-        assert_eq!(run_plan(r#"{"action":"clear"}"#).unwrap(), "Plan cleared");
-        assert!(run_plan(r#"{}"#).is_err());
-        assert!(run_plan(r#"{"action":"create"}"#).is_err(), "a create without items makes no plan");
+        assert!(run_plan_stateful(&mut state, r#"{"action":"done","steps":["a"]}"#).unwrap().starts_with("Marked 1 step(s) done"));
+        assert_eq!(run_plan_stateful(&mut state, r#"{"action":"clear"}"#).unwrap(), "Plan cleared");
+        assert!(run_plan_stateful(&mut state, r#"{}"#).is_err());
+        assert!(run_plan_stateful(&mut state, r#"{"action":"create"}"#).is_err(), "a create without items makes no plan");
     }
 
     #[test]

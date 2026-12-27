@@ -1791,7 +1791,7 @@ mod tests {
         // check that grades a fragment of the contract cannot tell whether the
         // contract works.
         assert!(systems.iter().all(|s| s.contains("HOW TO WORK:")), "{systems:?}");
-        assert!(systems.iter().all(|s| s.contains("CALLING TOOLS:")), "{systems:?}");
+        assert!(systems.iter().all(|s| s.contains("TOOLS:")), "{systems:?}");
     }
 
     #[test]

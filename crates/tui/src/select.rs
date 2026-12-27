@@ -446,9 +446,13 @@ impl<T> SelectMenu<T> {
             let end = (start + page_size).min(total_matches);
 
             let pad_row_bg = |content: &str| -> String {
+                const ROW_BG: &str = "\x1b[48;2;38;36;33m";
                 let clipped = crate::tool_views::clip_ellipsis(content, inner_w);
                 let pad = inner_w.saturating_sub(visible_width(&clipped));
-                format!("{border_color}│{reset}\x1b[48;2;38;36;33m{clipped}{}\x1b[49m{border_color}│{reset}", " ".repeat(pad))
+                // Inner resets (`\x1b[0m`) clear the background too; restore the
+                // highlight fill after each reset so the whole selected row stays lit.
+                let kept = clipped.replace("\x1b[0m", &format!("\x1b[0m{ROW_BG}"));
+                format!("{border_color}│{reset}{ROW_BG}{kept}{}\x1b[49m{border_color}│{reset}", " ".repeat(pad))
             };
 
             if start > 0 {

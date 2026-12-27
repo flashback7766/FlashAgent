@@ -158,6 +158,7 @@ impl MockServer {
 
     /// Side answers (the recap) arrive a word every `per_word`, so a scenario
     /// can act while one is still being written.
+    #[allow(dead_code)]
     pub fn slow_side_requests(&self, per_word: Duration) {
         *self.side.per_word.lock().unwrap() = Some(per_word);
     }
@@ -185,6 +186,7 @@ impl MockServer {
 
     /// Side requests abandoned while writing whose body named `needle`, so a test
     /// waiting on one kind is not satisfied by the app dropping another.
+    #[allow(dead_code)]
     pub fn side_requests_dropped_for(&self, needle: &str) -> usize {
         self.side.dropped.lock().unwrap().iter().filter(|body| body.contains(needle)).count()
     }

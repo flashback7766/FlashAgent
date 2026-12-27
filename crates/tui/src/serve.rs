@@ -2028,6 +2028,7 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
             reasoning_supported,
             local: !remote,
             orchestrator_role: None,
+            skills: Vec::new(),
             // B5: the room's language and tone, said once. The bot glues no
             // per-turn language lines any more — the prefix carries them.
             room_directive: profile.map(|p| p.language_directive.to_string()),

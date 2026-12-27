@@ -13,6 +13,7 @@ impl App {
     pub(crate) fn refresh_welcome_state(&mut self, source: &BackendSource, mood: MascotMood) {
         let card = self.welcome_lines(source, mood, None, 1.0);
         self.chat.update_welcome_card_state(card);
+        self.renderer.mark_dirty();
     }
 
     /// The card as it stands now: model, provider, level and the rest.
@@ -23,7 +24,7 @@ impl App {
         width: Option<usize>,
         reveal: f32,
     ) -> flashagent_tui::WelcomeRender {
-        let (w, h) = crossterm::terminal::size().unwrap_or((100, 24));
+        let (w, h) = self.last_term_size;
         let th_sum = thinking_summary_str(source, &self.current_effort);
         let model_display = self.model_display(source, &self.current_model);
         let orch_label = self.config.active_orchestrator_preset().map(|p| {
@@ -69,19 +70,10 @@ impl App {
             return;
         }
         let card = self.welcome_lines(source, mood, width, reveal_progress.unwrap_or(1.0));
-        // Only the rows that changed are drawn; nothing to ask for.
+        // Only the rows that changed are drawn; mark dirty so the next frame diffs them.
         self.chat.update_welcome_card(card);
+        self.renderer.mark_dirty();
     }
-}
-
-/// Smooth eased start-up assembly progress (`0.0..=1.0`). `None` once settled.
-pub(crate) fn welcome_reveal_progress(started_at: std::time::Instant) -> Option<f32> {
-    if !flashagent_tui::anim::enabled() {
-        return None;
-    }
-    const DURATION_MS: f32 = 850.0;
-    let elapsed = started_at.elapsed().as_millis() as f32;
-    (elapsed < DURATION_MS).then(|| flashagent_tui::anim::ease_out(elapsed / DURATION_MS))
 }
 
 /// Wrapped, never clipped; long whitespace runs are made visible so padding

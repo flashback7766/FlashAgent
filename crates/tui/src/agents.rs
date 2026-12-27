@@ -71,15 +71,9 @@ struct Child {
     phase: ChildPhase,
     usage: ChildUsage,
     done: Option<DoneReason>,
-    /// What the parent made of this child's report, once it has checked it.
-    /// `None` while the report is unchecked, which is the state a reader most
-    /// needs to see: a claim nobody has looked at yet.
-    review: Option<flashagent_core::ReviewVerdict>,
     /// The full report, once it arrives. Kept after the row closes so `/agents`
     /// can still show what the child said.
     answer: Option<String>,
-    /// What the parent checked, in the parent's words, when a review arrived.
-    review_note: Option<String>,
     /// The child's own transcript, built from its events: steps, tool calls,
     /// thoughts and the report. This is what the detail panel shows.
     chat: ChatView,
@@ -121,9 +115,7 @@ impl AgentTree {
                 doing: c.doing.clone(),
                 usage: c.usage,
                 done: c.done,
-                review: c.review,
                 answer: c.answer.clone(),
-                review_note: c.review_note.clone(),
                 seconds: c.seconds(),
             })
             .collect()
@@ -202,16 +194,6 @@ impl AgentTree {
         chat_changed
     }
 
-    /// The parent checked this child's report and said so. The row says what it
-    /// made of it, so a report is never read as a finding on its own.
-    pub fn record_review(&mut self, id: &str, verdict: flashagent_core::ReviewVerdict, note: &str) {
-        if let Some(child) = self.children.get_mut(id) {
-            child.review = Some(verdict);
-            child.review_note = Some(note.to_string());
-            child.chat.push_line(LineKind::System, format!("review: {} — {note}", verdict.describe()));
-        }
-    }
-
     /// The child's final report: kept in the tree and in its transcript.
     pub fn record_answer(&mut self, id: &str, answer: &str) {
         if let Some(child) = self.children.get_mut(id) {
@@ -270,9 +252,6 @@ impl AgentTree {
                 "{outcome} in {seconds}s",
                 &[("outcome", outcome(done)), ("seconds", &child.seconds().to_string())],
             ));
-        }
-        if let Some(review) = child.review {
-            parts.push(review.describe().to_string());
         }
 
         // The counters are appended while they still fit; what the child is
@@ -370,9 +349,7 @@ impl AgentTree {
                     phase: ChildPhase::Waiting,
                     usage: ChildUsage::default(),
                     done: None,
-                    review: None,
                     answer: None,
-                    review_note: None,
                     chat: ChatView::default(),
                     started: Instant::now(),
                     finished_secs: None,
@@ -488,9 +465,7 @@ pub struct AgentRow {
     pub doing: String,
     pub usage: ChildUsage,
     pub done: Option<DoneReason>,
-    pub review: Option<flashagent_core::ReviewVerdict>,
     pub answer: Option<String>,
-    pub review_note: Option<String>,
     pub seconds: u64,
 }
 

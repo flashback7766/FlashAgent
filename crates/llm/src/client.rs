@@ -89,6 +89,14 @@ pub(crate) trait WireDecoder: Send + 'static {
     /// without one was cut off, not finished, and saying `Done(Stop)` for it
     /// would commit half an answer to the history as if it were whole.
     fn saw_terminal(&self) -> bool;
+
+    /// Whether the protocol's final end-of-stream marker has been seen
+    /// (`[DONE]`, `message_stop`, `response.completed`, Ollama `done: true`),
+    /// so no further frames (including trailing usage) can arrive and the
+    /// pump can finish immediately without waiting for TCP EOF.
+    fn stream_complete(&self) -> bool {
+        false
+    }
 }
 
 /// Frames in a row that were not JSON. One is a gateway's stray keepalive or
@@ -135,12 +143,7 @@ impl Client {
             // deadline for the response as a whole. The agent name is not
             // decoration: OpenCode's gateway refuses traffic that does not say
             // who is speaking, and reqwest sends no User-Agent by itself.
-            http: reqwest::Client::builder()
-                .user_agent(user_agent())
-                .connect_timeout(Duration::from_secs(3))
-                .read_timeout(Duration::from_secs(300))
-                .build()
-                .unwrap_or_default(),
+            http: build_http_client(),
             profile: RwLock::new(None),
             discovery: RwLock::new(None),
             working_models_url: RwLock::new(None),
@@ -347,6 +350,12 @@ impl Client {
     /// Only the kind of server, read without copying the model list beside it.
     pub fn discovery_kind(&self) -> Option<crate::thinking::ServerKind> {
         self.discovery.read().as_ref().map(|d| d.kind)
+    }
+
+    /// Reads metadata for `model` from the cached discovery without cloning
+    /// the model list (which can be ~750 KB on cloud gateways).
+    pub(crate) fn discovered_model_map<T>(&self, model: &str, f: impl FnOnce(&DiscoveredModel) -> T) -> Option<T> {
+        self.discovery.read().as_ref().and_then(|d| d.model(model)).map(f)
     }
 
     /// Also checks `active_model`: some servers do not list the loaded model in
@@ -576,6 +585,23 @@ impl Client {
     }
 }
 
+/// Builds the shared HTTP client with explicit timeouts intact. If a custom
+/// `FLASHAGENT_USER_AGENT` contains invalid header bytes, falls back to the
+/// same timeout-configured client without the custom User-Agent rather than
+/// silently stripping timeouts via `Client::default()`.
+fn build_http_client() -> reqwest::Client {
+    let base = || {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(300))
+    };
+    base()
+        .user_agent(user_agent())
+        .build()
+        .or_else(|_| base().build())
+        .expect("failed to build HTTP client")
+}
+
 /// OpenCode's gateway asks third-party agents to name themselves, and reqwest
 /// sends no User-Agent of its own. The version is the release's when the
 /// release build pins one (`FLASHAGENT_VERSION`), the crate's otherwise.
@@ -592,22 +618,34 @@ fn user_agent() -> String {
 /// `opencode.ai` itself or a subdomain: the host whose Go routes refuse a
 /// request that carries no `x-opencode-session`.
 fn is_opencode_host(url: &str) -> bool {
-    let authority = url
-        .trim()
-        .split_once("://")
-        .map_or(url.trim(), |(_, rest)| rest)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    // A port is not part of the name: `opencode.ai:443` is the same host, and
-    // reading it whole dropped the session header on every such endpoint.
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or(authority)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    host == "opencode.ai" || host.ends_with(".opencode.ai")
+    crate::protocol::host_matches(url, "opencode.ai")
+}
+
+/// Shared non-cryptographic PRNG mixing wall clock, pid, and an atomic counter
+/// for session IDs, synthetic tool call IDs, and retry jitter.
+pub(crate) fn next_rand_u64() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let mut x =
+        nanos ^ ((std::process::id() as u64) << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 29;
+    x
+}
+
+/// Nine alphanumeric characters, unique per process: accepted by Mistral/Ollama
+/// templates as well as Gemini and OpenAI tool-call matching.
+pub(crate) fn random_call_id() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut n = next_rand_u64();
+    (0..9)
+        .map(|_| {
+            let c = ALPHABET[(n % ALPHABET.len() as u64) as usize] as char;
+            n /= ALPHABET.len() as u64;
+            c
+        })
+        .collect()
 }
 
 /// A conversation id for the session header, for when the app has not named
@@ -615,13 +653,7 @@ fn is_opencode_host(url: &str) -> bool {
 /// own as far as the gateway is concerned, and two of them must not share an
 /// id any more than two launches must.
 fn generated_session_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-    let mut x =
-        nanos ^ ((std::process::id() as u64) << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    x ^= x >> 33;
-    format!("fa-{x:016x}")
+    format!("fa-{:016x}", next_rand_u64())
 }
 
 /// The wait before retry number `attempt`, which is at least 1 in every
@@ -638,19 +670,9 @@ fn backoff(attempt: usize) -> Duration {
     Duration::from_millis(millis.saturating_sub(jitter(spread)))
 }
 
-/// A number in `0..bound`, without a dependency to draw it from: the clock
-/// and the address of the call, which differ between agents and between
-/// retries.
+/// A number in `0..bound`.
 fn jitter(bound: u64) -> u64 {
-    if bound == 0 {
-        return 0;
-    }
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-    let mut x = nanos ^ (bound.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    x ^= x >> 29;
-    x % bound
+    if bound == 0 { 0 } else { next_rand_u64() % bound }
 }
 
 /// How long one whole response may take, bytes or not. Generous: a slow local
@@ -681,6 +703,12 @@ pub(crate) fn pump(resp: reqwest::Response, busy: Busy, decoder: impl WireDecode
     pump_within(resp, busy, decoder, stream_deadline())
 }
 
+/// Brief drain window for trailing usage frames after a decoder emits `Done`
+/// without an explicit end-of-stream sentinel (e.g. OpenAI `finish_reason`
+/// before `[DONE]`, or Gemini `finishReason` before a trailing usage chunk).
+/// Bounds wait time so a stalled TCP connection never hangs the turn.
+const POST_TERMINAL_DRAIN: Duration = Duration::from_millis(500);
+
 /// [`pump`], with the deadline the caller wants.
 pub(crate) fn pump_within(resp: reqwest::Response, busy: Busy, mut decoder: impl WireDecoder, deadline: Duration) -> EventStream {
     let (tx, rx) = mpsc::channel::<Result<LlmEvent, LlmError>>(256);
@@ -691,12 +719,22 @@ pub(crate) fn pump_within(resp: reqwest::Response, busy: Busy, mut decoder: impl
         let mut usage: Option<crate::types::Usage> = None;
         let mut total_bytes = 0usize;
         let mut body = resp.bytes_stream();
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
         let read = async {
             loop {
-                let chunk = tokio::select! {
-                    biased;
-                    _ = tx.closed() => return,
-                    chunk = body.next() => chunk,
+                let chunk = if let Some(until) = drain_deadline {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        chunk = body.next() => chunk,
+                        _ = tokio::time::sleep_until(until) => break,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        chunk = body.next() => chunk,
+                    }
                 };
                 let Some(chunk) = chunk else { break };
                 let items = match chunk {
@@ -712,6 +750,12 @@ pub(crate) fn pump_within(resp: reqwest::Response, busy: Busy, mut decoder: impl
                 };
                 if !forward(&tx, items, &mut terminal, &mut usage).await {
                     return;
+                }
+                if decoder.stream_complete() {
+                    break;
+                }
+                if terminal.is_some() && drain_deadline.is_none() {
+                    drain_deadline = Some(tokio::time::Instant::now() + POST_TERMINAL_DRAIN);
                 }
             }
             if !forward(&tx, decoder.finish(), &mut terminal, &mut usage).await {
@@ -1324,5 +1368,48 @@ mod tests {
         assert!(llm.discovery().is_none());
         assert_eq!(llm.model(), "new-model", "the old server's model replaced the chosen one");
         assert!(llm.working_models_url.read().is_none());
+    }
+
+    #[tokio::test]
+    async fn done_is_emitted_promptly_even_when_server_holds_tcp_open_after_terminal_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            for frame in [
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n",
+            ] {
+                let chunked = format!("{:x}\r\n{frame}\r\n", frame.len());
+                let _ = sock.write_all(chunked.as_bytes()).await;
+            }
+            let _ = sock.flush().await;
+            // Hold the TCP connection open without sending `0\r\n\r\n` or FIN.
+            let _ = hold_rx.await;
+        });
+
+        let llm = Client::new(Endpoint::new(ApiProtocol::OpenAi, url, None), "m");
+        let mut stream = <Client as crate::LlmBackend>::stream(&llm, &[ChatMessage::user("hi")], &[])
+            .await
+            .unwrap();
+        let events: Vec<_> = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut out = Vec::new();
+            while let Some(item) = stream.next().await {
+                out.push(item.unwrap());
+            }
+            out
+        })
+        .await
+        .expect("stream hung waiting for TCP EOF after [DONE]");
+        assert!(events.contains(&LlmEvent::TextDelta("hi".into())));
+        assert!(events.iter().any(|e| matches!(e, LlmEvent::Usage(u) if u.prompt == Some(10))));
+        assert_eq!(events.last(), Some(&LlmEvent::Done(crate::types::FinishReason::Stop)));
     }
 }

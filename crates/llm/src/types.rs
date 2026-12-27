@@ -272,31 +272,3 @@ pub struct TurnOptions {
     /// same answer. `None`: the server picks one.
     pub seed: Option<u64>,
 }
-
-/// Used when the backend sends no usage: ~4 chars per token for Latin text,
-/// ~3.2 for Cyrillic.
-pub fn estimate_tokens(text: &str) -> i64 {
-    if text.is_empty() {
-        return 0;
-    }
-    let latinish = text
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace())
-        .count();
-    let other = text.chars().count() - latinish;
-    let tokens = (latinish as f64 / 4.0) + (other as f64 / 3.2);
-    (tokens.ceil() as i64).max(1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn estimate_is_monotonic_and_nonzero() {
-        assert_eq!(estimate_tokens(""), 0);
-        assert!(estimate_tokens("hello world") > 0);
-        assert!(estimate_tokens("hello world friendship") > 0);
-        assert!(estimate_tokens("a short") < estimate_tokens("a much longer sentence with words"));
-    }
-}

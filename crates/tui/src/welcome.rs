@@ -241,30 +241,9 @@ pub fn mascot_swift_lines_reveal(tick_n: usize, mood: MascotMood, reveal: f32) -
     out.try_into().expect("12 pixel rows make exactly 6 terminal rows")
 }
 
-/// Delicate flanking sparkle dust around Swift during idle/checking states.
-fn decorate_mascot_row(core: &str, row: usize, tick_n: usize, mood: MascotMood, width: usize) -> String {
-    if !crate::anim::enabled() || width < 32 || mood == MascotMood::Offline {
-        return center_cell(core, width);
-    }
-    let b = crate::anim::breathe(tick_n as u64 * 80 + row as u64 * 420, 3200);
-    let gold = crate::anim::Rgb(95, 90, 85).mix(crate::anim::Rgb(225, 175, 95), b);
-    let sky = crate::anim::Rgb(75, 85, 105).mix(crate::anim::Rgb(138, 180, 248), b);
-    let (left, right) = match row {
-        1 => (
-            if b > 0.58 { format!("{}◊{RESET}   ", gold.fg()) } else { format!("{}·{RESET}   ", sky.fg()) },
-            if b < 0.42 { format!("   {}◊{RESET}", sky.fg()) } else { "    ".to_string() },
-        ),
-        2 => (
-            if b < 0.35 { format!("{}·{RESET}     ", sky.fg()) } else { "      ".to_string() },
-            if b > 0.62 { format!("     {}·{RESET}", gold.fg()) } else { "      ".to_string() },
-        ),
-        4 => (
-            if b > 0.48 { format!("{}·{RESET}    ", gold.fg()) } else { "     ".to_string() },
-            if b > 0.55 { format!("    {}◊{RESET}", sky.fg()) } else { format!("    {}·{RESET}", gold.fg()) },
-        ),
-        _ => (String::new(), String::new()),
-    };
-    center_cell(&format!("{left}{core}{right}"), width)
+/// Centers Swift cleanly without stray asymmetrical sparkle glyphs.
+fn decorate_mascot_row(core: &str, _row: usize, _tick_n: usize, _mood: MascotMood, width: usize) -> String {
+    center_cell(core, width)
 }
 
 /// Drops whole parts instead of clipping mid-word. Parts are `(plain,
@@ -518,7 +497,7 @@ pub fn welcome_card(card: &WelcomeCard<'_>) -> WelcomeRender {
         if rendered.lines.len() <= budget {
             let mut rendered = rendered;
             if rendered.lines.len() < budget {
-                rendered.lines.push((LineKind::System, String::new()));
+                rendered.lines.push((LineKind::System, " ".to_string()));
             }
             return rendered;
         }
@@ -613,7 +592,7 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
     // room, animated mascot hero, crisp wordmark shimmer, 1-line clickable meta & hints.
     let generous_top = shape.two_column && height >= 26;
     if generous_top {
-        lines.push((LineKind::System, String::new()));
+        lines.push((LineKind::System, " ".to_string()));
     }
 
     // Compact cwd label gently above the mascot.
@@ -635,7 +614,7 @@ fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
     }
 
     if shape.two_column {
-        lines.push((LineKind::System, String::new()));
+        lines.push((LineKind::System, " ".to_string()));
     }
 
     // Wordmark line with smooth golden shimmer on startup / checking.

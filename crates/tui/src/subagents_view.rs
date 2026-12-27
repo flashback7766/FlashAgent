@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use flashagent_core::subagents::{KNOWN_ROLES, READ_ONLY_TOOLS, RESEARCH_TOOLS};
+use flashagent_core::subagents::{KNOWN_ROLES, READ_ONLY_TOOLS};
 use flashagent_core::{AppConfig, RoleModelSpec, SubagentModelTarget, SubagentProfile};
 
 use crate::{LineKind, RenderLine};
@@ -342,7 +342,7 @@ impl SubagentsView {
             name,
             description: crate::i18n::tr("Fast codebase explorer").to_string(),
             model_target: SubagentModelTarget::Executor,
-            tools: RESEARCH_TOOLS.iter().map(|s| (*s).to_string()).collect(),
+            tools: READ_ONLY_TOOLS.iter().map(|s| (*s).to_string()).collect(),
             max_steps: Some(8),
             timeout_secs: None,
             system_prompt: "Search the codebase quickly and report exact file paths and symbols.".to_string(),
@@ -797,17 +797,13 @@ impl SubagentsView {
 
 fn default_builtin_profile(role: &str) -> SubagentProfile {
     let tools: Vec<String> = match role {
-        "researcher" => RESEARCH_TOOLS.iter().map(|s| (*s).to_string()).collect(),
-        "coder" => Vec::new(),
+        flashagent_core::subagents::GENERAL_ROLE => Vec::new(),
         _ => READ_ONLY_TOOLS.iter().map(|s| (*s).to_string()).collect(),
     };
     SubagentProfile {
         name: role.to_string(),
         description: crate::i18n::tr(match role {
-            "researcher" => "Reads and searches codebase and web",
-            "coder" => "Writes code and runs tests",
-            "reviewer" => "Reviews code and reports issues",
-            "planner" => "Designs step-by-step plans",
+            flashagent_core::subagents::GENERAL_ROLE => "General-purpose agent with your tools",
             _ => "Subagent",
         })
         .to_string(),

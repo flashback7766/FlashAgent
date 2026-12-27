@@ -99,11 +99,11 @@ pub struct EffortMemory {
 impl EffortMemory {
     pub fn default_path() -> Option<PathBuf> {
         // Tests must never touch the real file.
-        if let Ok(exe) = std::env::current_exe() {
-            let exe = exe.to_string_lossy().to_string();
-            if exe.contains("/deps/") || exe.contains("\\deps\\") {
-                return Some(std::env::temp_dir().join("flashagent_test_effort.json"));
-            }
+        if crate::paths::is_test_runner() {
+            return Some(std::env::temp_dir().join(format!(
+                "flashagent_test_effort_{}.json",
+                std::process::id()
+            )));
         }
         std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))

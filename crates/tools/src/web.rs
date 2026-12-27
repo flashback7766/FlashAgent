@@ -31,44 +31,241 @@ fn starts_ci(hay: &str, needle: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-/// Drops script/style, strips tags, decodes common entities, collapses whitespace.
+/// Finds the closing `>` of a tag starting at `s[0] == '<'`, ignoring `>`
+/// inside single- or double-quoted attribute values.
+fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    s.find('>')
+}
+
+/// Extracts structured readable text from HTML: skips comments, script/style/
+/// noscript/svg, preserves newlines, headings, lists, links, and code blocks,
+/// and decodes common entities.
 pub(crate) fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 2);
+    let mut in_pre: usize = 0;
+    let mut pending_newlines: usize = 0;
+    let mut pending_space = false;
+    let mut active_link: Option<(String, usize)> = None;
+
+    let flush_ws = |out: &mut String, pending_newlines: &mut usize, pending_space: &mut bool| {
+        if out.is_empty() {
+            *pending_newlines = 0;
+            *pending_space = false;
+            return;
+        }
+        if *pending_newlines > 0 {
+            let count = (*pending_newlines).min(2);
+            for _ in 0..count {
+                out.push('\n');
+            }
+            *pending_newlines = 0;
+            *pending_space = false;
+        } else if *pending_space {
+            out.push(' ');
+            *pending_space = false;
+        }
+    };
+
     let mut i = 0;
     while i < html.len() {
         if html.as_bytes()[i] == b'<' {
             let rest = &html[i..];
-            let skip = if starts_ci(rest, "<script") {
-                find_ci(rest, "</script>").map(|p| p + "</script>".len())
-            } else if starts_ci(rest, "<style") {
-                find_ci(rest, "</style>").map(|p| p + "</style>".len())
-            } else {
-                rest.find('>').map(|p| p + 1)
-            };
-            match skip {
-                Some(end) => {
-                    i += end;
-                    out.push(' ');
+            if let Some(after_open) = rest.strip_prefix("<!--") {
+                match after_open.find("-->") {
+                    Some(end) => {
+                        i += 4 + end + 3;
+                        continue;
+                    }
+                    None => break,
                 }
-                None => break,
             }
+            let skip_block = if starts_ci(rest, "<script") {
+                Some("</script>")
+            } else if starts_ci(rest, "<style") {
+                Some("</style>")
+            } else if starts_ci(rest, "<noscript") {
+                Some("</noscript>")
+            } else if starts_ci(rest, "<svg") {
+                Some("</svg>")
+            } else {
+                None
+            };
+            if let Some(close_tag) = skip_block {
+                match find_ci(rest, close_tag) {
+                    Some(p) => {
+                        i += p + close_tag.len();
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let Some(end) = find_tag_end(rest) else {
+                break;
+            };
+            let raw_tag = &rest[1..end];
+            let trimmed_tag = raw_tag.trim();
+            let is_closing = trimmed_tag.starts_with('/');
+            let name_src = trimmed_tag.trim_start_matches('/').trim_start();
+            let tag_name: String = name_src
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+
+            match tag_name.as_str() {
+                "pre" => {
+                    if !is_closing {
+                        if in_pre == 0 {
+                            if !out.is_empty() {
+                                if !out.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                                if !out.ends_with("\n\n") {
+                                    out.push('\n');
+                                }
+                            }
+                            out.push_str("```\n");
+                            pending_newlines = 0;
+                            pending_space = false;
+                        }
+                        in_pre += 1;
+                    } else if in_pre > 0 {
+                        in_pre -= 1;
+                        if in_pre == 0 {
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str("```");
+                            pending_newlines = 2;
+                            pending_space = false;
+                        }
+                    }
+                }
+                "code" if in_pre == 0 => {
+                    if !is_closing {
+                        flush_ws(&mut out, &mut pending_newlines, &mut pending_space);
+                        out.push('`');
+                    } else {
+                        out.push('`');
+                    }
+                }
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if in_pre == 0 => {
+                    if !is_closing {
+                        let level = (tag_name.as_bytes()[1] - b'0') as usize;
+                        pending_newlines = pending_newlines.max(2);
+                        flush_ws(&mut out, &mut pending_newlines, &mut pending_space);
+                        for _ in 0..level {
+                            out.push('#');
+                        }
+                        out.push(' ');
+                    } else {
+                        pending_newlines = pending_newlines.max(2);
+                        pending_space = false;
+                    }
+                }
+                "a" if in_pre == 0 => {
+                    if !is_closing {
+                        if let Some(raw_href) = attribute(html, i, "href") {
+                            let href = decode_entities(raw_href.trim());
+                            let usable = href.starts_with("http://")
+                                || href.starts_with("https://")
+                                || href.starts_with('/');
+                            if usable && active_link.is_none() {
+                                flush_ws(&mut out, &mut pending_newlines, &mut pending_space);
+                                out.push('[');
+                                active_link = Some((href, out.len()));
+                            }
+                        }
+                    } else if let Some((href, start)) = active_link.take() {
+                        let label = out[start..].trim().to_string();
+                        if label.is_empty() {
+                            out.truncate(start.saturating_sub(1));
+                        } else if label == href {
+                            out.remove(start - 1);
+                        } else {
+                            out.truncate(start);
+                            out.push_str(&label);
+                            out.push_str("](");
+                            out.push_str(&href);
+                            out.push(')');
+                        }
+                    }
+                }
+                "li" if in_pre == 0 => {
+                    if !is_closing {
+                        pending_newlines = pending_newlines.max(1);
+                        flush_ws(&mut out, &mut pending_newlines, &mut pending_space);
+                        out.push_str("- ");
+                    } else {
+                        pending_newlines = pending_newlines.max(1);
+                        pending_space = false;
+                    }
+                }
+                "br" | "hr" if in_pre == 0 => {
+                    if !out.is_empty() {
+                        pending_newlines = pending_newlines.max(1);
+                        pending_space = false;
+                    }
+                }
+                "td" | "th" if in_pre == 0 => {
+                    if is_closing && !out.is_empty() && pending_newlines == 0 {
+                        pending_space = true;
+                    }
+                }
+                "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav"
+                | "blockquote" | "tr" | "table" | "ul" | "ol" | "dl" | "dt" | "dd"
+                | "figcaption" | "figure" | "aside" | "address" | "details" | "summary"
+                    if in_pre == 0 =>
+                {
+                    pending_newlines = pending_newlines.max(1);
+                    pending_space = false;
+                }
+                _ => {}
+            }
+            i += end + 1;
         } else {
             let next = html[i..].find('<').map_or(html.len(), |p| i + p);
-            out.push_str(&html[i..next]);
+            let decoded = decode_entities(&html[i..next]);
+            if in_pre > 0 {
+                out.push_str(&decoded);
+            } else {
+                for ch in decoded.chars() {
+                    if ch.is_whitespace() {
+                        if pending_newlines == 0
+                            && !out.is_empty()
+                            && !out.ends_with(['\n', '[', '`'])
+                            && !out.ends_with("# ")
+                            && !out.ends_with("- ")
+                        {
+                            pending_space = true;
+                        }
+                    } else {
+                        flush_ws(&mut out, &mut pending_newlines, &mut pending_space);
+                        out.push(ch);
+                    }
+                }
+            }
             i = next;
         }
     }
-    let out = decode_entities(&out);
-    let mut collapsed = String::with_capacity(out.len());
-    let mut prev_ws = false;
-    for ch in out.chars() {
-        let ws = ch.is_whitespace();
-        if !(ws && prev_ws) {
-            collapsed.push(if ws { ' ' } else { ch });
+    if let Some((_, start)) = active_link.take() {
+        // Unclosed <a>: drop the synthetic '[' we added.
+        if start > 0 && out.as_bytes().get(start - 1) == Some(&b'[') {
+            out.remove(start - 1);
         }
-        prev_ws = ws;
     }
-    collapsed.trim().to_string()
+    out.trim_end().to_string()
 }
 
 /// Named entities common in running text, and any numeric one (`&#39;`,
@@ -153,7 +350,7 @@ pub async fn fetch_text(url: &str) -> Result<String, ToolError> {
     let mut scheme = current.scheme().to_string();
     let mut redirects = 0usize;
     loop {
-        let client = checked_client(&current, approved_local.as_ref()).await?;
+        let (client, _pin) = checked_client(&current, approved_local.as_ref()).await?;
         let resp = client.get(current.clone()).send().await.map_err(|e| ToolError::Other(format!("fetch: {e}")))?;
         if resp.status().is_redirection() {
             let location = resp
@@ -191,17 +388,17 @@ pub async fn request_text(
     body: Option<&str>,
 ) -> Result<String, ToolError> {
     let method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
-        .map_err(|e| ToolError::Other(format!("http_request: bad method {method}: {e}")))?;
+        .map_err(|e| ToolError::Other(format!("web request: bad method {method}: {e}")))?;
     if headers.len() > 32 {
-        return Err(ToolError::Other("http_request: at most 32 headers".into()));
+        return Err(ToolError::Other("web request: at most 32 headers".into()));
     }
     if body.is_some_and(|b| b.len() > 1024 * 1024) {
-        return Err(ToolError::Other("http_request: the body is larger than 1 MiB".into()));
+        return Err(ToolError::Other("web request: the body is larger than 1 MiB".into()));
     }
     let approved_local = approved_local(url);
     let current =
-        reqwest::Url::parse(url).map_err(|e| ToolError::Other(format!("http_request: bad URL {url}: {e}")))?;
-    let client = checked_client(&current, approved_local.as_ref()).await?;
+        reqwest::Url::parse(url).map_err(|e| ToolError::Other(format!("web request: bad URL {url}: {e}")))?;
+    let (client, _pin) = checked_client(&current, approved_local.as_ref()).await?;
     let mut request = client.request(method, current.clone());
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
@@ -212,7 +409,7 @@ pub async fn request_text(
     let resp = request
         .send()
         .await
-        .map_err(|e| ToolError::Other(format!("http_request: {e}")))?;
+        .map_err(|e| ToolError::Other(format!("web request: {e}")))?;
     if resp.status().is_redirection() {
         let location = resp
             .headers()
@@ -220,19 +417,95 @@ pub async fn request_text(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("(no location)");
         return Err(ToolError::Other(format!(
-            "http_request: HTTP {} redirects to {location}; redirects are not followed, call again with the final URL",
+            "web request: HTTP {} redirects to {location}; redirects are not followed, call again with the final URL",
             resp.status()
         )));
     }
     read_fetched(resp).await
 }
 
-/// The client that connects to the address this URL names, after the local
-/// address rule. The address checked is the address connected to.
+struct GuardedResolver {
+    pinned: parking_lot::Mutex<Vec<(u64, String, Vec<std::net::SocketAddr>)>>,
+    next_token: std::sync::atomic::AtomicU64,
+}
+
+impl GuardedResolver {
+    fn new() -> Self {
+        Self {
+            pinned: parking_lot::Mutex::new(Vec::new()),
+            next_token: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn pin(self: &std::sync::Arc<Self>, host: &str, addrs: Vec<std::net::SocketAddr>) -> PinGuard {
+        let token = self.next_token.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pinned.lock().push((token, host.to_ascii_lowercase(), addrs));
+        PinGuard { resolver: self.clone(), token }
+    }
+}
+
+struct PinGuard {
+    resolver: std::sync::Arc<GuardedResolver>,
+    token: u64,
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        self.resolver.pinned.lock().retain(|(t, _, _)| *t != self.token);
+    }
+}
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let found = self
+            .pinned
+            .lock()
+            .iter()
+            .rev()
+            .find(|(_, h, _)| *h == host)
+            .map(|(_, _, addrs)| addrs.clone());
+        Box::pin(async move {
+            match found {
+                Some(addrs) => Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs),
+                None => Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("unverified host: {host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>),
+            }
+        })
+    }
+}
+
+struct SharedGuarded {
+    client: reqwest::Client,
+    resolver: std::sync::Arc<GuardedResolver>,
+}
+
+/// Shared HTTP client for guarded fetches/requests so rustls root stores and
+/// connection pools are initialized once instead of per request/redirect hop.
+fn shared_guarded() -> Result<&'static SharedGuarded, ToolError> {
+    static SHARED: std::sync::OnceLock<Result<SharedGuarded, String>> = std::sync::OnceLock::new();
+    match SHARED.get_or_init(|| {
+        let resolver = std::sync::Arc::new(GuardedResolver::new());
+        let client = guarded_client_builder(reqwest::Client::builder())
+            .dns_resolver(resolver.clone())
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(SharedGuarded { client, resolver })
+    }) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(ToolError::Other(format!("fetch: {e}"))),
+    }
+}
+
+/// Validates the target against the local-address policy, pins its resolved IP
+/// on the shared guarded client's resolver (preventing DNS rebinding), and
+/// returns the shared client with an RAII pin guard.
 async fn checked_client(
     current: &reqwest::Url,
     approved_local: Option<&ApprovedLocal>,
-) -> Result<reqwest::Client, ToolError> {
+) -> Result<(&'static reqwest::Client, Option<PinGuard>), ToolError> {
     if !matches!(current.scheme(), "http" | "https") {
         return Err(ToolError::Other(format!(
             "only http and https URLs can be fetched, not {}",
@@ -261,11 +534,13 @@ async fn checked_client(
             first.ip()
         )));
     }
-    let mut builder = guarded_client_builder(reqwest::Client::builder());
-    if literal.is_none() {
-        builder = builder.resolve(&bare, first);
-    }
-    builder.build().map_err(|e| ToolError::Other(format!("fetch: {e}")))
+    let shared = shared_guarded()?;
+    let pin = if literal.is_none() {
+        Some(shared.resolver.pin(&bare, vec![first]))
+    } else {
+        None
+    };
+    Ok((&shared.client, pin))
 }
 
 fn guarded_client_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
@@ -309,6 +584,18 @@ fn append_body(bytes: &mut Vec<u8>, chunk: &[u8]) -> bool {
     keep < chunk.len() || bytes.len() >= MAX_FETCH_BYTES
 }
 
+async fn read_body_capped(resp: &mut reqwest::Response, label: &str) -> Result<(String, bool), ToolError> {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ToolError::Other(format!("{label}: {e}")))? {
+        if append_body(&mut bytes, &chunk) {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+}
+
 async fn read_fetched(mut resp: reqwest::Response) -> Result<String, ToolError> {
     let status = resp.status();
     let content_type = resp
@@ -317,15 +604,7 @@ async fn read_fetched(mut resp: reqwest::Response) -> Result<String, ToolError> 
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| ToolError::Other(format!("read body: {e}")))? {
-        if append_body(&mut bytes, &chunk) {
-            truncated = true;
-            break;
-        }
-    }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let (body, truncated) = read_body_capped(&mut resp, "read body").await?;
     if !status.is_success() {
         let note = if truncated { " [body truncated]" } else { "" };
         return Err(ToolError::Other(format!("HTTP {status}: {}{note}", truncate_body(&body, 500))));
@@ -346,7 +625,7 @@ pub async fn search(
     count: u32,
 ) -> Result<String, ToolError> {
     let count_str = count.to_string();
-    let resp = http
+    let mut resp = http
         .get("https://api.search.brave.com/res/v1/web/search")
         .header("X-Subscription-Token", api_key)
         .query(&[("q", query), ("count", count_str.as_str())])
@@ -354,12 +633,15 @@ pub async fn search(
         .await
         .map_err(|e| ToolError::Other(format!("search: {e}")))?;
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| ToolError::Other(format!("read body: {e}")))?;
+    let (body, truncated) = read_body_capped(&mut resp, "read body").await?;
     if !status.is_success() {
-        return Err(ToolError::Other(format!("HTTP {status}: {}", truncate_body(&body, 500))));
+        let note = if truncated { " [body truncated]" } else { "" };
+        return Err(ToolError::Other(format!("HTTP {status}: {}{note}", truncate_body(&body, 500))));
+    }
+    if truncated {
+        return Err(ToolError::Other(format!(
+            "bad search response: response body exceeded {MAX_FETCH_BYTES} bytes"
+        )));
     }
     let json: Value = serde_json::from_str(&body)
         .map_err(|e| ToolError::Other(format!("bad search response: {e}")))?;
@@ -513,6 +795,11 @@ fn urlencoding_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
                 out.push(b);
@@ -613,7 +900,7 @@ async fn fetch_results_page(http: &reqwest::Client, endpoint: &str, query: &str,
         Some(token) => http.post(endpoint).form(&[("q", query), ("vqd", token)]),
         None => http.get(endpoint).query(&[("q", query)]),
     };
-    let resp = request
+    let mut resp = request
         .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
         .header("Accept", "text/html,application/xhtml+xml")
         .header("Accept-Language", "en-US,en;q=0.9")
@@ -621,7 +908,7 @@ async fn fetch_results_page(http: &reqwest::Client, endpoint: &str, query: &str,
         .await
         .map_err(|e| ToolError::Other(format!("search: {e}")))?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|e| ToolError::Other(format!("read search body: {e}")))?;
+    let (body, _) = read_body_capped(&mut resp, "read search body").await?;
     if !status.is_success() {
         return Err(ToolError::Other(format!("HTTP {status}: {}", truncate_body(&body, 500))));
     }
@@ -648,7 +935,7 @@ pub(crate) fn find_vqd(html: &str) -> Option<String> {
 }
 
 async fn vqd_token(http: &reqwest::Client, query: &str) -> Option<String> {
-    let resp = http
+    let mut resp = http
         .get("https://duckduckgo.com/")
         .query(&[("q", query), ("ia", "web")])
         .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
@@ -658,7 +945,8 @@ async fn vqd_token(http: &reqwest::Client, query: &str) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    find_vqd(&resp.text().await.ok()?)
+    let (body, _) = read_body_capped(&mut resp, "read vqd").await.ok()?;
+    find_vqd(&body)
 }
 
 fn says_there_is_nothing(body: &str) -> bool {
@@ -1019,6 +1307,25 @@ mod tests {
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].url, "https://example.com/");
         assert_eq!(attribute(r#"<a data-x="ǅİ" HREF='/l/?uddg=x'>"#, 0, "href").as_deref(), Some("/l/?uddg=x"));
+    }
+
+    #[test]
+    fn html_to_text_preserves_structure_links_code_and_skips_comments() {
+        let html = r#"<html><body><!-- secret comment --><h1>Title</h1><p>First para with <a href="https://example.com">Docs</a> and <code>foo()</code>.</p><p>Second para</p><pre>fn main() {
+    println!("hi");
+}</pre></body></html>"#;
+        let text = html_to_text(html);
+        assert!(!text.contains("secret comment"), "{text}");
+        assert!(text.contains("# Title\n"), "{text}");
+        assert!(text.contains("[Docs](https://example.com)"), "{text}");
+        assert!(text.contains("`foo()`"), "{text}");
+        assert!(text.contains("First para") && text.contains("\nSecond para"), "{text}");
+        assert!(text.contains("```\nfn main() {\n    println!(\"hi\");\n}\n```"), "{text}");
+    }
+
+    #[test]
+    fn urlencoding_decode_decodes_plus_as_space() {
+        assert_eq!(urlencoding_decode("hello+world%21"), "hello world!");
     }
 
     #[test]

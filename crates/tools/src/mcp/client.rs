@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,6 +88,23 @@ pub struct McpClient {
     stdin_tx: tokio::sync::mpsc::UnboundedSender<String>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    /// Child PID while running (0 once killed/reaped), used for process-group cleanup.
+    pid: AtomicU32,
+    /// Background I/O pump tasks (stdin writer, stdout reader, stderr reader).
+    io_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        self.kill_process_group();
+        self.abort_io_tasks();
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.start_kill();
+            }
+        }
+        self.pending.lock().clear();
+    }
 }
 
 struct Outstanding<'a> {
@@ -128,10 +145,13 @@ impl McpClient {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn MCP server '{}' ({cmd_str}): {e}", name_str))?;
+        let pid = child.id().unwrap_or(0);
 
         let stdin = child
             .stdin
@@ -150,7 +170,7 @@ impl McpClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_BUFFER_SIZE)));
 
-        tokio::spawn(async move {
+        let stdin_task = tokio::spawn(async move {
             let mut writer = tokio::io::BufWriter::new(stdin);
             while let Some(line) = stdin_rx.recv().await {
                 if writer.write_all(line.as_bytes()).await.is_err() {
@@ -167,7 +187,7 @@ impl McpClient {
 
         let pending_clone = pending.clone();
         let reply_tx = stdin_tx.clone();
-        tokio::spawn(async move {
+        let stdout_task = tokio::spawn(async move {
             // Bytes, not `lines()`: one line that is not UTF-8 ended the loop for
             // good and every later reply timed out.
             let mut reader = BufReader::new(stdout);
@@ -209,7 +229,9 @@ impl McpClient {
 
                 if let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(msg) {
                     if let Some(id_val) = resp.id {
-                        let id_opt = id_val.as_u64().or_else(|| id_val.as_i64().map(|i| i as u64));
+                        let id_opt = id_val
+                            .as_u64()
+                            .or_else(|| id_val.as_i64().and_then(|i| u64::try_from(i).ok()));
                         if let Some(id) = id_opt {
                             if let Some(tx) = pending_clone.lock().remove(&id) {
                                 if let Some(err) = resp.error {
@@ -228,7 +250,7 @@ impl McpClient {
         });
 
         let stderr_ring = stderr_lines.clone();
-        tokio::spawn(async move {
+        let stderr_task = tokio::spawn(async move {
             // Kept reading past a line in another code page, or the server's
             // later writes would hit a closed pipe.
             let mut reader = BufReader::new(stderr);
@@ -253,6 +275,8 @@ impl McpClient {
             stdin_tx,
             stderr_lines,
             child: Arc::new(tokio::sync::Mutex::new(Some(child))),
+            pid: AtomicU32::new(pid),
+            io_tasks: Mutex::new(vec![stdin_task, stdout_task, stderr_task]),
         }))
     }
 
@@ -314,7 +338,17 @@ impl McpClient {
     }
 
     /// `initialize`, `notifications/initialized`, then `tools/list`.
+    /// On failure, tears down the child process group and I/O tasks so a failed
+    /// startup never leaks processes or tasks (while keeping captured stderr).
     pub async fn initialize(&self, timeout: Duration) -> Result<InitializeResult, String> {
+        let res = self.initialize_inner(timeout).await;
+        if res.is_err() {
+            self.kill().await;
+        }
+        res
+    }
+
+    async fn initialize_inner(&self, timeout: Duration) -> Result<InitializeResult, String> {
         let params = serde_json::to_value(InitializeParams::default())
             .map_err(|e| format!("Invalid init params: {e}"))?;
 
@@ -384,6 +418,19 @@ impl McpClient {
         Ok(start.elapsed())
     }
 
+    fn kill_process_group(&self) {
+        let pid = self.pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            crate::shell::kill_pid_tree(pid);
+        }
+    }
+
+    fn abort_io_tasks(&self) {
+        for handle in self.io_tasks.lock().drain(..) {
+            handle.abort();
+        }
+    }
+
     pub async fn is_alive(&self) -> bool {
         let mut guard = self.child.lock().await;
         if let Some(child) = guard.as_mut() {
@@ -394,10 +441,13 @@ impl McpClient {
     }
 
     pub async fn kill(&self) {
+        self.kill_process_group();
+        self.abort_io_tasks();
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
             let _ = child.kill().await;
         }
+        self.pending.lock().clear();
     }
 }
 

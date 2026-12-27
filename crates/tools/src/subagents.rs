@@ -104,10 +104,9 @@ pub fn agent_tools(
     let mailbox = Arc::new(flashagent_core::Mailbox::new(outbound.clone()));
     let factory = Arc::new(BuiltinSubagentFactory::with_mailbox(builtin.clone(), state.clone(), mailbox.clone()));
     let host = flashagent_core::SubagentHost::with_shared(llm, factory, events, outbound, mailbox.clone());
-    // The parent gets one tool with three actions: spawning, writing to a
-    // running agent, and recording a review. The three implementations still
-    // live in core; the adapter is what the model sees.
-    let review = host.review_tool();
+    // The parent gets one tool with two actions: spawning and writing to a
+    // running agent. The implementations still live in core; the adapter is
+    // what the model sees.
     let talk = Arc::new(flashagent_core::MessageTool::new(mailbox, "parent", "the agent you are talking to"));
     let host = Arc::new(host);
     let control = flashagent_core::SubagentControl::new(host.clone());
@@ -115,19 +114,17 @@ pub fn agent_tools(
     let agent = Arc::new(UnifiedAgentTool {
         spawn: spawn as Arc<dyn ToolExec>,
         talk: talk as Arc<dyn ToolExec>,
-        review: review as Arc<dyn ToolExec>,
     });
     let executors: Vec<Arc<dyn ToolExec>> = vec![builtin, agent];
     (CompositeTools::new(executors), done, control)
 }
 
-/// One model-facing tool for the three subagent verbs. The schema is in the
+/// One model-facing tool for the two subagent verbs. The schema is in the
 /// registry; the execution goes to the core tool that owns the mailbox or the
 /// host, with the action mapped back to its old name.
 struct UnifiedAgentTool {
     spawn: Arc<dyn ToolExec>,
     talk: Arc<dyn ToolExec>,
-    review: Arc<dyn ToolExec>,
 }
 
 #[async_trait]
@@ -142,24 +139,20 @@ impl ToolExec for UnifiedAgentTool {
     }
 
     async fn execute(&self, call: &ToolCall) -> ToolOutput {
-        let value: serde_json::Value = match serde_json::from_str(call.args_json.trim()) {
-            Ok(value) => value,
-            Err(e) => {
-                return ToolOutput {
-                    content: format!("agent: bad arguments: {e}"),
-                    is_error: true,
-                    images: Vec::new(),
-                }
-            }
+        let Some(value) = flashagent_llm::effective_args(&call.args_json, &call.name) else {
+            return ToolOutput {
+                content: format!("agent: bad arguments: not a JSON object: {}", call.args_json),
+                is_error: true,
+                images: Vec::new(),
+            };
         };
         let action = value.get("action").and_then(|a| a.as_str()).unwrap_or("").trim().to_ascii_lowercase();
         let (target, name) = match action.as_str() {
             "spawn" => (&self.spawn, "spawn_agent"),
             "message" => (&self.talk, "send_message"),
-            "review" => (&self.review, "review_agent"),
             _ => {
                 return ToolOutput {
-                    content: "agent: action is required and is spawn, message or review".into(),
+                    content: "agent: action is required and is spawn or message".into(),
                     is_error: true,
                     images: Vec::new(),
                 }
@@ -168,7 +161,7 @@ impl ToolExec for UnifiedAgentTool {
         let forwarded = ToolCall {
             id: call.id.clone(),
             name: name.to_string(),
-            args_json: call.args_json.clone(),
+            args_json: value.to_string(),
         };
         target.execute(&forwarded).await
     }
@@ -195,9 +188,12 @@ impl ToolSubset {
     }
 
     fn allows(&self, name: &str) -> bool {
+        let canonical = flashagent_core::registry::canonical_name(name);
         match &self.allowed {
             None => true,
-            Some(list) => list.iter().any(|a| a == name),
+            Some(list) => list
+                .iter()
+                .any(|a| flashagent_core::registry::canonical_name(a) == canonical),
         }
     }
 }
@@ -266,10 +262,20 @@ impl SubagentToolFactory for BuiltinSubagentFactory {
         // `ask_user` is dropped for every role: the child has no user on the
         // other end of its question, and an empty list used to hand it the
         // parent's own tool.
+        const PARENT_ONLY_TOOLS: &[&str] = &["user_interaction", "telegram", "github", "chat_reply"];
         let allowed: Vec<String> = if tools.is_empty() {
-            self.tools.specs().into_iter().map(|s| s.name).filter(|n| n != "user_interaction").collect()
+            self.tools
+                .specs()
+                .into_iter()
+                .map(|s| s.name)
+                .filter(|n| !PARENT_ONLY_TOOLS.contains(&n.as_str()))
+                .collect()
         } else {
-            tools.iter().filter(|n| n.as_str() != "user_interaction").cloned().collect()
+            tools
+                .iter()
+                .filter(|n| flashagent_core::registry::canonical_name(n) != "user_interaction")
+                .cloned()
+                .collect()
         };
         let subset = ToolSubset::strict(self.tools.clone(), allowed);
         // Only hand WritePreview to roles that are actually allowed to call `edit`:
@@ -401,17 +407,69 @@ mod tests {
         assert!(names.iter().any(|n| n == "read"), "the rest of the parent's tools are missing: {names:?}");
     }
 
+    #[test]
+    fn a_child_with_empty_tools_does_not_inherit_chat_telegram_or_github() {
+        let tools = Arc::new(
+            crate::BuiltinTools::new(crate::BuiltinToolsConfig {
+                cwd: crate::testing::tempdir(),
+                chat_enabled: true,
+                tg_bridge: Some(crate::TgBridgeConfig {
+                    base_url: "http://127.0.0.1:1".into(),
+                    token: "t".into(),
+                    cross_room: false,
+                    room: None,
+                }),
+                github: Some(crate::GitHubConfig {
+                    token: "t".into(),
+                    repo: "own/repo".into(),
+                    base_url: "http://127.0.0.1:1".into(),
+                    allowed_actions: None,
+                    cwd: std::env::temp_dir(),
+                    attachments_repo: None,
+                }),
+                ..Default::default()
+            })
+            .expect("tools"),
+        );
+        let state = Arc::new(PermissionState::new(
+            flashagent_core::PermissionMode::Bypass,
+            Arc::new(flashagent_core::DenyAllGate),
+        ));
+        let factory = BuiltinSubagentFactory::new(tools, state);
+        let role = flashagent_core::AgentRole { name: "coder".into(), system_prompt: String::new(), tools: Vec::new() };
+        let child = factory.build("sub1", &role, &[]);
+        let names: Vec<String> = child.specs().into_iter().map(|s| s.name).collect();
+        for forbidden in ["user_interaction", "telegram", "github", "chat_reply"] {
+            assert!(!names.iter().any(|n| n == forbidden), "child inherited {forbidden}: {names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subset_allows_matches_canonical_names() {
+        let inner: Arc<dyn ToolExec> = Arc::new(Recorder);
+        let subset = ToolSubset::new(inner.clone(), &["plan".to_string()]);
+        let out = subset
+            .execute(&ToolCall { id: "t".into(), name: "update_plan".into(), args_json: "{}".into() })
+            .await;
+        assert!(!out.is_error, "canonical alias for allowed tool should pass: {}", out.content);
+        let restricted = ToolSubset::new(inner, &["read".to_string()]);
+        let denied = restricted
+            .execute(&ToolCall { id: "t".into(), name: "update_plan".into(), args_json: "{}".into() })
+            .await;
+        assert!(denied.is_error, "canonical alias for disallowed tool must be refused");
+    }
+
     #[tokio::test]
     async fn a_role_that_may_not_write_is_refused_even_when_it_tries() {
-        // The guarantee a role name makes to the user: a researcher that
-        // decides mid-run to write something is stopped by the subset, not by
-        // its prompt. This is the check behind that promise.
+        // An undeclared role name falls back to the read-only set: a child
+        // that decides mid-run to write something is stopped by the subset,
+        // not by its prompt. This is the check behind that promise.
         let inner: Arc<dyn ToolExec> = Arc::new(Recorder);
         let role = flashagent_core::subagents::SubagentHost::new(
             std::sync::Arc::new(Silent),
             std::sync::Arc::new(PassthroughFactory),
         )
-        .role("researcher");
+        .role("undeclared-profile");
         let subset = ToolSubset::new(inner, &role.tools);
 
         assert!(subset.specs().iter().any(|s| s.name == "read"), "a researcher may read");

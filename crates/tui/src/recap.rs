@@ -110,6 +110,25 @@ pub(crate) fn build_recap_messages(history: &[ChatMessage]) -> Option<Vec<ChatMe
     Some(query_messages)
 }
 
+/// Derive a clean zero-LLM session title from the first user prompt (~60 chars).
+pub(crate) fn derive_session_title(history: &[ChatMessage]) -> Option<String> {
+    let first_user = history.iter().find(|m| flashagent_core::is_prompt(m))?;
+    let raw = extract_user_prompt(&first_user.content);
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let truncated: String = if cleaned.chars().count() > 60 {
+        let head: String = cleaned.chars().take(59).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        cleaned.to_string()
+    };
+    sanitize_session_title(&truncated).or(Some(truncated))
+}
+
+#[allow(dead_code)]
 pub(crate) async fn generate_llm_recap_and_suggestion(
     source: &BackendSource,
     history: &[ChatMessage],

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use flashagent_core::memory_store::{
-    file_name, import_legacy, legacy_inventory, Kind, Scope, Store, INDEX,
+    file_name, import_legacy, Kind, Scope, Store, INDEX,
 };
 use serde::Deserialize;
 
@@ -42,7 +42,7 @@ fn err(e: impl std::fmt::Display) -> ToolError {
 pub struct MemoryArgs {
     /// view | create | str_replace | insert | delete | rename | import
     pub command: String,
-    /// project | global | all (view only) | legacy-project | legacy-global
+    /// project | global | all (view only)
     pub scope: Option<String>,
     /// The topic file, e.g. "build-uses-nextest" or "MEMORY.md".
     pub path: Option<String>,
@@ -93,9 +93,10 @@ pub fn memory(
     let command = args.command.trim().to_ascii_lowercase();
     match command.as_str() {
         "view" | "list" | "read" => view(cwd, home, &args),
-        "create" | "str_replace" | "insert" | "delete" | "rename" | "import" => {
+        "write" | "create" | "str_replace" | "insert" | "delete" | "rename" | "import" => {
             mutation_guard(is_goal_mode, &command)?;
             match command.as_str() {
+                "write" => write_upsert(cwd, home, &args),
                 "create" => create(cwd, home, &args),
                 "str_replace" => replace(cwd, home, &args),
                 "insert" => insert(cwd, home, &args),
@@ -106,17 +107,13 @@ pub fn memory(
             }
         }
         other => Err(ToolError::Other(format!(
-            "unknown memory command '{other}'; use view, create, str_replace, insert, delete, rename or import"
+            "unknown memory command '{other}'; use view, write or delete"
         ))),
     }
 }
 
 fn view(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, ToolError> {
     let raw_scope = args.scope.as_deref().unwrap_or("all").trim().to_ascii_lowercase();
-    if raw_scope == "legacy-project" || raw_scope == "legacy-global" {
-        let scope = if raw_scope == "legacy-global" { Scope::Global } else { Scope::Project };
-        return view_legacy(cwd, home, scope, args.path.as_deref());
-    }
     if let Some(path) = args.path.as_deref().filter(|p| !p.trim().is_empty()) {
         let scopes: Vec<Scope> = if raw_scope == "all" {
             vec![Scope::Project, Scope::Global]
@@ -144,47 +141,39 @@ fn view(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, To
     }
 }
 
-fn view_legacy(cwd: &Path, home: Option<&Path>, scope: Scope, path: Option<&str>) -> Result<String, ToolError> {
-    let home = home_or_env(home)?;
-    let inventory = legacy_inventory(cwd, &home);
-    if let Some(name) = path.filter(|p| !p.trim().is_empty()) {
-        let Some(entry) = inventory.find(scope, name) else {
-            return Ok(format!("No old {} memory named '{name}'.", scope.label()));
-        };
-        if !entry.has_file {
-            return Ok(format!(
-                "{} — {} (recorded {}; index only, the file is gone)",
-                entry.name, entry.description, entry.recorded
+fn write_upsert(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, ToolError> {
+    let path = required(args.path.as_deref(), "path")?;
+    let text = required(args.file_text.as_deref(), "file_text")?;
+    let kind = args.kind.as_deref().map(Kind::parse);
+    let raw_scope = args.scope.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if raw_scope.is_some_and(|s| s.eq_ignore_ascii_case("all")) {
+        return Err(ToolError::Other("memory: a write needs one scope: project or global".into()));
+    }
+    let scope = flashagent_core::memory::default_scope(raw_scope, kind);
+    let store = store(cwd, home, scope)?;
+    let existed = store.get(&path).is_some();
+    if existed {
+        store.delete(&path).map_err(err)?;
+    }
+    let outcome = store
+        .create(&path, &text, args.description.as_deref(), kind)
+        .map_err(err)?;
+    let verb = if existed { "Updated" } else { "Created" };
+    let mut out = format!(
+        "{verb} {} memory '{}' ({} line(s)) and linked it from {INDEX}.",
+        scope.label(),
+        outcome.entry.path(),
+        outcome.entry.line_count()
+    );
+    if !existed {
+        if let Some(similar) = outcome.similar {
+            out.push_str(&format!(
+                "\nA similar fact already exists: '{}' — {}. If this is the same fact, update that one and delete this one with the memory tool.",
+                similar.path(),
+                similar.description
             ));
         }
-        let text = std::fs::read_to_string(&entry.path).map_err(err)?;
-        return Ok(format!(
-            "=== legacy {} memory: {} (source: {}) ===\n{}",
-            scope.label(),
-            entry.name,
-            entry.path.display(),
-            text.trim_end()
-        ));
     }
-    let entries = inventory.by_scope(scope);
-    if entries.is_empty() {
-        return Ok(format!("No old {} memory to migrate.", scope.label()));
-    }
-    let mut out = format!("=== legacy {} memory ({}) ===\n", scope.label(), entries.len());
-    for entry in entries {
-        out.push_str(&format!(
-            "- {} ({}, recorded {}) — {}{}\n",
-            entry.name,
-            entry.kind.label(),
-            entry.recorded,
-            entry.description,
-            if entry.has_file { "" } else { " [index only; file gone]" }
-        ));
-    }
-    out.push_str(&format!(
-        "\nRead one with command \"view\", scope \"legacy-{}\" and its path.\n",
-        scope.label()
-    ));
     Ok(out)
 }
 
@@ -228,13 +217,14 @@ fn target_store(cwd: &Path, home: Option<&Path>, args: &MemoryArgs, kind: Option
 
 /// A correction does not need the scope repeated: find the file in the
 /// project first, then in global. An explicit scope always wins.
-fn existing_store(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<Store, ToolError> {
+fn existing_store(cwd: &Path, home: Option<&Path>, args: &MemoryArgs, lookup_path: &str) -> Result<Store, ToolError> {
     if args.scope.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         return target_store(cwd, home, args, None);
     }
-    let Some(path) = args.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+    let path = lookup_path.trim();
+    if path.is_empty() {
         return target_store(cwd, home, args, None);
-    };
+    }
     let project = store(cwd, home, Scope::Project)?;
     if project.get(path).is_some() {
         return Ok(project);
@@ -250,7 +240,7 @@ fn replace(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String,
     let path = required(args.path.as_deref(), "path")?;
     let old = required(args.old_str.as_deref(), "old_str")?;
     let new = args.new_str.as_deref().unwrap_or("");
-    let store = existing_store(cwd, home, args)?;
+    let store = existing_store(cwd, home, args, &path)?;
     store.replace(&path, &old, new).map_err(err)?;
     Ok(format!("Replaced the text in {} memory '{}'.", store.scope().label(), path))
 }
@@ -259,7 +249,7 @@ fn insert(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, 
     let path = required(args.path.as_deref(), "path")?;
     let text = required(args.insert_text.as_deref(), "insert_text")?;
     let after = args.insert_line.unwrap_or(0);
-    let store = existing_store(cwd, home, args)?;
+    let store = existing_store(cwd, home, args, &path)?;
     store.insert(&path, after, &text).map_err(err)?;
     Ok(format!(
         "Inserted {} line(s) into {} memory '{path}' after line {after}.",
@@ -270,7 +260,7 @@ fn insert(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, 
 
 fn delete(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, ToolError> {
     let path = required(args.path.as_deref(), "path")?;
-    let store = existing_store(cwd, home, args)?;
+    let store = existing_store(cwd, home, args, &path)?;
     if store.delete(&path).map_err(err)? {
         Ok(format!("Deleted {} memory '{}' and its index line.", store.scope().label(), path))
     } else {
@@ -281,7 +271,7 @@ fn delete(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, 
 fn rename(cwd: &Path, home: Option<&Path>, args: &MemoryArgs) -> Result<String, ToolError> {
     let old = required(args.old_path.as_deref().or(args.path.as_deref()), "old_path")?;
     let new = required(args.new_path.as_deref(), "new_path")?;
-    let store = existing_store(cwd, home, args)?;
+    let store = existing_store(cwd, home, args, &old)?;
     store.rename(&old, &new).map_err(err)?;
     Ok(format!("Renamed {} memory '{old}' to '{new}'.", store.scope().label()))
 }
@@ -336,7 +326,6 @@ pub fn migration_prompt(inventory: &flashagent_core::LegacyInventory, backup: &P
         "Migrate my old FlashAgent memory to the new Claude-Code-style memory. Work through every old entry, \
          do not stop at the first few.\n\n\
          Old entries ({}):\n{}\n\
-         Read an old body with the memory tool: command \"view\", scope \"legacy-project\" or \"legacy-global\", path \"<name>\". \
          Copy one with command \"import\", from \"project\"|\"global\", path \"<name>\", optional to \"<new-name>\", \
          scope \"project\"|\"global\", type \"user\"|\"feedback\"|\"project\"|\"reference\", description \"one line\".\n\n\
          Rules: choose the new scope and type from the content, not from the old label; merge entries that say the same thing \
@@ -462,10 +451,6 @@ mod tests {
         let inventory = legacy_inventory(cwd.path(), home.path());
         assert_eq!(inventory.count(), 1);
 
-        let mut v = args("view");
-        v.scope = Some("legacy-project".into());
-        assert!(memory(cwd.path(), Some(home.path()), &goal_off(), v).unwrap().contains("old fact"));
-
         let mut i = args("import");
         i.from = Some("project".into());
         i.scope = Some("project".into());
@@ -494,5 +479,29 @@ mod tests {
         assert!(prompt.contains("Old entries (2)"), "{prompt}");
         assert!(prompt.contains("- a ") && prompt.contains("- b "), "{prompt}");
         assert!(prompt.contains("/backup/here"), "{prompt}");
+    }
+
+    #[test]
+    fn rename_finds_global_memory_when_scope_is_omitted() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut create = args("create");
+        create.scope = Some("global".into());
+        create.path = Some("old-global-fact".into());
+        create.file_text = Some("Global fact body.".into());
+        memory(cwd.path(), Some(home.path()), &goal_off(), create).unwrap();
+
+        let mut ren = args("rename");
+        ren.old_path = Some("old-global-fact".into());
+        ren.new_path = Some("new-global-fact".into());
+        let out = memory(cwd.path(), Some(home.path()), &goal_off(), ren).unwrap();
+        assert!(out.contains("Renamed global memory"), "{out}");
+
+        let mut view = args("view");
+        view.scope = Some("global".into());
+        view.path = Some("new-global-fact".into());
+        assert!(memory(cwd.path(), Some(home.path()), &goal_off(), view)
+            .unwrap()
+            .contains("Global fact body."));
     }
 }

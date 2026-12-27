@@ -38,7 +38,12 @@ pub use context_usage::{
 pub use diff::unified;
 pub use flashagent_llm::base64_encode;
 pub use effort_memory::{EffortMemory, ModelBias, TurnOutcome};
-pub use loop_::{is_prompt, mark_cut_short, stopped_by_user, AgentLoop, Compaction, Compactor, CutShort, Steer, CANCELLED_RESULT, STOPPED_RESULT, DoneReason, LoopConfig, LoopError, LoopEvent, LlmSource, ToolExec, ToolOutput, WritePreview};
+pub use loop_::{
+    collapse_failed_retry_tail, is_prompt, mark_cut_short, prepare_resume_after_error,
+    stopped_by_user, AgentLoop, Compaction, Compactor, CutShort, Steer, CANCELLED_RESULT,
+    RETRY_AFTER_ERROR_NOTE, STOPPED_RESULT, DoneReason, LoopConfig, LoopError, LoopEvent,
+    LlmSource, ToolExec, ToolOutput, WritePreview,
+};
 pub use memory_store::{
     backup_legacy, import_legacy, legacy_inventory, project_slug, remove_legacy_project_dir,
     split_generated, strip_legacy_index, Entry as MemoryEntry, Kind as MemoryEntryKind,
@@ -49,7 +54,7 @@ pub use orchestrator::{
     OrchestratorConfig, OrchestratorRoleConfig, OrchestratorRunner, DELEGATE_EXECUTION_TOOL,
     ESCALATE_TO_PLANNER_TOOL,
 };
-pub use paths::{expand_home, resolve_path};
+pub use paths::{expand_home, is_test_runner, resolve_path};
 pub use permissions::{
     is_local_host, is_local_ip, is_read_only_shell, parse_chain, path_is_inside, set_shell_dialect, url_host,
     ApprovalGate, ApprovalRequest, Category, Decision, DenyAllGate, PermissionMode, PermissionState,
@@ -60,8 +65,8 @@ pub use prompt::{build_system_prompt, OrchestratorPromptRole, PromptDetail, Syst
 pub use task_notices::{is_task_notice, NoticeInbox, TASK_NOTICE_NOTE, TASK_NOTICE_OPENING};
 pub use snapshots::{FilePreview, RewindReport, Rewindable, SnapshotStore};
 pub use subagents::{
-    AgentRole, ChildUsage, Mailbox, MessageTool, ResolvedSubagentLlm, ReviewTool, ReviewVerdict,
+    AgentRole, ChildUsage, Mailbox, MessageTool, ResolvedSubagentLlm,
     SpawnRefused, SubagentControl, SubagentEvent, SubagentFinished, SubagentHandle, SubagentHost,
-    SubagentLlmResolver, SubagentMessage, SubagentOutbound, SubagentResult, SubagentReview,
+    SubagentLlmResolver, SubagentMessage, SubagentOutbound, SubagentResult,
     SubagentSpec, SubagentTool, SubagentToolFactory,
 };

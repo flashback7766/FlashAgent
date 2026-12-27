@@ -562,7 +562,118 @@ fn shell_command(args_json: &str) -> Option<String> {
 /// What lets it through in Manual and Accept Edits is an exact "Always" rule:
 /// one saved for that very command. In practice this matters for `/goal`, the
 /// only mode that would otherwise run them unasked.
+/// `curl ... | sh`, `wget -qO- ... | bash`: fetching remote text and piping it
+/// straight into an interpreter executes unreviewed code from the network.
+fn piped_download_to_interpreter(cmd: &str) -> bool {
+    let mut pipelines = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                cur.push(ch);
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                ';' | '\n' => pipelines.push(std::mem::take(&mut cur)),
+                '&' => {
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                    }
+                    pipelines.push(std::mem::take(&mut cur));
+                }
+                '|' if chars.peek() == Some(&'|') => {
+                    chars.next();
+                    pipelines.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    pipelines.push(cur);
+
+    let command_head = |seg: &str| -> Option<String> {
+        let words: Vec<String> = seg
+            .split_whitespace()
+            .map(shell_word)
+            .map(|w| w.trim_start_matches(['(', '{']).trim_end_matches([')', '}', ';']).to_string())
+            .filter(|w| !w.is_empty() && w != "!")
+            .collect();
+        let mut rest: &[String] = &words;
+        loop {
+            let head = rest.first().map(|w| w.rsplit('/').next().unwrap_or(w.as_str()));
+            match head {
+                Some(w) if rest[0].contains('=') && !w.starts_with('-') => rest = &rest[1..],
+                Some("command" | "builtin" | "exec" | "env" | "nice" | "nohup" | "time" | "timeout" | "xargs" | "stdbuf" | "sudo") => {
+                    rest = &rest[1..];
+                    while rest.first().is_some_and(|w| w.starts_with('-') || w.parse::<f64>().is_ok()) {
+                        rest = &rest[1..];
+                    }
+                }
+                _ => break,
+            }
+        }
+        rest.first().map(|w| w.rsplit('/').next().unwrap_or(w.as_str()).to_string())
+    };
+
+    pipelines.iter().any(|pipe| {
+        let stages: Vec<&str> = pipe.split('|').collect();
+        if stages.len() < 2 {
+            return false;
+        }
+        let mut saw_downloader = false;
+        for stage in stages {
+            let Some(head) = command_head(stage) else { continue };
+            if matches!(head.as_str(), "curl" | "wget") {
+                saw_downloader = true;
+            } else if saw_downloader
+                && matches!(
+                    head.as_str(),
+                    "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "eval" | "source" | "." | "python" | "python3" | "perl" | "ruby" | "node"
+                )
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// True if `cmd` contains POSIX command substitution `$(...)` (excluding safe
+/// arithmetic expansion `$((...))` unless a nested `$(...)` appears inside).
+fn has_command_substitution(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'(' {
+            if bytes.get(i + 2) != Some(&b'(') {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn blacklisted_shell_reason(cmd: &str) -> Option<&'static str> {
+    if has_command_substitution(cmd) || cmd.contains('`') || cmd.contains("<(") || cmd.contains(">(") || cmd.contains("$'") {
+        return Some("command substitution or ANSI-C quoting can hide commands from safety checks");
+    }
+    if base64_into_interpreter(cmd) {
+        return Some("piping decoded base64 into an interpreter can hide commands from safety checks");
+    }
+    if piped_download_to_interpreter(cmd) {
+        return Some("piping downloaded content directly into an interpreter runs unreviewed remote code");
+    }
     // Every reading any shell could take, comments included: missing one is worse
     // than asking once too often.
     [split_chain(cmd, ShellDialect::Posix, true), split_chain(cmd, ShellDialect::Posix, false), split_chain(cmd, ShellDialect::Cmd, false)]
@@ -815,6 +926,32 @@ fn reaches_outside(arg: &str) -> bool {
     outside(arg) || value.is_some_and(outside) || attached.is_some_and(outside)
 }
 
+/// Checks operands and option-attached values (e.g. `--from-file=link`,
+/// `-flink`) for symlinks or paths resolving outside the project root.
+fn arg_path_escapes(root: &std::path::Path, arg: &str) -> bool {
+    if !arg.starts_with('-') {
+        return !path_is_inside(root, arg);
+    }
+    if let Some((_, val)) = arg.split_once('=') {
+        if !val.is_empty() && !path_is_inside(root, val) {
+            return true;
+        }
+    }
+    if let Some(rest) = arg.strip_prefix('-').filter(|r| !r.starts_with('-')) {
+        for (idx, _) in rest.char_indices().skip(1) {
+            let suffix = &rest[idx..];
+            // `cut -d/` is a delimiter (already exempted in `reaches_outside`).
+            if suffix == "/" {
+                continue;
+            }
+            if !path_is_inside(root, suffix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn read_only_segment(root: &std::path::Path, segment: &str) -> bool {
     let words: Vec<String> = segment.split_whitespace().map(shell_word).collect();
     // `{~,x}/.ssh` expands to a path no single word shows.
@@ -833,9 +970,10 @@ fn read_only_segment(root: &std::path::Path, segment: &str) -> bool {
     if args.iter().any(|a| reaches_outside(a)) {
         return false;
     }
-    // Lexical checks passed, so the operands still have to be looked at as
-    // paths: `cat link/id_rsa` says nothing about where `link` points.
-    if names_files(prog.as_str()) && args.iter().filter(|a| !a.starts_with('-')).any(|a| !path_is_inside(root, a)) {
+    // Lexical checks passed, so operands and option-attached paths still have
+    // to be resolved: `cat link/id_rsa`, `grep -flink`, `diff --from-file=link`
+    // say nothing lexically about where `link` points.
+    if names_files(prog.as_str()) && args.iter().any(|a| arg_path_escapes(root, a)) {
         return false;
     }
     let has = |bad: &[&str]| args.iter().any(|a| bad.iter().any(|b| a.strip_prefix(b).is_some_and(|rest| rest.is_empty() || rest.starts_with('='))));
@@ -996,6 +1134,9 @@ fn blacklisted_segment(segment: &str) -> Option<&'static str> {
         "rm" if (has_short('r') || has_short('R') || has_long("recursive")) && (has_short('f') || has_long("force")) => {
             Some("rm -rf reaches further than the file snapshots /rewind uses")
         }
+        "find" if flag_args.iter().any(|a| a == "-delete") => {
+            Some("find -delete removes files permanently beyond what /rewind can restore")
+        }
         "sudo" => Some("sudo runs as another user"),
         "dd" => Some("dd can overwrite a whole disk"),
         p if p.starts_with("mkfs") => Some("mkfs formats a filesystem"),
@@ -1026,11 +1167,11 @@ fn blacklisted_segment(segment: &str) -> Option<&'static str> {
             Some("stash") if flag_args.iter().any(|a| a == "drop" || a == "clear") => {
                 Some("git stash drop/clear destroys stashed work for good")
             }
-            // Bare `git push <remote> <branch>` publishes the work off this
-            // machine, which nothing here can take back. `--dry-run` only says
-            // what it would do, so it stays ordinary.
+            // `git push` (bare or with remote/branch) publishes work off this
+            // machine, which nothing here can take back. `--dry-run` and
+            // `--help`/`--version` only inspect and stay ordinary.
             Some("push")
-                if !has_long("dry-run") && !has_short('n') && flag_args.iter().any(|a| !a.starts_with('-')) =>
+                if !has_long("dry-run") && !has_short('n') && !has_long("help") && !has_short('h') && !has_long("version") =>
             {
                 Some("git push leaves the machine; whatever it publishes cannot be recalled")
             }
@@ -1074,27 +1215,27 @@ impl PermissionState {
     }
 
     pub fn set_project_root(&self, root: std::path::PathBuf) {
-        *self.project_root.lock().expect("root lock") = Some(root);
+        *self.project_root.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
     }
 
     /// The rules as they stand now.
     pub fn rules(&self) -> RuleSet {
-        self.rules.lock().expect("rules lock").clone()
+        self.rules.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Puts the rules in place: the ones the owner gave in an earlier run.
     pub fn set_rules(&self, rules: RuleSet) {
-        *self.rules.lock().expect("rules lock") = rules;
+        *self.rules.lock().unwrap_or_else(|e| e.into_inner()) = rules;
     }
 
     /// Takes one rule back, and says whether it was there.
     pub fn remove_rule(&self, kind: RuleKind, text: &str) -> bool {
-        self.rules.lock().expect("rules lock").remove(kind, text)
+        self.rules.lock().unwrap_or_else(|e| e.into_inner()).remove(kind, text)
     }
 
     /// Takes them all back.
     pub fn clear_rules(&self) {
-        self.rules.lock().expect("rules lock").clear();
+        self.rules.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// A web page can talk the model into fetching local addresses, so this is
@@ -1146,7 +1287,7 @@ impl PermissionState {
     /// Edits. Accept All lets it through: the shell there already reaches any
     /// file unasked, so a card for the file tools only got in the way.
     fn outside_project_verdict(&self, call: &ToolCall, diff: &mut dyn FnMut() -> Option<String>) -> Option<Verdict> {
-        let root = self.project_root.lock().expect("root lock").clone()?;
+        let root = self.project_root.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         let category = self.category(&call.name);
         if !matches!(category, Category::Read | Category::Write) {
             return None;
@@ -1188,21 +1329,21 @@ impl PermissionState {
     }
 
     pub fn set_snapshots(&self, store: Arc<crate::snapshots::SnapshotStore>) {
-        *self.snapshots.lock().expect("snapshots lock") = Some(store);
+        *self.snapshots.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
     }
 
     pub fn snapshots(&self) -> Option<Arc<crate::snapshots::SnapshotStore>> {
-        self.snapshots.lock().expect("snapshots lock").clone()
+        self.snapshots.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_read_only_hint(&self, hint: ReadOnlyHint) {
-        *self.read_only_hint.lock().expect("hint lock") = Some(hint);
+        *self.read_only_hint.lock().unwrap_or_else(|e| e.into_inner()) = Some(hint);
     }
 
     pub fn category(&self, tool: &str) -> Category {
         let base = Category::from_tool(tool);
         if base == Category::Mcp {
-            let hint = self.read_only_hint.lock().expect("hint lock").clone();
+            let hint = self.read_only_hint.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if hint.is_some_and(|h| h(tool)) {
                 return Category::Read;
             }
@@ -1237,7 +1378,10 @@ impl PermissionState {
                 }
                 ShellRule::Exact(e) => {
                     shown.push(format!("{e} (exactly)"));
-                    self.rules.lock().expect("rules lock").shell_exact.push(e);
+                    let mut rules = self.rules.lock().unwrap_or_else(|err| err.into_inner());
+                    if !rules.shell_exact.contains(&e) {
+                        rules.shell_exact.push(e);
+                    }
                 }
             }
         }
@@ -1245,21 +1389,27 @@ impl PermissionState {
     }
 
     pub fn mode(&self) -> PermissionMode {
-        *self.mode.lock().expect("mode lock")
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_mode(&self, mode: PermissionMode) {
-        *self.mode.lock().expect("mode lock") = mode;
+        *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     pub fn allow_tool_always(&self, tool: &str) {
-        self.rules.lock().expect("rules lock").always_allow_tools.push(tool.to_string());
+        let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        if !rules.always_allow_tools.iter().any(|t| t == tool) {
+            rules.always_allow_tools.push(tool.to_string());
+        }
     }
 
     pub fn allow_shell_prefix(&self, prefix: &str) {
         let p = prefix.trim().to_string();
         if !p.is_empty() {
-            self.rules.lock().expect("rules lock").shell_prefixes.push(p);
+            let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+            if !rules.shell_prefixes.contains(&p) {
+                rules.shell_prefixes.push(p);
+            }
         }
     }
 
@@ -1269,7 +1419,7 @@ impl PermissionState {
     pub fn decide(&self, call: &ToolCall, preview: impl FnOnce() -> Option<String>) -> Verdict {
         let mut preview = Some(preview);
         let mut diff = move || preview.take().and_then(|p| p());
-        let rules = self.rules.lock().expect("rules lock");
+        let rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
         let always = rules.always_allow_tools.iter().any(|t| t == &call.name);
         drop(rules);
         // Before any "Always": allowing a tool for the project must not reach ~/.ssh.
@@ -1344,7 +1494,7 @@ impl PermissionState {
                 // user's call on this very command. During /goal nobody can
                 // answer, so the command is refused.
                 if let Some(reason) = cmd.as_deref().and_then(blacklisted_shell_reason) {
-                    let exact = cmd.as_deref().is_some_and(|c| self.rules.lock().expect("rules lock").shell_allows_exactly(c));
+                    let exact = cmd.as_deref().is_some_and(|c| self.rules.lock().unwrap_or_else(|e| e.into_inner()).shell_allows_exactly(c));
                     return match mode {
                         PermissionMode::Manual | PermissionMode::AcceptEdits if exact => Verdict::Allow,
                         PermissionMode::Planning => Verdict::Deny(
@@ -1360,7 +1510,7 @@ impl PermissionState {
                     };
                 }
                 let allowed_by_rule = mode != PermissionMode::Planning
-                    && cmd.as_deref().is_some_and(|c| self.rules.lock().expect("rules lock").shell_allows(c));
+                    && cmd.as_deref().is_some_and(|c| self.rules.lock().unwrap_or_else(|e| e.into_inner()).shell_allows(c));
                 if allowed_by_rule {
                     return Verdict::Allow;
                 }
@@ -1368,7 +1518,7 @@ impl PermissionState {
                     PermissionMode::Yolo | PermissionMode::Bypass => Verdict::Allow,
                     PermissionMode::Manual | PermissionMode::AcceptEdits if always => Verdict::Allow,
                     PermissionMode::Planning if cmd.as_deref().is_some_and(|c| {
-                        let root = self.project_root.lock().expect("root lock").clone()
+                        let root = self.project_root.lock().unwrap_or_else(|e| e.into_inner()).clone()
                             .or_else(|| std::env::current_dir().ok());
                         root.as_deref().is_some_and(|r| is_read_only_shell_under(r, c))
                     }) =>
@@ -2802,7 +2952,6 @@ mod tests {
         assert_eq!(Category::from_tool("outline_file"), Category::Read);
         assert_eq!(Category::from_tool("git_status"), Category::Read);
         assert_eq!(Category::from_tool("git_diff"), Category::Read);
-        assert_eq!(Category::from_tool("env_info"), Category::Read);
         assert_eq!(Category::from_tool("memory"), Category::Read, "a view is a read");
         assert_eq!(Category::from_tool("patch_file"), Category::Write);
 

@@ -286,7 +286,7 @@ impl App {
             } else {
                 self.compacted_messages.push((joined, pictures));
             }
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         let draft = self.input.take();
@@ -296,7 +296,7 @@ impl App {
         self.send_prompt(cx);
         self.input.set(draft);
         self.attachments = draft_pictures;
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Enter on a `/command` while a turn runs. False when the line is not one
@@ -339,7 +339,7 @@ impl App {
             ),
             WhileRunning::Unknown => self.unknown_command(name),
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
         true
     }
 
@@ -402,16 +402,7 @@ impl App {
                 }
                 self.open_overlay(Overlay::Memory(modal));
             }
-            "context" => {
-                update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
-                let exec = self.executor_context.as_ref().map(|e| flashagent_tui::context_modal::ExecutorContextInfo {
-                    model: e.model.clone(),
-                    mode: e.mode.clone(),
-                    used: e.used,
-                    capacity: e.capacity,
-                });
-                self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone()).with_executor(exec)));
-            }
+            "context" => self.open_context_modal(cx),
             "clear" => self.clear_chat(),
             "regenerate" | "retry" => {
                 if !self.regenerate(cx) {
@@ -440,7 +431,7 @@ impl App {
             "uninstall" => {
                 self.uninstall_confirm = true;
                 self.suggested_prompt = None;
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             "resume" => self.open_session_picker(cx.cwd_display, cx.session_id),
             "update" => {
@@ -469,9 +460,9 @@ impl App {
             "rewind" => self.rewind_command(cx, arg),
             "commit" => self.git_commit(arg),
             "export" => self.export_conversation(cx, arg),
-            "tools" => self.tools_command(cx),
+            "tools" => self.tools_command(cx, arg),
             "notices" | "log" => self.notices_command(),
-            "rules" => self.rules_command(cx),
+            "rules" => self.rules_command(cx, arg),
             "safe" => self.safe_command(cx),
             _ => {
                 if let Some(skill) = name.strip_prefix("skill:") {
@@ -487,7 +478,7 @@ impl App {
                 }
             }
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
         Some(Flow::Continue)
     }
 
@@ -522,7 +513,7 @@ impl App {
         let pending = std::mem::take(&mut self.pending_switch);
         let Some(label) = pending.label(&self.model_display(source, &self.current_model), &self.current_effort) else { return };
         if self.chat.push_model_notice(&label) {
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
     }
 
@@ -587,7 +578,9 @@ impl App {
         if !self.attachments.is_empty() {
             user_msg.images = self.attachments.drain(..).map(|a| a.data_url).collect();
         }
+        flashagent_core::collapse_failed_retry_tail(&mut self.history);
         self.history.push(user_msg);
+        self.bump_history_epoch();
         self.begin_snapshot_turn(cx);
         self.start_turn(cx, GoalBudgets::steps_only(self.max_steps));
     }
@@ -719,6 +712,7 @@ impl App {
             flashagent_tui::goal::human_duration(flashagent_tools::GOAL_QUESTION_TIMEOUT),
         );
         self.history.push(ChatMessage::user(autonomous_directive));
+        self.bump_history_epoch();
         self.begin_snapshot_turn(cx);
         self.start_turn(cx, goal_budgets);
     }
@@ -755,13 +749,13 @@ impl App {
         self.flush_switch_notice(cx.source);
         self.chat.push_user(&format!("/skill:{name}"));
         self.history.push(ChatMessage::user(format!("Execute skill: {name}\n\nSkill Instructions:\n{skill_content}")));
+        self.bump_history_epoch();
         self.begin_snapshot_turn(cx);
         self.start_turn(cx, GoalBudgets::steps_only(self.max_steps));
     }
 
     async fn show_whatsnew(&mut self, cx: &mut LoopCtx<'_>) {
         let now = flashagent_svc::updater::current_version();
-        // Asked for on purpose: fall back to the last few releases.
         let mut news = flashagent_tui::whatsnew::since(self.config.last_seen_version.as_deref(), now);
         if news.is_empty() {
             news = flashagent_tui::whatsnew::latest(3);
@@ -774,15 +768,20 @@ impl App {
             for ev in deferred {
                 let _ = cx.tx.send(ev);
             }
-            // It drew over the whole screen.
             self.renderer.request_reprint();
         }
     }
 
     fn clear_chat(&mut self) {
         self.cancel_recap();
+        if let Some(cancel) = self.compaction_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.compacting = false;
+        self.bump_history_epoch();
         self.chat.clear();
         self.renderer.scroll_to_bottom();
+        self.renderer.mark_dirty();
     }
 
     /// `/usage`: the session's money and tokens, the saved sessions, the
@@ -1044,7 +1043,7 @@ impl App {
         self.suggested_prompt = None;
         self.compacting = true;
         self.chat.start_compaction_card();
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
 
         // Keep the original available for autosave and cancellation. New turns
         // wait while the task owns a separate working copy.
@@ -1069,6 +1068,7 @@ impl App {
         flashagent_core::registry::ordered_specs(&mut tools);
         let turn_opts = build_turn_options(&self.config, &self.current_effort);
         let session = cx.session_id.clone();
+        let epoch = self.history_epoch;
         let tx = cx.tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.compaction_cancel = Some(cancel.clone());
@@ -1096,7 +1096,7 @@ impl App {
                     while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(25)).await; }
                 } => Err("compaction cancelled".to_string()),
             };
-            let _ = tx.send(UiEvent::Compacted { session, history, card: result });
+            let _ = tx.send(UiEvent::Compacted { session, epoch, history, card: result });
         });
     }
 
@@ -1154,7 +1154,7 @@ impl App {
             }
             self.chat.push_system(&msg);
             self.renderer.scroll_to_bottom();
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
         }
     }
 
@@ -1301,6 +1301,19 @@ impl App {
         self.notice(said);
     }
 
+    /// `/context`, `F1`, and clicking the status-bar gauge: recompute live
+    /// token counts and open the breakdown modal.
+    pub(crate) fn open_context_modal(&mut self, cx: &LoopCtx<'_>) {
+        update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
+        let exec = self.executor_context.as_ref().map(|e| flashagent_tui::context_modal::ExecutorContextInfo {
+            model: e.model.clone(),
+            mode: e.mode.clone(),
+            used: e.used,
+            capacity: e.capacity,
+        });
+        self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone()).with_executor(exec)));
+    }
+
     /// `/notices`: what the app said, newest first. A notice fades and is
     /// gone; this is where it is read again.
     fn notices_command(&mut self) {
@@ -1308,38 +1321,99 @@ impl App {
         self.open_overlay(Overlay::Notices(flashagent_tui::notice_log::NoticeLog::new(entries)));
     }
 
-    /// `/rules`: the standing permissions the owner gave with "Always". They
-    /// are kept between the runs, and this is where they are seen and taken
-    /// back.
-    fn rules_command(&mut self, cx: &LoopCtx<'_>) {
-        let view = flashagent_tui::rules_view::RulesView::new(&cx.perm.rules());
-        self.open_overlay(Overlay::Rules(view));
+    /// `/rules`: the standing permissions the owner gave with "Always".
+    /// Opens the interactive overlay; also accepts `/rules remove <n>` and `/rules clear`.
+    fn rules_command(&mut self, cx: &LoopCtx<'_>, arg: &str) {
+        let (sub, rest) = match arg.split_once(char::is_whitespace) {
+            Some((s, r)) => (s.to_lowercase(), r.trim()),
+            None => (arg.to_lowercase(), ""),
+        };
+        match sub.as_str() {
+            "clear" => {
+                if cx.perm.rules().all().is_empty() {
+                    self.notice(tr("Nothing is standing: every call is asked"));
+                } else {
+                    cx.perm.clear_rules();
+                    self.remember_rules(cx);
+                    self.notice(tr("Every standing permission is gone"));
+                }
+            }
+            "remove" | "rm" | "delete" | "del" => {
+                let rules = cx.perm.rules().all();
+                let idx = rest.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                let target = idx
+                    .and_then(|i| rules.get(i).cloned())
+                    .or_else(|| rules.iter().find(|(_, text)| text == rest).cloned());
+                if let Some((kind, text)) = target {
+                    if cx.perm.remove_rule(kind, &text) {
+                        self.remember_rules(cx);
+                        self.notice(tr_fill("Rule taken back: {rule}", &[("rule", &text)]));
+                    }
+                } else {
+                    self.notice(tr("Usage: /rules [remove <number|name> | clear]"));
+                }
+            }
+            "" => {
+                let view = flashagent_tui::rules_view::RulesView::new(&cx.perm.rules());
+                self.open_overlay(Overlay::Rules(view));
+            }
+            _ => {
+                self.notice(tr("Usage: /rules [remove <number|name> | clear]"));
+            }
+        }
     }
 
-    /// `/tools`: the list of tools, and which of them the model may call. A
-    /// tool that is off is not in the schemas the model reads, and a call to
-    /// one is refused.
-    pub(crate) fn tools_command(&mut self, cx: &LoopCtx<'_>) {
-        use flashagent_tui::tools_view::{ToolRow, ToolsView};
+    /// `/tools`: interactive toggle panel, or `/tools disable <name>` / `/tools enable <name>`.
+    pub(crate) fn tools_command(&mut self, cx: &LoopCtx<'_>, arg: &str) {
+        let (sub, target) = match arg.split_once(char::is_whitespace) {
+            Some((s, t)) => (s.to_lowercase(), t.trim()),
+            None => (arg.to_lowercase(), ""),
+        };
+        if !sub.is_empty() {
+            let enable = match sub.as_str() {
+                "enable" | "on" => true,
+                "disable" | "off" => false,
+                _ => {
+                    self.notice(tr("Usage: /tools [enable|disable <name>]"));
+                    return;
+                }
+            };
+            if target.is_empty() {
+                self.notice(tr("Usage: /tools [enable|disable <name>]"));
+                return;
+            }
+            let Some(def) = flashagent_core::registry::TOOLS.iter().find(|d| d.name == target) else {
+                self.notice(tr_fill("Unknown tool '{name}' · /tools lists them", &[("name", target)]));
+                return;
+            };
+            self.set_tool_switched(cx, def.name, enable);
+            let msg = if enable {
+                tr_fill("Tool enabled: {name}", &[("name", def.name)])
+            } else {
+                tr_fill("Tool disabled: {name}", &[("name", def.name)])
+            };
+            self.notice(msg);
+            return;
+        }
         let off = cx.perm.disabled_tools();
         let web = self.config.web_tools;
-        let rows: Vec<ToolRow> = flashagent_core::registry::TOOLS
+        let rows: Vec<flashagent_tui::tools_view::ToolRow> = flashagent_core::registry::TOOLS
             .iter()
-            .map(|def| ToolRow {
+            .map(|def| flashagent_tui::tools_view::ToolRow {
                 name: def.name.to_string(),
                 description: first_sentence(def.description),
                 on: !off.iter().any(|n| n == def.name),
                 available: flashagent_core::registry::offered(def, web, true, false),
             })
             .collect();
-        self.open_overlay(Overlay::Tools(ToolsView::new(rows)));
+        self.open_overlay(Overlay::Tools(flashagent_tui::tools_view::ToolsView::new(rows)));
     }
 
     fn export_conversation(&mut self, cx: &LoopCtx<'_>, arg: &str) {
         // A file with only a header, in the project folder, helps nobody.
         if !self.history.iter().any(flashagent_core::is_prompt) {
             self.say(BackgroundNotice::fading(tr("Nothing to export yet").to_string(), 5));
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         let (format_arg, path_arg) = split_export_arg(arg);
@@ -1395,7 +1469,7 @@ impl App {
                 let shown = std::fs::canonicalize(&target).map_or(target.clone(), |p| p.display().to_string());
                 // It fades: as the prompt's placeholder it came back every time the prompt was emptied.
                 self.say(BackgroundNotice::fading(tr_fill("Exported to {path}", &[("path", &shown)]), 8));
-                self.renderer.request_reprint();
+                self.renderer.mark_dirty();
             }
             Err(e) => self.notice(tr_fill("Failed to export conversation: {e}", &[("e", &e.to_string())])),
         }
@@ -1428,7 +1502,7 @@ impl App {
                 );
             }
             self.notice(tr("Rewind incomplete · history kept; fix the errors above and run /rewind again").to_string());
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
         let taken_back = prompts.len() - target.user_index;
@@ -1442,6 +1516,11 @@ impl App {
         if let Some(cut) = cut {
             self.history.truncate(cut);
         }
+        if let Some(cancel) = self.compaction_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.compacting = false;
+        self.bump_history_epoch();
         self.chat.truncate_before_nth_last_user(taken_back);
         self.renderer.scroll_to_bottom();
         self.context_usage.invalidate_server();
@@ -1453,7 +1532,7 @@ impl App {
         // The words, without goal scaffolding or the memory block.
         self.input.set(extract_user_prompt(&prompt).to_string());
         self.autosave(cx.session_id, cx.cwd_display);
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 }
 
@@ -1487,7 +1566,7 @@ impl App {
         self.save_config();
         self.refresh_prompt_tier(cx);
         self.notice(tr_fill("Prompt detail: {name}", &[("name", &chosen)]));
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// `/migrate-memory`: the old store is listed, then a confirmed run backs

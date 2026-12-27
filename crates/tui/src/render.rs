@@ -111,6 +111,9 @@ pub(crate) struct Renderer {
     /// column, to column). Any press inside the box sends it away; the header
     /// row is the one that lights on a hover.
     pub(crate) plan_zone: Option<(usize, usize, usize, usize)>,
+    /// Set whenever visible state changes so idle ticks can skip redraws
+    /// without invalidating `Screen`'s row-diff cache.
+    dirty: bool,
 }
 
 /// Where the command popup sat on the last frame. A press on one of its rows
@@ -164,8 +167,6 @@ pub(crate) struct FrameState<'a> {
     pub(crate) goal_progress: Option<&'a str>,
     /// An automatic reconnect is waiting or running: attempt and ceiling.
     pub(crate) reconnecting: Option<(usize, usize)>,
-    /// Laid out by `TipAnimator::render_lines`; `None` with tips off.
-    pub(crate) tip_lines: Option<&'a [String]>,
     pub(crate) reasoning_expand: ReasoningExpansion,
     pub(crate) running: bool,
     /// Seconds the server asked us to wait before the next attempt, while that
@@ -312,7 +313,6 @@ struct CardHitRow {
     hit: CardHit,
 }
 
-const UNFOLD_MS: u64 = 180;
 const BORDER: Rgb = Rgb(95, 90, 85);
 const BORDER_ESC: &str = "\x1b[38;2;95;90;85m";
 
@@ -679,6 +679,7 @@ impl Renderer {
             overlay_close: None,
             popup_rows: None,
             plan_zone: None,
+            dirty: true,
         }
     }
 
@@ -747,11 +748,22 @@ impl Renderer {
         true
     }
 
-    /// While true, frames come faster than the idle tick.
+    /// Cards snap open immediately without a 60 Hz unfold animation.
     pub(crate) fn animating(&self) -> bool {
-        self.card.0 != CardKey::Composer
-            && anim::enabled()
-            && anim::now_ms().saturating_sub(self.card.1) < UNFOLD_MS + 40
+        false
+    }
+
+    /// Needs a diffed redraw on the next frame while preserving `Screen`'s row cache.
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty = false;
     }
 
     /// Rows that did not change are skipped, so this is needed only when
@@ -759,6 +771,7 @@ impl Renderer {
     /// cleared it: the next frame writes every row again.
     pub(crate) fn request_reprint(&mut self) {
         self.screen.invalidate();
+        self.dirty = true;
     }
 
     pub(crate) fn scroll_up(&mut self, lines: usize) {
@@ -788,7 +801,7 @@ impl Renderer {
         }
         self.scroll_offset = (self.scroll_offset as isize + delta).max(0) as usize;
         self.total_lines = (self.total_lines as isize + delta).max(0) as usize;
-        self.request_reprint();
+        self.mark_dirty();
     }
 
     /// The conversation row drawn on screen row `y`, if one is.
@@ -998,12 +1011,6 @@ fn footer_hint(shown: FooterVisibility, st: &FrameState<'_>, width: usize, t: u6
         format!("  {}", key_hints(&[("Ctrl+K", "commands"), ("/help", ""), ("Ctrl+D", "quit")], width.saturating_sub(2)))
     };
     left_hint
-}
-
-fn append_tip_rows(tail: &mut Vec<RenderLine>, st: &FrameState<'_>, width: usize) {
-    for line in st.tip_lines.unwrap_or_default() {
-        tail.push((LineKind::System, clip_ansi(line, width.saturating_sub(2))));
-    }
 }
 
 /// What the status line says about the context window, widest first. Until the
@@ -1681,9 +1688,10 @@ impl Renderer {
         overlay: Option<&Overlay>,
         autocomplete: Option<&AutocompletePopup>,
         context_usage: &ContextUsage,
+        term_size: (u16, u16),
         st: FrameState<'_>,
     ) {
-        let (width, height) = crossterm::terminal::size().unwrap_or((100, 24));
+        let (width, height) = term_size;
         let width = width as usize;
 
         let (settled, live) = chat.render_split(width, st.reasoning_expand);
@@ -1783,7 +1791,7 @@ impl Renderer {
             _ => BORDER,
         };
         let border_color = border_rgb.fg();
-        let mut input_line_idx;
+        let input_line_idx;
         // Where the user types, when they type into the composer.
         let mut text_cursor: Option<u16> = None;
 
@@ -1822,29 +1830,13 @@ impl Renderer {
                 *row = row.replace(BORDER_ESC, &border_color);
             }
         }
-        // A new card unfolds from its title down.
+        // Cards snap open immediately at 0ms.
         if self.card.0 != card_key {
             self.card = (card_key, t);
         }
         let total = tail.len() - paint_start;
-        let mut card_drawn = total;
-        if card_key != CardKey::Composer && total > 2 {
-            let k = anim::progress(self.card.1, t, UNFOLD_MS);
-            let shown = ((total as f32 * k).ceil() as usize).clamp(2, total);
-            if shown < total {
-                let bottom = tail.len() - 1;
-                tail.drain(paint_start + shown - 1..bottom);
-                input_line_idx = input_line_idx.min(tail.len() - 1);
-                card_drawn = shown;
-            }
-        }
-        // The card line every drawn row shows. While the card unfolds, the
-        // last drawn row is its bottom border, not the row the count would
-        // put there; a press on the rows in between must find nothing rather
-        // than the row beneath it.
-        let card_lines: Vec<Option<usize>> = (0..card_drawn)
-            .map(|drawn| Some(if drawn + 1 == card_drawn && card_drawn < total { total - 1 } else { drawn }))
-            .collect();
+        let card_drawn = total;
+        let card_lines: Vec<Option<usize>> = (0..card_drawn).map(Some).collect();
         self.card_hits = card_hits
             .into_iter()
             .map(|hit| CardHitRow { at: hit.at - paint_start, ..hit })
@@ -1857,7 +1849,7 @@ impl Renderer {
         // click above the composer may reach.
         let popup_lines = if autocomplete.is_some() { tail.len().saturating_sub(paint_start + card_drawn) } else { 0 };
 
-        // Three footer lines: hints, tip, and context status.
+        // Two footer lines: hints and context status.
         let shown = FooterVisibility {
             approval: gate.pending().is_some(),
             question: question_gate.pending().is_some(),
@@ -1865,7 +1857,6 @@ impl Renderer {
             autocomplete: autocomplete.is_some(),
         };
         tail.push((LineKind::System, footer_hint(shown, &st, width, t)));
-        append_tip_rows(&mut tail, &st, width);
         let awaiting_user = gate.pending().is_some() || question_gate.pending().is_some();
         let (status_row, gauge_vis, mode_cols, provider_cols, model_cols) = footer_status(width, context_usage, &st, awaiting_user);
         tail.push((LineKind::System, status_row));
@@ -2238,7 +2229,7 @@ impl Renderer {
     self.status_mode = self.status_mode_cols.map(|(from, to)| (rows.len().saturating_sub(1) as u16, from, to));
     self.status_provider = self.status_provider_cols.map(|(from, to)| (rows.len().saturating_sub(1) as u16, from, to));
     self.status_model = self.status_model_cols.map(|(from, to)| (rows.len().saturating_sub(1) as u16, from, to));
-    self.screen.paint(&rows, cursor);
+    self.screen.paint_sized(&rows, cursor, width as u16, height as u16);
     }
 
     /// A press on the permission-mode label: it cycles the mode, exactly as
@@ -2408,7 +2399,7 @@ impl App {
 
         // Pinned above the composer, below the steering: the rows are built here
         // rather than in `draw` so a click can be matched against them.
-        let pin_width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(100);
+        let pin_width = self.last_term_size.0 as usize;
         // The room behind the box's own two columns of indent: `work_box` is
         // `pin_width` wide, `pad_box_row` keeps `pin_width - 2` inside the frame,
         // and the indent spends two of those, leaving `pin_width - 4`. Both
@@ -2466,6 +2457,7 @@ impl App {
             self.overlay.as_ref(),
             autocomplete,
             &self.context_usage,
+            self.last_term_size,
             {
                 // What the pointer would reach on the open card, and what a
                 // press just reached: the hover line is counted from the row
@@ -2527,7 +2519,6 @@ impl App {
                 is_goal_active: self.goal_state.is_some(),
                 goal_progress: goal_progress.as_deref(),
                 reconnecting: self.reconnecting,
-                tip_lines: config.show_tips.then_some(cx.tip_lines.as_slice()),
                 reasoning_expand: ReasoningExpansion { all: self.all_expanded, last: self.last_expanded },
                 running: self.running,
                 rate_limit_wait: cx.source.0.waiting_for_rate_limit().map(|wait| wait.as_secs_f64().ceil() as u64),

@@ -260,8 +260,6 @@ async fn startup_screens(config: &mut AppConfig, force_setup: bool) -> Option<bo
         let now = flashagent_svc::updater::current_version();
         let news = match config.last_seen_version.as_deref() {
             Some(seen) => flashagent_tui::whatsnew::since(Some(seen), now),
-            // Users who updated into the first build that records a version have none
-            // recorded; a set-up config without one is an existing user, not a first run.
             None if config.setup_completed => flashagent_tui::whatsnew::latest(1),
             None => Vec::new(),
         };
@@ -442,7 +440,8 @@ async fn prepare_backend(config: &mut AppConfig, mut skip_trust: bool, ran_setup
 /// How many characters the plan of the project may take in the prompt. A
 /// thousand tokens is a lot of prefill for a map: enough to name the folders
 /// and the files that matter, and no more.
-const PLAN_CHARS: usize = 4_000;
+/// Compact project overview budget (~450 tokens max) so first-turn context stays lean.
+const PLAN_CHARS: usize = 2_000;
 
 /// Set when tmux was asked for xterm's `modifyOtherKeys`, so the matching
 /// reset goes out on the way back to the shell and not before.
@@ -593,13 +592,6 @@ async fn main() -> Result<()> {
     trace("main: start");
     let mut config = AppConfig::load();
     trace("main: config loaded");
-    // What the models were measured to be, from the runs before this one. A
-    // model that was measured is not measured again: the server's own count
-    // of its own words is what the counter learns from, and it is the same
-    // model every time.
-    if let Some(path) = flashagent_llm::measurements_path() {
-        flashagent_llm::load_measurements(&path);
-    }
     if std::env::args().any(|a| a == "--serve") {
         let mut port = 8081u16;
         let mut dir = None;
@@ -1020,10 +1012,6 @@ struct LoopCtx<'a> {
     is_discovering: &'a Arc<AtomicBool>,
     session_id: &'a String,
     mascot_mood: MascotMood,
-    /// For the welcome card's reveal.
-    started_at: std::time::Instant,
-    /// Already laid out.
-    tip_lines: &'a Vec<String>,
 }
 
 /// A switch made in the app that the transcript has not announced yet. The
@@ -1098,7 +1086,6 @@ struct App {
     /// offered one. What the picker lists instead of the first prompt, and
     /// what the session file keeps; a resumed session brings its own.
     session_title: Option<String>,
-    tip_animator: flashagent_tui::tips::TipAnimator,
     input_history: Vec<String>,
     history_index: Option<usize>,
     history_search: Option<flashagent_tui::HistorySearch>,
@@ -1275,7 +1262,13 @@ struct App {
 /// When the running turn last put its work on disk. A turn writes the whole
 /// conversation, so writing it on every step would be quadratic; the gaps keep
 /// the cost flat while still bounding how much a crash can lose.
-last_autosave: Option<std::time::Instant>,
+    last_autosave: Option<std::time::Instant>,
+    /// Guards background mid-turn autosave from overlapping concurrent writes.
+    autosave_in_flight: Arc<AtomicBool>,
+    /// Monotonic counter bumped on every `self.history` mutation so stale
+    /// background `/compact` results cannot overwrite newer turns, `/clear`,
+    /// `/rewind`, or `/resume`.
+    history_epoch: u64,
     /// How long the turn that just ended took. Read after `turn_started` is
     /// cleared, so it has to be kept: the only way to tell a model that is
     /// overthinking from one that is right on time is how long it took, and
@@ -1723,9 +1716,13 @@ fn typed_case(c: char, k: &crossterm::event::KeyEvent) -> char {
 fn gather_burst(first: char) -> Vec<UiEvent> {
     let mut text = String::from(first);
     let mut rest: Vec<UiEvent> = Vec::new();
-    // A Windows console hands over a paste a few keys at a time. Nobody presses a
-    // key within 30 ms of Enter, so that wait tells a paste from a send.
+    // A Windows console hands over a paste a few keys at a time. On Unix
+    // terminals bracketed paste delivers Event::Paste directly, so polling
+    // with Duration::ZERO avoids a 30 ms Enter / 5 ms char latency penalty.
+    #[cfg(windows)]
     let wait = |text: &str| std::time::Duration::from_millis(if text.ends_with('\n') { 30 } else { 5 });
+    #[cfg(not(windows))]
+    let wait = |_text: &str| std::time::Duration::ZERO;
     while matches!(crossterm::event::poll(wait(&text)), Ok(true)) {
         match crossterm::event::read() {
             Ok(Event::Key(k)) if k.kind == KeyEventKind::Release => {
@@ -1984,7 +1981,6 @@ fn initial_app(init: InitialApp) -> App {
         suggested_prompt: None,
         latest_suggestion: None,
         session_title: None,
-        tip_animator: flashagent_tui::tips::TipAnimator::new(),
         input_history: prompt_history::load(),
         history_index: None,
         history_search: None,
@@ -2072,6 +2068,8 @@ fn initial_app(init: InitialApp) -> App {
         last_term_size: crossterm::terminal::size().unwrap_or((100, 24)),
         turn_started: None,
         last_autosave: None,
+        autosave_in_flight: Arc::new(AtomicBool::new(false)),
+        history_epoch: 0,
         turn_elapsed: None,
         max_steps: app_config.max_steps,
         goal_state: None,
@@ -2097,6 +2095,10 @@ fn initial_app(init: InitialApp) -> App {
 }
 
 impl App {
+    pub(crate) fn bump_history_epoch(&mut self) {
+        self.history_epoch = self.history_epoch.wrapping_add(1);
+    }
+
     pub(crate) fn sync_subagents(&self, cx: &LoopCtx<'_>) {
         sync_subagents_on(
             &self.config,
@@ -2189,7 +2191,6 @@ impl Wiring {
         rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
         session_id: &'a String,
         mascot_mood: MascotMood,
-        tip_lines: &'a Vec<String>,
     ) -> LoopCtx<'a> {
         LoopCtx {
             source: &self.source,
@@ -2210,8 +2211,6 @@ impl Wiring {
             is_discovering: &self.is_discovering,
             session_id,
             mascot_mood,
-            started_at: self.started_at,
-            tip_lines,
         }
     }
 }
@@ -2327,6 +2326,7 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
         // switched off, and then the rules go with them.
         .with_subagents(has_tool("agent"))
         .with_ask_user(has_tool("user_interaction"))
+        .with_skills(flashagent_tools::skill_tools::available_skill_names(&w.cwd, None))
         // Memory is an instruction, not a user turn: it stays in the system
         // prompt and is rebuilt with it when the voice or model changes.
         .with_memory(&w.memory_block)
@@ -2394,11 +2394,9 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     // will send, and a system message that gains a line after it went out is no
     // longer that prefix.
 
-    // Before anything is drawn. A resumed session's card is drawn whole: the
-    // reveal stops once the transcript has a user message.
+    // Instant startup welcome card (no 850 ms pixel-dissolve spin).
     flashagent_tui::anim::set_enabled(app.config.animations);
-    let reveal = resume_session_id.is_none() && app.config.animations;
-    app.animate_welcome(&w.source, MascotMood::Checking, None, reveal.then_some(0.05));
+    app.animate_welcome(&w.source, MascotMood::Checking, None, None);
     if let Some(verdict) = ctx.first_run_verdict {
         app.chat.push_system(&verdict);
     }
@@ -2407,8 +2405,7 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     }
     // The unreadable file keeps its name: saving over it would destroy what may
     // still be recoverable by hand.
-    let mut _session_claim = None;
-    if let Some(id) = resume_session_id.as_deref() {
+    let mut session_claim = if let Some(id) = resume_session_id.as_deref() {
         let memory_block = app.memory_block.clone();
         if app.resume_at_start(id, &memory_block, w.perm) {
             app.sync_orchestrator_after_resume(&w.source, &w.tools_arc, &w.agent_control, &w.tx);
@@ -2416,7 +2413,7 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
             // A second window on the same file would take the first one's
             // turns away from it: this one continues as a new session.
             match claim_session(id) {
-                Some(claim) => _session_claim = Some(claim),
+                Some(claim) => Some(claim),
                 None => {
                     session_id = new_session_id();
                     w.source.set_session_id(&session_id);
@@ -2424,14 +2421,18 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
                     app.notice(tr(
                         "This session is open in another window \u{b7} this one continues as a new session",
                     ));
+                    claim_session(&session_id)
                 }
             }
         } else {
             session_id = new_session_id();
             w.source.set_session_id(&session_id);
             open_snapshots(w.perm, &session_id, &w.cwd);
+            claim_session(&session_id)
         }
-    }
+    } else {
+        claim_session(&session_id)
+    };
     if let Some(note) = session_note {
         app.notice(note);
     }
@@ -2440,7 +2441,7 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     }
     app.warm_prompt_cache(&w.source, w.perm);
 
-    event_loop(&mut app, &w, Inbox { events, updates, channel_probes }, &mut session_id).await;
+    event_loop(&mut app, &w, Inbox { events, updates, channel_probes }, &mut session_id, &mut session_claim).await;
 
     w.tools_arc.shells().stop_all();
     let saved = app.config.auto_save_sessions && worth_saving(&app.history);
@@ -2480,7 +2481,13 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
 
 /// Draws, waits for the next event and hands it to its handler, until one
 /// quits.
-async fn event_loop(app: &mut App, w: &Wiring, mut inbox: Inbox, session_id: &mut String) {
+async fn event_loop(
+    app: &mut App,
+    w: &Wiring,
+    mut inbox: Inbox,
+    session_id: &mut String,
+    session_claim: &mut Option<flashagent_tui::session_store::SessionClaim>,
+) {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(80));
     // Startup has just asked the server; the first poll is not due yet.
     let mut check_interval =
@@ -2488,54 +2495,91 @@ async fn event_loop(app: &mut App, w: &Wiring, mut inbox: Inbox, session_id: &mu
     check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
     let mut last_draw = w.started_at;
+    let mut last_gate_pending = false;
+    // Sync terminal dimensions once upon entering the loop so initial clicks
+    // and hovers always match the real alternate-screen size.
+    if let Ok(size) = crossterm::terminal::size() {
+        if size != app.last_term_size {
+            app.last_term_size = size;
+            if !app.chat.has_user_message() {
+                let mood = app.server_mood(&w.source, w.started_at);
+                app.animate_welcome(&w.source, mood, Some(size.0 as usize), None);
+            }
+            app.renderer.request_reprint();
+        }
+    }
     loop {
-        // Switched here, where the session id and the snapshot store live.
+        // Switched here, where the session id, lock claim and snapshot store live.
         if let Some(id) = app.pending_resume.take().filter(|id| id != session_id) {
             let running = w.tools_arc.shells().running_ids();
             let memory_block = app.memory_block.clone();
             if app.switch_session(session_id, &id, &memory_block, w.perm, &running) {
                 w.tools_arc.clear_plan();
                 app.tell_of_lost_tasks(&w.tools_arc.shells().tasks());
-                *session_id = id;
+                // Release the previous session's lock before acquiring the new one
+                // so two windows cannot silently overwrite the same session file.
+                *session_claim = None;
+                match claim_session(&id) {
+                    Some(claim) => {
+                        *session_claim = Some(claim);
+                        *session_id = id;
+                    }
+                    None => {
+                        let fresh = new_session_id();
+                        *session_claim = claim_session(&fresh);
+                        *session_id = fresh;
+                        app.notice(tr(
+                            "This session is open in another window \u{b7} this one continues as a new session",
+                        ));
+                    }
+                }
                 w.source.set_session_id(session_id);
                 app.sync_orchestrator_after_resume(&w.source, &w.tools_arc, &w.agent_control, &w.tx);
                 app.refresh_welcome_state(&w.source, app.last_mascot_mood);
                 open_snapshots(w.perm, session_id, &w.cwd);
                 app.warm_prompt_cache(&w.source, w.perm);
+                app.renderer.mark_dirty();
             }
         }
         let mascot_mood = app.server_mood(&w.source, w.started_at);
-        let autocomplete = app.autocomplete_popup(&w.gate, &w.question_gate);
-
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((100, 24));
-        if (term_w, term_h) != app.last_term_size {
-            app.last_term_size = (term_w, term_h);
-            if !app.chat.has_user_message() {
-                app.animate_welcome(&w.source, mascot_mood, Some(term_w as usize), None);
-            }
-        }
-        // Two tip rows only when the window can spare them.
-        let tip_rows = if term_h >= 20 { 2 } else { 1 };
-        app.tip_animator.fit_to(term_w as usize, tip_rows);
-        let tip_lines = app.tip_animator.render_lines(term_w as usize, tip_rows);
 
         if app.copy_toast.as_ref().is_some_and(|(_, shown)| shown.elapsed().as_secs_f32() >= 2.5) {
             app.copy_toast = None;
+            app.renderer.mark_dirty();
+        }
+        let gate_pending = w.gate.pending().is_some() || w.question_gate.pending().is_some();
+        if gate_pending != last_gate_pending {
+            last_gate_pending = gate_pending;
+            app.renderer.mark_dirty();
         }
         app.announce_mood(mascot_mood, &w.source);
 
         // A burst of events (a fast stream, a key held down) is drawn once rather
         // than once per event, or the screen falls behind what it shows; never
-        // more than a frame late.
-        app.tasks_tick(&w.cx(&mut inbox.events, session_id, mascot_mood, &tip_lines));
-        if inbox.events.is_empty() || last_draw.elapsed() >= FRAME {
+        // more than a frame late. When idle (not dirty and nothing animating or
+        // running), skip drawing completely so idle CPU stays near zero.
+        app.tasks_tick(&w.cx(&mut inbox.events, session_id, mascot_mood));
+        let needs_live_draw = app.running
+            || app.compacting
+            || app.animating()
+            || app.agents.running() > 0
+            || w.tools_arc.shells().running_count() > 0
+            || app.click_flash.is_some()
+            || app.zone_flash.is_some()
+            || app.reconnecting.is_some()
+            || w.source.0.waiting_for_rate_limit().is_some();
+        if (app.renderer.is_dirty() || needs_live_draw)
+            && (inbox.events.is_empty() || last_draw.elapsed() >= FRAME)
+        {
+            let autocomplete = app.autocomplete_popup(&w.gate, &w.question_gate);
             // The first frame is the moment the interface exists; a start-up
             // that hangs before it is the one the trace is for.
             static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
             if FIRST_FRAME.swap(false, Ordering::Relaxed) {
                 trace("run_app: first frame");
             }
-            app.draw(&w.cx(&mut inbox.events, session_id, mascot_mood, &tip_lines), autocomplete.as_ref());
+            app.draw(&w.cx(&mut inbox.events, session_id, mascot_mood), autocomplete.as_ref());
+            app.renderer.clear_dirty();
             last_draw = std::time::Instant::now();
         }
 
@@ -2550,25 +2594,22 @@ async fn event_loop(app: &mut App, w: &Wiring, mut inbox: Inbox, session_id: &mu
             }
             // Animations run on the clock alone; counting events made spinners race.
             Some(ev) = inbox.events.recv() => ev,
-            // While something moves, frames come every 16 ms instead of the idle tick.
+            // While something animates (composer flash), frames come every 16 ms instead of the idle tick.
             _ = tokio::time::sleep(std::time::Duration::from_millis(16)),
-                if app.animating() || (welcome_reveal_progress(w.started_at).is_some() && !app.chat.has_user_message()) =>
+                if app.animating() =>
             {
-                if let Some(progress) = welcome_reveal_progress(w.started_at).filter(|_| !app.running) {
-                    app.animate_welcome(&w.source, mascot_mood, None, Some(progress));
-                }
                 continue;
             }
             _ = tick.tick() => {
-                app.on_tick(&w.cx(&mut inbox.events, session_id, mascot_mood, &tip_lines));
+                app.on_tick(&w.cx(&mut inbox.events, session_id, mascot_mood));
                 continue;
             }
             _ = check_interval.tick() => {
-                app.poll_server(&w.cx(&mut inbox.events, session_id, mascot_mood, &tip_lines));
+                app.poll_server(&w.cx(&mut inbox.events, session_id, mascot_mood));
                 continue;
             }
         };
-        if let Flow::Quit = app.on_ui_event(&mut w.cx(&mut inbox.events, session_id, mascot_mood, &tip_lines), ev).await {
+        if let Flow::Quit = app.on_ui_event(&mut w.cx(&mut inbox.events, session_id, mascot_mood), ev).await {
             return;
         }
     }
@@ -2661,18 +2702,26 @@ fn update_context_usage(
     // full when the model had read a third of it.
     let count = |text: &str| flashagent_llm::count_tokens(model, text);
     let memory_tokens = count(memory_block);
-    let system_has_memory = !memory_block.is_empty()
-        && history
-            .iter()
-            .find(|m| m.role == flashagent_llm::Role::System)
-            .is_some_and(|m| m.content.contains(memory_block));
-    usage.system_tokens = history
+    let system_text = history
+        .iter()
+        .find(|m| m.role == flashagent_llm::Role::System)
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let system_has_memory = !memory_block.is_empty() && system_text.contains(memory_block);
+    // The project outline (`PROJECT PLAN ...`) is embedded in the system prompt
+    // for KV-prefix stability, but belongs under "Memory and project" in the
+    // component breakdown rather than inflating "System prompt".
+    let project_plan_tokens = flashagent_core::prompt::extract_project_plan_section(system_text)
+        .map(&count)
+        .unwrap_or(0);
+    let system_total: usize = history
         .iter()
         .filter(|m| m.role == flashagent_llm::Role::System)
         .map(|m| count(&m.content))
-        .sum::<usize>()
-        .saturating_sub(if system_has_memory { memory_tokens } else { 0 });
-    usage.memory_tokens = memory_tokens;
+        .sum();
+    let subtracted = (if system_has_memory { memory_tokens } else { 0 }) + project_plan_tokens;
+    usage.system_tokens = system_total.saturating_sub(subtracted);
+    usage.memory_tokens = memory_tokens.saturating_add(project_plan_tokens);
     // Every advertised schema, MCP included.
     usage.tools_tokens = tools
         .specs()
@@ -2855,6 +2904,7 @@ async fn run_headless_prompt(
         .with_personality(&config.personality)
         .with_subagents(has_tool("agent"))
         .with_ask_user(false)
+        .with_skills(flashagent_tools::skill_tools::available_skill_names(cwd, None))
         .with_memory(memory_block)
         .with_orchestrator_role(orch_role);
     let sys_prompt = build_system_prompt(&prompt_config);

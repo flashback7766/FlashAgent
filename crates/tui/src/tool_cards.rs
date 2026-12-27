@@ -86,13 +86,6 @@ pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
                 }
             }
         }
-        "git" => {
-            let action = text("action").unwrap_or("status");
-            match text("path") {
-                Some(path) => format!("{action} {path}"),
-                None => action.to_string(),
-            }
-        }
         "web" => {
             let action = text("action").unwrap_or("fetch");
             if action == "search" {
@@ -150,13 +143,10 @@ pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
                     let first = questions.and_then(|q| q.first()).and_then(|q| q.get("question")).and_then(|q| q.as_str());
                     first.or_else(|| text("question")).unwrap_or(tr("a question")).to_string()
                 }
-                "attach" => text("prompt").unwrap_or(tr("a file")).to_string(),
-                "handoff" => text("path").unwrap_or(tr("file")).to_string(),
-                "open" => text("target").unwrap_or("").to_string(),
+                        "open" => text("target").unwrap_or("").to_string(),
                 "form" => text("title").map(str::to_string).unwrap_or_else(|| tr("form").to_string()),
                 "steps" => text("title").map(str::to_string).unwrap_or_else(|| tr("steps").to_string()),
-                "notify" => text("text").unwrap_or("").to_string(),
-                _ => mode.to_string(),
+                    _ => mode.to_string(),
             }
         }
         "memory" => {
@@ -201,7 +191,6 @@ fn action(name: &str, parsed: &serde_json::Value, state: CallState) -> String {
             "patch" => (tr("Patching"), tr("Patched"), tr("Failed to edit")),
             _ => (tr("Editing"), tr("Edited"), tr("Failed to edit")),
         },
-        "git" => (tr("Checking git"), tr("Checked git"), tr("Failed to check git")),
         "web" => match parsed.get("action").and_then(|a| a.as_str()).unwrap_or("fetch") {
             "search" => (tr("Searching web:"), tr("Searched web:"), tr("Web search failed:")),
             "request" => (tr("Requesting"), tr("Requested"), tr("Request failed")),
@@ -224,8 +213,6 @@ fn action(name: &str, parsed: &serde_json::Value, state: CallState) -> String {
         "user_interaction" => match parsed.get("mode").and_then(|m| m.as_str()).unwrap_or("ask") {
             "attach" => (tr("Asking for files:"), tr("Files attached:"), tr("No files attached")),
             "handoff" => (tr("Opening for you:"), tr("Handed off:"), tr("Handoff failed:")),
-            "open" => (tr("Opening"), tr("Opened"), tr("Failed to open")),
-            "form" => (tr("Filling a form:"), tr("Form answered:"), tr("Form cancelled")),
             "steps" => (tr("Walking through:"), tr("Walkthrough done:"), tr("Walkthrough stopped:")),
             "notify" => (tr("Notifying user:"), tr("Notified user:"), tr("Notice failed:")),
             _ => (tr("Asking user:"), tr("Asked user:"), tr("Cancelled question")),
@@ -235,14 +222,12 @@ fn action(name: &str, parsed: &serde_json::Value, state: CallState) -> String {
             "str_replace" | "insert" => (tr("Updating memory"), tr("Updated memory"), tr("Failed to update memory")),
             "delete" => (tr("Removing memory"), tr("Removed memory"), tr("Failed to remove memory")),
             "rename" => (tr("Renaming memory"), tr("Renamed memory"), tr("Failed to rename memory")),
-            "import" => (tr("Importing memory"), tr("Imported memory"), tr("Failed to import memory")),
             _ => (tr("Reading memory"), tr("Read memory"), tr("Failed to read memory")),
         },
         "memory_read" => (tr("Reading memory"), tr("Read memory"), tr("Failed to read memory")),
         "web_search" => (tr("Searching web:"), tr("Searched web:"), tr("Web search failed:")),
         "web_fetch" => (tr("Fetching"), tr("Fetched"), tr("Failed to fetch")),
         "git_status" => (tr("Checking git status"), tr("Checked git status"), tr("Failed to check git status")),
-        "env_info" => (tr("Inspecting environment"), tr("Inspected environment"), tr("Failed to inspect environment")),
         "ask_user" => (tr("Asking user:"), tr("Asked user:"), tr("Cancelled question")),
         "git_diff" => {
             let what = if parsed.get("staged").and_then(|s| s.as_bool()).unwrap_or(false) { tr("staged git diff") } else { "git diff" };
@@ -500,7 +485,7 @@ fn preparing_action(name: &str) -> &'static str {
         "read" | "read_file" | "outline_file" => crate::i18n::tr("Preparing read"),
         "git" | "git_status" | "git_diff" => crate::i18n::tr("Preparing git command"),
         "web" | "web_search" | "web_fetch" => crate::i18n::tr("Preparing request"),
-        "agent" | "spawn_agent" | "send_message" | "review_agent" => crate::i18n::tr("Preparing subagent call"),
+        "agent" | "spawn_agent" | "send_message" => crate::i18n::tr("Preparing subagent call"),
         "memory" | "memory_read" => crate::i18n::tr("Preparing memory change"),
         "user_interaction" | "ask_user" => crate::i18n::tr("Preparing question"),
         "" => crate::i18n::tr("Preparing call"),
@@ -745,7 +730,7 @@ impl ChatView {
         let call = &mut self.lines[i].tool_calls[k];
         call.is_running = false;
         call.is_error = is_error;
-        call.result = result.map(str::to_string);
+        call.result = result.map(crate::cap_tool_result);
         // Its state is not known when a read starts. If it fails or is
         // refused, detach it from the successful reads immediately above it.
         if has_problem(call) && self.lines[i].tool_calls.len() > 1 && last {

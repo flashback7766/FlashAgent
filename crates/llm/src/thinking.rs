@@ -10,8 +10,6 @@ pub enum ThinkingProtocol {
     ReasoningEffort,
     /// `reasoning: { effort: "<preset>" }`
     ReasoningObject,
-    /// `thinking: { type: "enabled"|"disabled", budget_tokens: N }`
-    ThinkingObject,
     /// `enable_thinking: bool`
     BooleanFlag,
     /// `reasoning: "<preset>"` and `enable_thinking: bool`
@@ -450,15 +448,6 @@ impl ThinkingProfile {
             ThinkingProtocol::ReasoningObject => {
                 body["reasoning"] = serde_json::json!({ "effort": effort });
             }
-            // Kept: a stored config may name this protocol even though nothing
-            // selects it any more, and an unsent variant would break the match.
-            ThinkingProtocol::ThinkingObject => {
-                if is_off {
-                    body["thinking"] = serde_json::json!({ "type": "disabled" });
-                } else {
-                    body["thinking"] = serde_json::json!({ "type": "enabled", "budget_tokens": 1024 });
-                }
-            }
             ThinkingProtocol::BooleanFlag => {
                 let enabled = !is_off;
                 body["enable_thinking"] = serde_json::json!(enabled);
@@ -515,20 +504,17 @@ impl ThinkingProfile {
     }
 
 /// The level is decided by the user's own message and held for every step of
-/// the task: switching presets between steps costs the backend its prefix
-/// cache. Only a failed tool result raises it.
+/// the task: switching presets between tool steps oscillates `enable_thinking`/
+/// `chat_template_kwargs` and busts the backend's KV prefix cache.
 ///
 /// Signals are structural, not keyword lists, so Russian prompts are scored
 /// the same as English ones; length is counted in characters, not bytes.
 pub fn analyze_turn_complexity(messages: &[crate::types::ChatMessage]) -> TaskComplexity {
     use crate::types::Role;
 
-    let Some(last) = messages.last() else {
+    if messages.is_empty() {
         return TaskComplexity::Medium;
-    };
-
-    // A failed step is worth thinking about, whatever the task looked like.
-    let last_failed = last.role == Role::Tool && Self::looks_like_failure(&last.content);
+    }
 
     // The task's own message, not tool output and not a "yes" given mid-task.
     let mut base = messages
@@ -555,9 +541,6 @@ pub fn analyze_turn_complexity(messages: &[crate::types::ChatMessage]) -> TaskCo
         }
     }
 
-    if last_failed {
-        return Self::raise(base);
-    }
     base
 }
 
@@ -628,9 +611,6 @@ fn user_message_complexity(raw: &str) -> TaskComplexity {
 
     if let Some(explicit) = Self::explicit_override(&lower) {
         return explicit;
-    }
-    if crate::thinking::is_greeting_text(prompt) {
-        return TaskComplexity::Minimal;
     }
 
     // Characters, not bytes: Cyrillic is two bytes per letter.
@@ -844,9 +824,7 @@ pub fn analyze_tgbot_complexity(messages: &[crate::types::ChatMessage]) -> TaskC
         || lower.contains("и ещё")
         || lower.contains("сразу на несколько");
 
-    let base = if crate::thinking::is_greeting_text(&clean)
-        || (chars <= 40 && !has_trouble && !is_issue && !has_media && !multi_step)
-    {
+    let base = if chars <= 40 && !has_trouble && !is_issue && !has_media && !multi_step {
         TaskComplexity::Minimal
     } else if chars <= 110 && !has_trouble && !is_issue && !has_media && !multi_step {
         TaskComplexity::Low
@@ -938,69 +916,6 @@ pub fn analyze_tgbot_complexity(messages: &[crate::types::ChatMessage]) -> TaskC
 
         None
     }
-}
-
-pub fn is_greeting_text(prompt: &str) -> bool {
-    let raw = prompt.trim();
-    if raw.is_empty() {
-        return false;
-    }
-
-    let clean_lower = raw
-        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
-        .to_lowercase();
-    if clean_lower.is_empty() {
-        return false;
-    }
-
-    let is_exact = matches!(
-        clean_lower.as_str(),
-        "hi" | "hello" | "hey" | "howdy" | "sup" | "yo" | "bye" | "goodbye" | "cya" | "see ya"
-        | "thanks" | "thank you" | "thx" | "cool" | "nice" | "great" | "awesome" | "cheers"
-        | "help" | "who are you" | "how are you" | "what can you do" | "what are you doing" | "what's up" | "whats up"
-        | "good morning" | "good afternoon" | "good evening" | "good night"
-    );
-    if is_exact {
-        return true;
-    }
-
-    let words: Vec<&str> = raw
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if words.is_empty() {
-        return false;
-    }
-
-    let first = words[0].to_lowercase();
-    let is_greeting_head = matches!(
-        first.as_str(),
-        "hello" | "hi" | "hey" | "howdy" | "sup" | "yo"
-    );
-
-    let is_greeting_phrase = first == "good";
-
-    if is_greeting_head || is_greeting_phrase {
-        if words.len() == 1 {
-            return true;
-        }
-        let is_all_pleasantry = words[1..].iter().all(|w| {
-            let wl = w.to_lowercase();
-            matches!(
-                wl.as_str(),
-                "there" | "all" | "everyone" | "friend" | "bro" | "agent" | "today"
-                | "how" | "are" | "you" | "is" | "it" | "going" | "up" | "doing"
-                | "what" | "new"
-                | "morning" | "afternoon" | "evening" | "night" | "day"
-            )
-        });
-        if is_all_pleasantry && words.len() <= 6 {
-            return true;
-        }
-    }
-
-    false
 }
 
 /// Embedding models cannot chat, so they are never offered.
@@ -1139,32 +1054,6 @@ pub fn parse_gemini_models(data: &serde_json::Value) -> Vec<DiscoveredModel> {
             })
         })
         .collect()
-}
-
-/// AgentRouter's listing names models but omits their limits and effort
-/// levels. Exact ids only, from the public OpenCode inference catalog checked
-/// on 2026-11-01; anything the connected server reports takes precedence.
-pub(crate) fn fill_agentrouter_metadata(models: &mut [DiscoveredModel]) {
-    for model in models {
-        let efforts: &[&str] = match model.id.as_str() {
-            "gpt-6.1-sol" | "gpt-6-astra" => &["low", "medium", "high", "xhigh", "max"],
-            "gpt-5.6-sol" => &["none", "low", "medium", "high", "xhigh", "max"],
-            _ => continue,
-        };
-        if model.context_length.is_none() && model.max_context_length.is_none() {
-            model.context_length = Some(1_050_000);
-        }
-        if model.thinking.is_unreported() {
-            model.thinking = ThinkingProfile {
-                presets: efforts.iter().map(|s| s.to_string()).collect(),
-                protocol: ThinkingProtocol::ReasoningEffort,
-                supported: true,
-                default_preset: None,
-            };
-        }
-        model.supports_tools = true;
-        model.supports_vision = true;
-    }
 }
 
 /// LM Studio `/api/v1/models`, `/api/v0/models`, or OpenAI `/v1/models`.
@@ -1378,6 +1267,17 @@ pub fn parse_server_models(data: &serde_json::Value) -> Vec<DiscoveredModel> {
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_lowercase())).collect())
                 .unwrap_or_default();
             if !levels.is_empty() {
+                // Preserve ReasoningObject when OpenRouter's `supported_parameters`
+                // declared `reasoning`, rather than overwriting it with `reasoning_effort`.
+                let protocol = if thinking.protocol == ThinkingProtocol::ReasoningObject
+                    || m.get("supported_parameters")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|params| params.iter().any(|p| p.as_str() == Some("reasoning")))
+                {
+                    ThinkingProtocol::ReasoningObject
+                } else {
+                    ThinkingProtocol::ReasoningEffort
+                };
                 thinking = ThinkingProfile {
                     default_preset: reasoning
                         .get("default_effort")
@@ -1385,7 +1285,7 @@ pub fn parse_server_models(data: &serde_json::Value) -> Vec<DiscoveredModel> {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_lowercase()),
                     presets: levels,
-                    protocol: ThinkingProtocol::ReasoningEffort,
+                    protocol,
                     supported: true,
                 };
             }
@@ -1474,24 +1374,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agentrouters_sparse_list_gets_exact_model_defaults_without_overwriting_the_server() {
-        let mut models = parse_server_models(&serde_json::json!({"data":[
-            {"id":"gpt-6.1-sol", "owned_by":"custom", "supported_endpoint_types":["openai"]},
-            {"id":"gpt-6-astra", "context_length":64000,"capabilities":{"reasoning_effort_levels":["high"]}},
-            {"id":"gpt-5.6-sol"}, {"id":"gpt-6.1-sol-custom-alias"}
-        ]}));
-        fill_agentrouter_metadata(&mut models);
-        assert_eq!(models[0].context_length,Some(1_050_000));
-        assert_eq!(models[0].thinking.presets,["low","medium","high","xhigh","max"]);
-        assert!(models[0].supports_tools && models[0].supports_vision);
-        assert_eq!(models[1].context_length,Some(64000),"a gateway can serve a smaller window");
-        assert_eq!(models[1].thinking.presets,["high"],"reported efforts beat reference metadata");
-        assert_eq!(models[2].thinking.presets.first().map(String::as_str),Some("none"));
-        assert_eq!(models[3].context_length,None,"an alias is not the same exact model");
-        assert!(models[3].thinking.is_unreported());
-    }
-
-    #[test]
     fn openrouters_own_list_of_efforts_is_read_rather_than_guessed_at() {
         // The shape OpenRouter actually sends today. The app used to answer
         // with a fixed low/medium/high, so `xhigh` and `max` were unreachable
@@ -1514,6 +1396,7 @@ mod tests {
         );
         assert_eq!(m.thinking.default_preset.as_deref(), Some("max"));
         assert!(m.thinking.supported);
+        assert_eq!(m.thinking.protocol, ThinkingProtocol::ReasoningObject, "OpenRouter uses reasoning: {{ effort }}");
         // And every one of them can be chosen.
         for level in ["max", "xhigh", "high", "medium", "low"] {
             assert!(m.thinking.presets.iter().any(|p| p == level), "{level} was dropped");
@@ -2151,7 +2034,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_tool_raises_the_level_but_a_successful_one_does_not() {
+    fn tool_outputs_do_not_oscillate_auto_effort_mid_turn() {
         use crate::types::{ChatMessage, Role};
         let tool = |content: &str| ChatMessage {
             role: Role::Tool,
@@ -2166,19 +2049,16 @@ mod tests {
         let base = ThinkingProfile::analyze_turn_complexity(std::slice::from_ref(&task));
 
         // Switching presets between steps costs the prefix cache.
-        assert_eq!(
-            ThinkingProfile::analyze_turn_complexity(&[task.clone(), tool("exit code: 0\noutput:\ndone")]),
-            base
-        );
-
-        for failure in [
+        for output in [
+            "exit code: 0\noutput:\ndone",
             "error: no such file: src/confg.rs",
             "exit code: 101\noutput:\ntest failures",
             "panicked at src/main.rs:42",
         ] {
-            assert!(
-                ThinkingProfile::analyze_turn_complexity(&[task.clone(), tool(failure)]) > base,
-                "{failure}"
+            assert_eq!(
+                ThinkingProfile::analyze_turn_complexity(&[task.clone(), tool(output)]),
+                base,
+                "Auto effort must stay stable across tool outputs to preserve KV cache: {output}"
             );
         }
     }
@@ -2208,24 +2088,6 @@ mod tests {
             TaskComplexity::High,
             "the level must not drop halfway through a task"
         );
-    }
-
-    #[test]
-    fn test_is_greeting_text_variants() {
-        assert!(is_greeting_text("Hello!"));
-        assert!(is_greeting_text("Hi there"));
-        assert!(is_greeting_text("Hey!"));
-        assert!(is_greeting_text("Good morning"));
-        assert!(is_greeting_text("Hello there"));
-        assert!(is_greeting_text("Hi!"));
-        assert!(is_greeting_text("Thanks"));
-        assert!(is_greeting_text("Thank you!"));
-        assert!(is_greeting_text("Who are you?"));
-        assert!(is_greeting_text("How are you?"));
-
-        assert!(!is_greeting_text("Hello, write me a web server in Rust"));
-        assert!(!is_greeting_text("fn main() { println!(); }"));
-        assert!(!is_greeting_text("Fix bug in code"));
     }
 
     #[test]

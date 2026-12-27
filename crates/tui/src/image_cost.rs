@@ -40,11 +40,11 @@ pub struct ImageCosts {
 
 impl ImageCosts {
     fn path() -> Option<PathBuf> {
-        if let Ok(exe) = std::env::current_exe() {
-            let exe = exe.to_string_lossy().to_string();
-            if exe.contains("/deps/") || exe.contains("\\deps\\") {
-                return Some(std::env::temp_dir().join("flashagent_test_image_costs.json"));
-            }
+        if flashagent_core::is_test_runner() {
+            return Some(std::env::temp_dir().join(format!(
+                "flashagent_test_image_costs_{}.json",
+                std::process::id()
+            )));
         }
         std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))

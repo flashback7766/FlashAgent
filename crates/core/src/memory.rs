@@ -267,14 +267,14 @@ fn doc_block(model: &str, doc: &MemoryDoc, whole: bool) -> String {
         let lines = outline(&doc.content);
         if lines.is_empty() {
             format!(
-                "## {} ({})\n\n[{} tokens; no headings, read point-wise with read_file if needed]\n",
+                "## {} ({})\n\n[{} tokens; no headings, read point-wise with read if needed]\n",
                 doc.path.display(),
                 doc.kind.label(),
                 token_count(model, &doc.content)
             )
         } else {
             format!(
-                "## {} ({}) — outline only, {} tokens total; read the file point-wise with read_file if needed\n\n{}\n",
+                "## {} ({}) — outline only, {} tokens total; read the file point-wise with read if needed\n\n{}\n",
                 doc.path.display(),
                 doc.kind.label(),
                 token_count(model, &doc.content),
@@ -348,7 +348,7 @@ pub fn injection_block(model: &str, docs: &[MemoryDoc], max_tokens: usize) -> St
     }
     let note_of = |left_out: &[String]| {
         format!(
-            "[{} more memory file(s) did not fit in the budget: {}. Read one with read_file if you need it.]",
+            "[{} more memory file(s) did not fit in the budget: {}. Read one with read if you need it.]",
             left_out.len(),
             left_out.join(", ")
         )
@@ -576,7 +576,7 @@ mod tests {
         assert!(block.contains("outline only"));
         assert!(block.contains("## Section 1"));
         assert!(!block.contains(big_body.trim()));
-        assert!(block.contains("read_file"));
+        assert!(block.contains("with read if needed"));
     }
 
     #[test]

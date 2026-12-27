@@ -327,8 +327,9 @@ fn shell_command(cmd: &str, cwd: &std::path::Path) -> tokio::process::Command {
     c
 }
 
-/// A process group, or on Windows the process and its children.
-pub(crate) fn kill_pid_tree(pid: u32) {
+/// Synchronous process-group / process-tree kill. On Windows this invokes
+/// `taskkill` synchronously and must not be called directly on an async worker.
+fn kill_pid_tree_sync(pid: u32) {
     #[cfg(unix)]
     // SAFETY: plain syscall on a pid we spawned; a stale pid only yields ESRCH.
     unsafe {
@@ -346,9 +347,42 @@ pub(crate) fn kill_pid_tree(pid: u32) {
     }
 }
 
+/// A process group, or on Windows the process and its children.
+/// On Windows, offloads synchronous `taskkill` onto the blocking pool when
+/// called from an async runtime so worker threads are never blocked.
+pub(crate) fn kill_pid_tree(pid: u32) {
+    #[cfg(unix)]
+    kill_pid_tree_sync(pid);
+    #[cfg(windows)]
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || kill_pid_tree_sync(pid));
+        } else {
+            kill_pid_tree_sync(pid);
+        }
+    }
+}
+
 fn kill_tree(child: &mut Child) {
     if let Some(pid) = child.id() {
         kill_pid_tree(pid);
+        #[cfg(not(windows))]
+        let _ = child.start_kill();
+        #[cfg(windows)]
+        if tokio::runtime::Handle::try_current().is_err() {
+            let _ = child.start_kill();
+        }
+    } else {
+        let _ = child.start_kill();
+    }
+}
+
+async fn kill_tree_async(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        let _ = tokio::task::spawn_blocking(move || kill_pid_tree_sync(pid)).await;
+        #[cfg(unix)]
+        kill_pid_tree_sync(pid);
     }
     let _ = child.start_kill();
 }
@@ -448,7 +482,8 @@ async fn run_in(cwd: &std::path::Path, cmd: &str, timeout: Duration, registry: O
             let id = registry.adopt(child, cmd, buffer, [p1, p2], started, true);
             return Ok(format!(
                 "The user moved this command to the background; it keeps running as background task {id}. \
-                 A notice will arrive when it exits, so there is no need to poll it; {{\"task_id\":{id},\"kill\":true}} stops it.\n\
+                 A notice will arrive when it exits, so there is no need to poll it; use the `task` tool with \
+                 {{\"action\":\"output\",\"task_id\":{id}}} to check its output or {{\"action\":\"stop\",\"task_id\":{id}}} to stop it.\n\
                  output so far:\n{}",
                 if so_far.trim().is_empty() { "(no output yet)" } else { &so_far }
             ));
@@ -463,7 +498,7 @@ async fn run_in(cwd: &std::path::Path, cmd: &str, timeout: Duration, registry: O
         }
         Err(_) => {
             if let Some(mut child) = guard.0.take() {
-                kill_tree(&mut child);
+                kill_tree_async(&mut child).await;
                 let _ = child.wait().await;
             }
             drain_pumps(&mut p1, &mut p2).await;
@@ -480,18 +515,10 @@ async fn run_in(cwd: &std::path::Path, cmd: &str, timeout: Duration, registry: O
     let complete = drain_pumps(&mut p1, &mut p2).await;
     let out = buffer.lock();
     let out = tail_noted(&out, 16_000);
-    // A search that matched nothing exits 1 and prints nothing: `grep`, `rg`
-    // and the diff tools all report "no matches" that way. An agent reading it
-    // as a failure cannot tell that apart from a tool that broke, and answers
-    // such a call by retrying or by asking the user. Exit 1 with nothing to say
-    // is an answer, not an error.
     let silence = out.trim().is_empty();
     let out = if silence { "(no output)" } else { &out };
     let note = if complete { "" } else { "\n[a background process still holds the output pipe; later output is not captured]" };
-    if status.success() || (silence && status.code() == Some(1)) {
-        // The real code either way: this project has been bitten by a status
-        // line showing a number that was not true, and "not an error" has to be
-        // said without inventing a 0.
+    if status.success() {
         Ok(format!("exit code: {}\noutput:\n{out}{note}", status.code().unwrap_or(0)))
     } else {
         Err(ToolError::Other(format!(
@@ -617,6 +644,8 @@ struct ShellTask {
     kill_requested: bool,
     stopped_by_user: bool,
     detached: bool,
+    /// Signals when the task has finished and its final state is recorded.
+    exited: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Default)]
@@ -699,7 +728,14 @@ impl Drop for ShellRegistry {
 }
 
 /// Owns the child until it exits, then records how and sends the one notice.
-async fn watch(shared: Arc<Shared>, id: u32, child: Child, stop: oneshot::Receiver<()>, pumps: [tokio::task::JoinHandle<()>; 2]) {
+async fn watch(
+    shared: Arc<Shared>,
+    id: u32,
+    child: Child,
+    stop: oneshot::Receiver<()>,
+    pumps: [tokio::task::JoinHandle<()>; 2],
+    exited_tx: tokio::sync::watch::Sender<bool>,
+) {
     // Dropped with the runtime, it still takes the process tree down.
     let mut guard = TreeGuard(Some(child));
     let code = match guard.0.as_mut() {
@@ -707,7 +743,7 @@ async fn watch(shared: Arc<Shared>, id: u32, child: Child, stop: oneshot::Receiv
             biased;
             status = child.wait() => status.ok().and_then(|s| s.code()),
             Ok(()) = stop => {
-                kill_tree(child);
+                kill_tree_async(child).await;
                 child.wait().await.ok().and_then(|s| s.code())
             }
         },
@@ -722,7 +758,10 @@ async fn watch(shared: Arc<Shared>, id: u32, child: Child, stop: oneshot::Receiv
     drain_pumps(&mut p1, &mut p2).await;
     let notice = {
         let mut tasks = shared.tasks.lock();
-        let Some(task) = tasks.get_mut(&id) else { return };
+        let Some(task) = tasks.get_mut(&id) else {
+            let _ = exited_tx.send(true);
+            return;
+        };
         task.state = if task.kill_requested { TaskState::Killed } else { TaskState::Exited(code) };
         let ended = Instant::now();
         task.ended = Some(ended);
@@ -742,6 +781,7 @@ async fn watch(shared: Arc<Shared>, id: u32, child: Child, stop: oneshot::Receiv
             by_user: task.stopped_by_user && task.state == TaskState::Killed,
         }
     };
+    let _ = exited_tx.send(true);
     shared.notices.lock().publish(notice);
     // Only now that the notice exists: a pruned task would leave the model
     // hearing about one it can no longer ask for.
@@ -818,6 +858,7 @@ impl ShellRegistry {
     ) -> u32 {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (stop_tx, stop_rx) = oneshot::channel();
+        let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
         let task = ShellTask {
             id,
             command: cmd.to_string(),
@@ -830,12 +871,13 @@ impl ShellRegistry {
             kill_requested: false,
             stopped_by_user: false,
             detached,
+            exited: exited_rx,
         };
         let mut tasks = self.shared.tasks.lock();
         prune_finished(&mut tasks);
         tasks.insert(id, task);
         drop(tasks);
-        tokio::spawn(watch(self.shared.clone(), id, child, stop_rx, pumps));
+        tokio::spawn(watch(self.shared.clone(), id, child, stop_rx, pumps, exited_tx));
         id
     }
 
@@ -849,7 +891,8 @@ impl ShellRegistry {
         let p2 = tokio::spawn(pump(stderr, buffer.clone()));
         let id = self.adopt(child, cmd, buffer, [p1, p2], Instant::now(), false);
         Ok(format!(
-            "started background task {id}. A notice arrives when it exits; {{\"task_id\":{id}}} shows its output so far, adding \"kill\":true stops it."
+            "started background task {id}. A notice arrives when it exits; use the `task` tool with \
+             {{\"action\":\"output\",\"task_id\":{id}}} to check its output or {{\"action\":\"stop\",\"task_id\":{id}}} to stop it."
         ))
     }
 
@@ -892,25 +935,31 @@ impl ShellRegistry {
     }
 
     /// Waits a moment for the process to be gone, so what is reported is final.
-    /// Waits a moment for the process to be gone, so what is reported is final.
     /// `stop()` only asks; a wedged child can ignore a stop and keep running, and
     /// the model must not read that as done.
     pub async fn kill(&self, id: u32) -> Result<String, ToolError> {
-        if !self.stop(id) {
-            let state = self.state(id).ok_or_else(|| ToolError::Other(format!("no such background task: {id}")))?;
-            return Ok(format!("task {id} had already ended: it {}", state.describe()));
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.state(id) == Some(TaskState::Running) && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let mut exited = {
+            let mut tasks = self.shared.tasks.lock();
+            let Some(task) = tasks.get_mut(&id) else {
+                return Err(ToolError::Other(format!("no such background task: {id}")));
+            };
+            if task.state != TaskState::Running {
+                return Ok(format!("task {id} had already ended: it {}", task.state.describe()));
+            }
+            task.kill_requested = true;
+            if let Some(stop) = task.stop.take() {
+                let _ = stop.send(());
+            }
+            task.exited.clone()
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(3), exited.wait_for(|&done| done)).await;
         let output = self.output(id).unwrap_or_default();
         let head = if output.trim().is_empty() { "(no output)".to_string() } else { output.clone() };
         let still_running = self.state(id) == Some(TaskState::Running);
         Ok(if still_running {
             format!(
                 "task {id} is still running; the stop was sent but the process did not go away. output:\n{}",
-                if output.trim().is_empty() { "(no output)".to_string() } else { head }
+                head
             )
         } else {
             format!("task {id} killed. output:\n{}", head)
@@ -1095,18 +1144,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_search_that_matched_nothing_is_an_answer_not_a_failure() {
-        // `grep` exits 1 on no match and says nothing else. Read as a tool that
-        // broke, an agent either retries the same search or hands the question
-        // back to the user instead of saying the file is not there.
+    async fn silent_exit_one_is_reported_as_error_with_exit_code_1() {
         #[cfg(windows)]
         let cmd = "exit 1";
         #[cfg(not(windows))]
-        let cmd = "printf 'a\\n' | grep -q zzz-not-there";
-        let out = run_foreground(cmd, Duration::from_secs(10)).await.unwrap();
-        assert!(out.contains("(no output)"), "{out}");
-        // The code stays what it was: "not an error" must not be told as a 0.
-        assert!(out.contains("exit code: 1"), "{out}");
+        let cmd = "false";
+        let err = run_foreground(cmd, Duration::from_secs(10)).await.unwrap_err().to_string();
+        assert!(err.contains("(no output)"), "{err}");
+        assert!(err.contains("exit code: 1"), "{err}");
     }
 
     #[tokio::test]
@@ -1196,6 +1241,8 @@ mod tests {
         let registry = ShellRegistry::new();
         let msg = registry.spawn_background("echo bg-marker-123; sleep 30").unwrap();
         assert!(msg.contains("background task 1"), "got: {msg}");
+        assert!(msg.contains("`task`") && msg.contains("\"action\":\"stop\""), "stale instruction: {msg}");
+        assert!(!msg.contains("\"kill\":true"), "stale kill instruction: {msg}");
 
         let mut saw_output = false;
         for _ in 0..100 {
@@ -1271,6 +1318,8 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(2), call).await.expect("the call did not return").unwrap().unwrap();
         assert!(result.contains("moved this command to the background"), "{result}");
         assert!(result.contains("background task 1"), "{result}");
+        assert!(result.contains("`task`") && result.contains("\"action\":\"stop\""), "{result}");
+        assert!(!result.contains("\"kill\":true"), "{result}");
         assert!(result.contains("before"), "{result}");
         assert!(!registry.foreground_running());
         assert_eq!(registry.state(1), Some(TaskState::Running));

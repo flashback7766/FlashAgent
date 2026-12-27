@@ -5,16 +5,9 @@ use std::path::{Path, PathBuf};
 
 use flashagent_core::base64_encode;
 use flashagent_core::ToolOutput;
-use serde::Deserialize;
 
 /// Base64 adds a third, and a model's image budget is hundreds of tokens.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
-
-#[derive(Debug, Deserialize)]
-pub struct ViewImageArgs {
-    /// Relative to the working directory, or absolute.
-    pub path: String,
-}
 
 fn media_type(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_lowercase().as_str() {
@@ -54,36 +47,25 @@ fn resolve(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-pub fn view_image(cwd: &Path, args_json: &str, vision_supported: bool) -> ToolOutput {
+pub fn view_image(cwd: &Path, raw_path: &str, vision_supported: bool) -> ToolOutput {
     let fail = |msg: String| ToolOutput { content: msg, is_error: true, images: Vec::new() };
-
-    // Through the same resolver as the approval card and the permissions, so
-    // `file_path` is read as the path they showed.
-    let Some(value) = flashagent_llm::effective_args(args_json, "view_image") else {
-        return fail("view_image: bad arguments: not a JSON object".to_string());
-    };
-    let args: ViewImageArgs = match serde_json::from_value(value) {
-        Ok(a) => a,
-        Err(e) => return fail(format!("view_image: bad arguments: {e}")),
-    };
 
     // Said plainly instead of sending a picture to a model that cannot see it.
     if !vision_supported {
         return fail(
-            "view_image: the current model cannot see images. Tell the user which file you \
-             wanted to look at and ask them to switch to a vision model (F3)."
+            "read (image): the current model cannot see images. Tell the user which file you \
+             wanted to look at and ask them to switch to a vision-capable model."
                 .to_string(),
         );
     }
 
-    let path = match resolve(cwd, &args.path) {
+    let path = match resolve(cwd, raw_path) {
         Ok(p) => p,
-        Err(e) => return fail(format!("view_image: {e}")),
+        Err(e) => return fail(format!("read (image): {e}")),
     };
     let Some(media) = media_type(&path) else {
         return fail(format!(
-            "view_image: {} is not an image format a model can read (png, jpg, gif, webp, bmp)",
-            args.path
+            "read (image): {raw_path} is not an image format a model can read (png, jpg, gif, webp)"
         ));
     };
     // The size is looked at before the file is read: a limit that is checked
@@ -92,26 +74,24 @@ pub fn view_image(cwd: &Path, args_json: &str, vision_supported: bool) -> ToolOu
     match std::fs::metadata(&path) {
         Ok(meta) if meta.len() > MAX_BYTES as u64 => {
             return fail(format!(
-                "view_image: {} is {:.1} MB, over the {} MB limit: resize it or point at a smaller copy",
-                args.path,
+                "read (image): {raw_path} is {:.1} MB, over the {} MB limit: resize it or point at a smaller copy",
                 meta.len() as f64 / (1024.0 * 1024.0),
                 MAX_BYTES / (1024 * 1024)
             ));
         }
         Ok(_) => {}
-        Err(e) => return fail(format!("view_image: could not read {}: {e}", args.path)),
+        Err(e) => return fail(format!("read (image): could not read {raw_path}: {e}")),
     }
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) => return fail(format!("view_image: could not read {}: {e}", args.path)),
+        Err(e) => return fail(format!("read (image): could not read {raw_path}: {e}")),
     };
     if bytes.is_empty() {
-        return fail(format!("view_image: {} is empty", args.path));
+        return fail(format!("read (image): {raw_path} is empty"));
     }
     if bytes.len() > MAX_BYTES {
         return fail(format!(
-            "view_image: {} is {:.1} MB, over the {} MB limit: resize it or point at a smaller copy",
-            args.path,
+            "read (image): {raw_path} is {:.1} MB, over the {} MB limit: resize it or point at a smaller copy",
             bytes.len() as f64 / (1024.0 * 1024.0),
             MAX_BYTES / (1024 * 1024)
         ));
@@ -122,8 +102,7 @@ pub fn view_image(cwd: &Path, args_json: &str, vision_supported: bool) -> ToolOu
         .unwrap_or_default();
     ToolOutput {
         content: format!(
-            "Opened {}{size}. The image follows this result. Describe what you actually see in it.",
-            args.path
+            "Opened {raw_path}{size}. The image follows this result. Describe what you actually see in it."
         ),
         is_error: false,
         images: vec![format!("data:{media};base64,{}", base64_encode(&bytes))],
@@ -148,7 +127,7 @@ mod tests {
     fn an_image_comes_back_as_an_image() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("diagram.png"), png(1440, 900)).unwrap();
-        let out = view_image(dir.path(), r#"{"path":"diagram.png"}"#, true);
+        let out = view_image(dir.path(), "diagram.png", true);
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("1440×900"), "{}", out.content);
         assert_eq!(out.images.len(), 1);
@@ -156,18 +135,10 @@ mod tests {
     }
 
     #[test]
-    fn a_path_given_as_file_path_is_the_one_approved() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("d.png"), png(2, 2)).unwrap();
-        let out = view_image(dir.path(), r#"{"file_path":"d.png"}"#, true);
-        assert!(!out.is_error, "{}", out.content);
-    }
-
-    #[test]
     fn a_model_that_cannot_see_is_told_so_instead_of_being_shown() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("d.png"), png(2, 2)).unwrap();
-        let out = view_image(dir.path(), r#"{"path":"d.png"}"#, false);
+        let out = view_image(dir.path(), "d.png", false);
         assert!(out.is_error);
         assert!(out.images.is_empty(), "nothing is sent into a model that cannot read it");
         assert!(out.content.contains("cannot see images"), "{}", out.content);
@@ -177,7 +148,7 @@ mod tests {
     fn a_file_that_is_not_an_image_is_refused_by_its_own_name() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.md"), "# hello").unwrap();
-        let out = view_image(dir.path(), r#"{"path":"notes.md"}"#, true);
+        let out = view_image(dir.path(), "notes.md", true);
         assert!(out.is_error);
         assert!(out.content.contains("not an image format"), "{}", out.content);
     }
@@ -189,9 +160,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret.png"), png(1, 1)).unwrap();
         let path = outside.path().join("secret.png");
-        // serde, not format!: Windows backslashes are escapes in JSON strings.
-        let args = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
-        let out = view_image(dir.path(), &args, true);
+        let out = view_image(dir.path(), &path.to_string_lossy(), true);
         assert!(out.is_error);
         assert!(out.content.contains("outside the working directory"), "{}", out.content);
     }
@@ -199,7 +168,7 @@ mod tests {
     #[test]
     fn a_missing_file_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let out = view_image(dir.path(), r#"{"path":"ghost.png"}"#, true);
+        let out = view_image(dir.path(), "ghost.png", true);
         assert!(out.is_error);
         assert!(out.content.contains("no such file"), "{}", out.content);
     }
@@ -210,7 +179,7 @@ mod tests {
         let mut big = png(10, 10);
         big.resize(MAX_BYTES + 1024, 0);
         std::fs::write(dir.path().join("huge.png"), &big).unwrap();
-        let out = view_image(dir.path(), r#"{"path":"huge.png"}"#, true);
+        let out = view_image(dir.path(), "huge.png", true);
         assert!(out.is_error);
         assert!(out.content.contains("over the"), "{}", out.content);
         assert!(out.images.is_empty());
@@ -234,7 +203,7 @@ mod tests {
         // read that must not happen.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-        let out = view_image(dir.path(), r#"{"path":"huge.png"}"#, true);
+        let out = view_image(dir.path(), "huge.png", true);
         assert!(out.is_error);
         assert!(out.content.contains("over the"), "{}", out.content);
         assert!(out.images.is_empty());

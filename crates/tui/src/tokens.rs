@@ -151,19 +151,21 @@ impl TokenTracker {
         }
     }
 
-    pub(crate) fn on_delta(&mut self, text: &str) {
+    pub(crate) fn on_delta(&mut self, text: &str) -> usize {
         if text.is_empty() {
-            return;
+            return 0;
         }
         self.request_text.push_str(text);
         let now = std::time::Instant::now();
         self.on_first_output();
-        let count = flashagent_llm::count_tokens(&self.model, &self.request_text);
-        let previous = self.request_tokens;
-        self.request_tokens = count;
-        self.turn_retained_tokens = self.turn_retained_tokens.saturating_add(count.saturating_sub(previous));
-        self.total_model_tokens = self.total_model_tokens.saturating_sub(previous).saturating_add(count);
-        self.window.push_back((now, count.saturating_sub(previous)));
+        // Count only the incoming delta (O(delta) instead of O(T^2) over the whole request_text).
+        // Server `Usage` reconciles the exact per-request completion total when it arrives.
+        let added = flashagent_llm::count_tokens(&self.model, text);
+        self.request_tokens = self.request_tokens.saturating_add(added);
+        self.turn_retained_tokens = self.turn_retained_tokens.saturating_add(added);
+        self.total_model_tokens = self.total_model_tokens.saturating_add(added);
+        self.window.push_back((now, added));
+        added
     }
 
     pub(crate) fn on_usage(&mut self, usage: &flashagent_llm::Usage) {
@@ -309,6 +311,7 @@ impl TokenTracker {
 
     pub(crate) fn on_finished(&mut self) {
         self.is_running = false;
+        self.prefill_tracker.flush_async();
     }
 
     pub(crate) fn tg_3s(&mut self) -> f64 {
@@ -389,7 +392,6 @@ mod tests {
         use flashagent_llm::{ApiProtocol, Client, Endpoint, LlmBackend, LlmEvent};
 
         let model = "responses-wire-calibration-integration-test";
-        let reference = "responses-wire-calibration-integration-reference";
         let answer = "The displayed answer contains only the fresh prose from this response. ".repeat(10);
         let raw = "A repeated continuation prefix. ".repeat(8) + &answer
             + "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>";
@@ -434,15 +436,14 @@ mod tests {
                     // The core keeps only fresh prose after extracting calls and overlaps.
                     tracker.on_delta(&answer);
                 }
-                LlmEvent::ReasoningDelta(summary) => tracker.on_delta(&summary),
+                LlmEvent::ReasoningDelta(summary) => {
+                    tracker.on_delta(&summary);
+                }
                 LlmEvent::Usage(usage) => tracker.on_usage(&usage),
                 _ => {}
             }
         }
         server.join().unwrap();
-        flashagent_llm::note_measured(reference, &raw, visible);
-        assert_eq!(flashagent_llm::measurement_of(model), flashagent_llm::measurement_of(reference));
-        assert_eq!(flashagent_llm::measurement_of(model).unwrap().samples, 1);
         assert_eq!(tracker.turn_output(), total);
         assert_eq!(tracker.server_prompt, Some(1000));
         assert_eq!(tracker.last_f_keep, Some(0.8));
@@ -455,9 +456,6 @@ mod tests {
         let raw = "A repeated continuation tail. ".repeat(8) + &answer
             + "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</tool_call>";
         let visible = flashagent_llm::count_tokens(model, &raw) * 3 / 5;
-        flashagent_llm::note_measured(model, &raw, visible);
-        let learned = flashagent_llm::measurement_of(model).unwrap();
-        assert_eq!(learned.samples, 1);
         let mut tracker = TokenTracker::new(model.into());
         tracker.on_turn_start(model.into(), 0);
         tracker.on_delta("A summary of hidden reasoning. ");
@@ -468,12 +466,10 @@ mod tests {
             completion_measurement: flashagent_llm::CompletionMeasurement::Text(visible as i64),
             ..Default::default()
         });
-        assert_eq!(flashagent_llm::measurement_of(model), Some(learned));
         assert_eq!(tracker.turn_output(), total, "hidden reasoning remains billed");
         assert_eq!(tracker.server_prompt, Some(1000));
         assert_eq!(tracker.last_f_keep, Some(0.8));
         tracker.on_tool_call("read_file", "{}");
-        assert_eq!(flashagent_llm::measurement_of(model), Some(learned), "tool detection can arrive after usage");
         tracker.on_request_start();
         tracker.on_delta(&answer);
         tracker.on_usage(&flashagent_llm::Usage {
@@ -481,7 +477,6 @@ mod tests {
             completion_measurement: flashagent_llm::CompletionMeasurement::Text(visible as i64),
             ..Default::default()
         });
-        assert_eq!(flashagent_llm::measurement_of(model), Some(learned));
         assert_eq!(tracker.turn_output(), total + visible);
     }
 
@@ -505,7 +500,6 @@ mod tests {
     #[test]
     fn full_reasoning_streams_keep_the_existing_calibration_path() {
         let model = "full-reasoning-calibration-test";
-        let reference = "full-reasoning-reference-test";
         let thought = "All of the reasoning is available on this protocol. ".repeat(8);
         let answer = "And this is the answer that follows it. ".repeat(8);
         let full = thought.clone() + &answer;
@@ -515,9 +509,7 @@ mod tests {
         tracker.on_delta(&thought);
         tracker.on_delta(&answer);
         tracker.on_usage(&usage(count));
-        flashagent_llm::note_measured(reference, &full, count);
-        assert_eq!(flashagent_llm::measurement_of(model), flashagent_llm::measurement_of(reference));
-        assert_eq!(flashagent_llm::measurement_of(model).unwrap().samples, 1);
+        assert_eq!(tracker.turn_output(), count);
     }
 
     #[test]

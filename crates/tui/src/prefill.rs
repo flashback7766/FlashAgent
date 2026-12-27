@@ -134,10 +134,18 @@ impl ModelPrefillProfile {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PrefillTracker {
     pub profiles: HashMap<String, ModelPrefillProfile>,
+    #[serde(skip)]
+    dirty: bool,
 }
 
 impl PrefillTracker {
     pub fn cache_file_path() -> Option<PathBuf> {
+        if flashagent_core::is_test_runner() {
+            return Some(std::env::temp_dir().join(format!(
+                "flashagent_test_prefill_cache_{}.json",
+                std::process::id()
+            )));
+        }
         std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
             .ok()
@@ -169,7 +177,22 @@ impl PrefillTracker {
     pub fn record(&mut self, model: &str, prompt_tokens: usize, cached_tokens: usize, ttft: Duration) {
         let prof = self.profiles.entry(model.to_string()).or_insert_with(|| ModelPrefillProfile::new(model.to_string()));
         prof.record_sample(prompt_tokens, cached_tokens, ttft);
-        self.save();
+        self.dirty = true;
+    }
+
+    /// Persist accumulated prefill stats off the hot streaming path.
+    pub fn flush_async(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        #[cfg(not(test))]
+        {
+            let snapshot = self.clone();
+            std::thread::spawn(move || {
+                snapshot.save();
+            });
+        }
     }
 
     pub fn predict_ttft(&self, model: &str, prompt_tokens: usize, cached_tokens: usize) -> (Duration, f64) {

@@ -10,8 +10,25 @@ use std::collections::{HashMap, HashSet};
 const MIN_TEXT: usize = 24;
 /// Shorter lines (braces, markdown markers) repeat legitimately.
 const MIN_LINE: usize = 6;
-/// A phrase this long that comes back three times is an overthinking loop.
-const MIN_CLAUSE: usize = 25;
+/// A phrase this many Unicode characters long that keeps coming back is an overthinking loop.
+const MIN_CLAUSE_CHARS: usize = 28;
+/// Maximum distance in prose lines between occurrences to count as near-adjacent.
+const NEAR_CLAUSE_LINES: usize = 3;
+
+#[derive(Clone, Copy)]
+struct ClauseSeen {
+    count: u32,
+    last_line: usize,
+    close_repeats: u32,
+}
+
+fn is_table_line(trimmed_line: &str) -> bool {
+    trimmed_line.starts_with('|')
+}
+
+fn is_bullet_line(trimmed_line: &str) -> bool {
+    trimmed_line.starts_with("- ") || trimmed_line.starts_with("* ")
+}
 
 /// Code repeats itself legitimately (closing tags, one decorator on two
 /// functions, `if __name__` in two examples), so only prose outside code
@@ -27,12 +44,13 @@ pub(crate) struct RepetitionWatch {
     prose_lines: usize,
     /// The last six finished prose lines, trimmed, oldest first.
     recent: Vec<(usize, usize)>,
-    /// Of the line being written, once a phrase in it is long enough to count.
-    line_is_prose: Option<bool>,
+    /// Of the line being written, once a phrase in it is long enough to count:
+    /// `(is_prose_for_clauses, is_bullet)`.
+    line_flags: Option<(bool, bool)>,
     /// The phrase counted last in the line being written: the same one again
     /// right after it counts once.
     last_clause: Option<(usize, usize)>,
-    clause_counts: HashMap<String, u32>,
+    clause_counts: HashMap<String, ClauseSeen>,
     /// So an unfinished phrase is only hashed when some counted one is as long.
     clause_lengths: HashSet<usize>,
     clause_thrice: bool,
@@ -58,7 +76,7 @@ impl RepetitionWatch {
         }
         // 1 is the last line.
         let back = |n: usize| last[last.len() - n];
-        if lines >= 3 && back(1).len() >= MIN_LINE && back(2) == back(1) && back(3) == back(1) {
+        if lines >= 3 && back(1).chars().count() >= MIN_LINE && back(2) == back(1) && back(3) == back(1) {
             return true;
         }
         // A B A B A B
@@ -67,14 +85,14 @@ impl RepetitionWatch {
             && back(3) == back(5)
             && back(2) == back(4)
             && back(4) == back(6)
-            && (back(1).len() >= MIN_LINE || back(2).len() >= MIN_LINE)
+            && (back(1).chars().count() >= MIN_LINE || back(2).chars().count() >= MIN_LINE)
         {
             return true;
         }
         if tail_repeats(text.as_bytes()) {
             return true;
         }
-        lines >= 4 && (self.clause_thrice || (partial_is_prose && self.unfinished_clause_is_third(text)))
+        lines >= 4 && (self.clause_thrice || (partial_is_prose && self.unfinished_clause_is_loop(text)))
     }
 
     fn advance(&mut self, text: &str) {
@@ -93,29 +111,43 @@ impl RepetitionWatch {
 
     fn end_clause(&mut self, text: &str, end: usize) {
         let (start, end) = trimmed(text, self.clause_start, end);
-        if end - start < MIN_CLAUSE {
+        let clause = &text[start..end];
+        if clause.chars().count() < MIN_CLAUSE_CHARS {
             return;
         }
         // A phrase that long means the line's first characters are in.
         let (in_fence, line_start) = (self.in_fence, self.line_start);
-        let prose = *self.line_is_prose.get_or_insert_with(|| !in_fence && !text[line_start..].trim_start().starts_with("```"));
-        let clause = &text[start..end];
+        let (prose, is_bullet) = *self.line_flags.get_or_insert_with(|| {
+            let trimmed_start = text[line_start..].trim_start();
+            let prose = !in_fence && !trimmed_start.starts_with("```") && !is_table_line(trimmed_start);
+            (prose, is_bullet_line(trimmed_start))
+        });
         if !prose || self.last_clause.is_some_and(|(s, e)| &text[s..e] == clause) {
             return;
         }
         self.last_clause = Some((start, end));
-        let count = match self.clause_counts.get_mut(clause) {
-            Some(count) => {
-                *count += 1;
-                *count
+        let line_idx = self.prose_lines;
+        let seen = match self.clause_counts.get_mut(clause) {
+            Some(seen) => {
+                seen.count += 1;
+                if line_idx.saturating_sub(seen.last_line) <= NEAR_CLAUSE_LINES {
+                    seen.close_repeats += 1;
+                } else {
+                    seen.close_repeats = 0;
+                }
+                seen.last_line = line_idx;
+                *seen
             }
             None => {
-                self.clause_counts.insert(clause.to_string(), 1);
+                let entry = ClauseSeen { count: 1, last_line: line_idx, close_repeats: 0 };
+                self.clause_counts.insert(clause.to_string(), entry);
                 self.clause_lengths.insert(clause.len());
-                1
+                entry
             }
         };
-        self.clause_thrice |= count >= 3;
+        if seen.count >= 4 || (seen.count >= 3 && seen.close_repeats >= 2 && !is_bullet) {
+            self.clause_thrice = true;
+        }
     }
 
     fn end_line(&mut self, text: &str, end: usize) {
@@ -131,16 +163,32 @@ impl RepetitionWatch {
             self.recent.push((start, end_trimmed));
         }
         self.line_start = end + 1;
-        self.line_is_prose = None;
+        self.line_flags = None;
         self.last_clause = None;
     }
 
-    fn unfinished_clause_is_third(&self, text: &str) -> bool {
+    fn unfinished_clause_is_loop(&self, text: &str) -> bool {
+        let trimmed_line = text[self.line_start..].trim_start();
+        if is_table_line(trimmed_line) {
+            return false;
+        }
         let clause = text[self.clause_start..].trim();
-        clause.len() >= MIN_CLAUSE
-            && self.clause_lengths.contains(&clause.len())
-            && self.last_clause.is_none_or(|(s, e)| &text[s..e] != clause)
-            && self.clause_counts.get(clause).is_some_and(|count| count + 1 >= 3)
+        if clause.chars().count() < MIN_CLAUSE_CHARS
+            || !self.clause_lengths.contains(&clause.len())
+            || self.last_clause.is_some_and(|(s, e)| &text[s..e] == clause)
+        {
+            return false;
+        }
+        let Some(&seen) = self.clause_counts.get(clause) else {
+            return false;
+        };
+        let next_count = seen.count + 1;
+        let next_close = if self.prose_lines.saturating_sub(seen.last_line) <= NEAR_CLAUSE_LINES {
+            seen.close_repeats + 1
+        } else {
+            0
+        };
+        next_count >= 4 || (next_count >= 3 && next_close >= 2 && !is_bullet_line(trimmed_line))
     }
 }
 
@@ -241,7 +289,7 @@ mod tests {
             .collect();
         if lines.len() >= 3 {
             let last = lines[lines.len() - 1];
-            if last.len() >= 6 && lines[lines.len() - 2] == last && lines[lines.len() - 3] == last {
+            if last.chars().count() >= MIN_LINE && lines[lines.len() - 2] == last && lines[lines.len() - 3] == last {
                 return true;
             }
             if lines.len() >= 6 {
@@ -250,7 +298,7 @@ mod tests {
                     && lines[n - 3] == lines[n - 5]
                     && lines[n - 2] == lines[n - 4]
                     && lines[n - 4] == lines[n - 6]
-                    && (lines[n - 1].len() >= 6 || lines[n - 2].len() >= 6)
+                    && (lines[n - 1].chars().count() >= MIN_LINE || lines[n - 2].chars().count() >= MIN_LINE)
                 {
                     return true;
                 }
@@ -260,14 +308,37 @@ mod tests {
             return true;
         }
         if lines.len() >= 4 {
-            let mut clause_counts = HashMap::new();
-            for line in &lines {
-                let mut clauses: Vec<&str> = line.split(&['.', '!', '?', ';'][..]).map(str::trim).filter(|s| s.len() >= 25).collect();
+            let mut clause_counts: HashMap<&str, ClauseSeen> = HashMap::new();
+            for (line_idx, line) in lines.iter().enumerate() {
+                if is_table_line(line) {
+                    continue;
+                }
+                let is_bullet = is_bullet_line(line);
+                let mut clauses: Vec<&str> = line
+                    .split(&['.', '!', '?', ';'][..])
+                    .map(str::trim)
+                    .filter(|s| s.chars().count() >= MIN_CLAUSE_CHARS)
+                    .collect();
                 clauses.dedup();
                 for clause in clauses {
-                    let count = clause_counts.entry(clause).or_insert(0);
-                    *count += 1;
-                    if *count >= 3 {
+                    let seen = match clause_counts.get_mut(clause) {
+                        Some(seen) => {
+                            seen.count += 1;
+                            if line_idx.saturating_sub(seen.last_line) <= NEAR_CLAUSE_LINES {
+                                seen.close_repeats += 1;
+                            } else {
+                                seen.close_repeats = 0;
+                            }
+                            seen.last_line = line_idx;
+                            *seen
+                        }
+                        None => {
+                            let entry = ClauseSeen { count: 1, last_line: line_idx, close_repeats: 0 };
+                            clause_counts.insert(clause, entry);
+                            entry
+                        }
+                    };
+                    if seen.count >= 4 || (seen.count >= 3 && seen.close_repeats >= 2 && !is_bullet) {
                         return true;
                     }
                 }

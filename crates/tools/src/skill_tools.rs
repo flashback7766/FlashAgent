@@ -8,10 +8,8 @@ use crate::ToolError;
 
 fn skill_dirs(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = vec![cwd.join(".agents").join("skills")];
-    if let Some(home) = home {
+    if let Some(home) = home.map(Path::to_path_buf).or_else(flashagent_core::memory_store::home_dir) {
         dirs.push(home.join(".flashagent").join("skills"));
-    } else if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        dirs.push(PathBuf::from(home).join(".flashagent").join("skills"));
     }
     dirs
 }
@@ -61,6 +59,31 @@ fn find(cwd: &Path, home: Option<&Path>, name: &str) -> Option<PathBuf> {
         .map(|dir| (dir.clone(), dir.join(&file)))
         .find(|(dir, path)| confined_skill_path(dir, path))
         .map(|(_, path)| path)
+}
+
+/// Sorted list of available skill names (workspace, home, and built-in).
+pub fn available_skill_names(cwd: &Path, home: Option<&Path>) -> Vec<String> {
+    let mut names = Vec::new();
+    for dir in skill_dirs(cwd, home) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") || !confined_skill_path(&dir, &path) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if !names.iter().any(|known| known == stem) {
+                names.push(stem.to_string());
+            }
+        }
+    }
+    for skill in crate::builtin_skills::BUILTIN_SKILLS {
+        if !names.iter().any(|known| known == skill.name) {
+            names.push(skill.name.to_string());
+        }
+    }
+    names.sort();
+    names
 }
 
 pub fn skill(cwd: &Path, home: Option<&Path>, action: &str, name: Option<&str>) -> Result<String, ToolError> {

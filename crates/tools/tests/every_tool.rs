@@ -151,7 +151,6 @@ fn checked_here() -> BTreeSet<String> {
                 def.handler,
                 flashagent_core::registry::Handler::SpawnAgent
                     | flashagent_core::registry::Handler::SendMessage
-                    | flashagent_core::registry::Handler::ReviewAgent
             )
         })
         .map(|def| def.name.to_string())
@@ -169,8 +168,6 @@ fn really_invoked() -> BTreeSet<String> {
         "search",
         "edit",
         "run_shell",
-        "env_info",
-        "git",
         "web",
         "skill",
         "task",
@@ -885,7 +882,7 @@ async fn a_subagent_is_started_for_real_and_answers_on_its_own() {
         .execute(&ToolCall {
             id: "t".into(),
             name: "agent".into(),
-            args_json: r#"{"action":"spawn","role":"researcher","task":"read notes.txt and say what is in it"}"#.into(),
+            args_json: r#"{"action":"spawn","role":"general","task":"read notes.txt and say what is in it"}"#.into(),
         })
         .await;
     assert!(!out.is_error, "{}", out.content);
@@ -912,7 +909,7 @@ async fn a_file_is_read_written_and_edited() {
     assert!(read.contains("     3\tthird"), "{read}");
 
     let window = project
-        .call("read", serde_json::json!({ "path": "notes.txt", "offset": 1, "limit": 1 }))
+        .call("read", serde_json::json!({ "path": "notes.txt", "offset": 2, "limit": 1 }))
         .await;
     assert_eq!(window.trim_end(), "     2\tsecond");
 
@@ -1052,34 +1049,6 @@ async fn a_command_runs_and_a_failing_one_reports_its_exit_code() {
     };
     let long = project.call("run_shell", serde_json::json!({ "command": many_lines })).await;
     assert!(long.len() < 100_000, "a long output must be capped, got {} chars", long.len());
-}
-
-#[tokio::test]
-async fn the_environment_and_the_repository_are_reported() {
-    let project = Project::new();
-
-    let env = project.call("env_info", serde_json::json!({})).await;
-    assert!(!env.trim().is_empty(), "env_info said nothing");
-
-    // Outside a repository both git tools must answer, not panic or hang.
-    let status = project.raw("git", serde_json::json!({ "action": "status" })).await;
-    let diff = project.raw("git", serde_json::json!({ "action": "diff" })).await;
-    for out in [&status, &diff] {
-        assert!(!out.content.trim().is_empty(), "a git tool said nothing outside a repository");
-    }
-
-    let git = |args: &str| {
-        std::process::Command::new("git")
-            .args(args.split(' '))
-            .current_dir(&project.dir)
-            .output()
-    };
-    if git("init").map(|o| o.status.success()).unwrap_or(false) {
-        let _ = git("config user.email t@example.com");
-        let _ = git("config user.name Test");
-        let status = project.call("git", serde_json::json!({ "action": "status" })).await;
-        assert!(status.contains("notes.txt"), "{status}");
-    }
 }
 
 #[tokio::test]
@@ -1297,16 +1266,16 @@ async fn a_plan_is_written_read_back_and_cleared_during_a_goal() {
 }
 
 #[tokio::test]
-async fn sending_a_message_and_reviewing_a_child_run_through_the_real_composite() {
-    // `send_message` and `review_agent` only exist once a child is running, so
-    // this spawns one first and then uses both against its real id.
+async fn sending_a_message_to_a_child_runs_through_the_real_composite() {
+    // `send_message` only makes sense once a child is running, so this spawns
+    // one first and then uses its real id.
     let project = Project::new();
     let (composite, _out) = what_the_model_is_offered(&project);
     let spawn = composite
         .execute(&ToolCall {
             id: "t".into(),
             name: "agent".into(),
-            args_json: serde_json::json!({ "action": "spawn", "role": "researcher", "task": "say something and finish" }).to_string(),
+            args_json: serde_json::json!({ "action": "spawn", "role": "general", "task": "say something and finish" }).to_string(),
         })
         .await;
     assert!(!spawn.is_error, "{}", spawn.content);
@@ -1318,26 +1287,6 @@ async fn sending_a_message_and_reviewing_a_child_run_through_the_real_composite(
         .trim_matches(|c: char| !c.is_ascii_alphanumeric())
         .to_string();
     assert!(!id.is_empty(), "no agent id to talk to: {}", spawn.content);
-
-    let review = composite
-        .execute(&ToolCall {
-            id: "t".into(),
-            name: "agent".into(),
-            args_json: serde_json::json!({
-                "action": "review",
-                "agent": id,
-                "verdict": "verified",
-                "note": "checked the answer against the file"
-            })
-            .to_string(),
-        })
-        .await;
-    // A finished child is recorded as checked, and the parent is told the
-    // review happened. What matters is that the call reached the tool and came
-    // back as a verdict, not that it was ignored.
-    assert!(!review.is_error, "review_agent failed outright: {}", review.content);
-    assert!(review.content.contains("checked"), "the review was not recorded: {}", review.content);
-    assert!(review.content.contains("checked the answer against the file"), "the note was dropped: {}", review.content);
 
     // The child has already finished, so a message to it is refused by name,
     // listing who is actually running. That refusal is the behaviour worth

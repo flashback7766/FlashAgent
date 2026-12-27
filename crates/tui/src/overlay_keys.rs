@@ -27,7 +27,7 @@ impl App {
             } else {
                 self.approval_key(cx, code, mods);
             }
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return Flow::Continue;
         }
 
@@ -39,7 +39,7 @@ impl App {
                 UNINSTALL_AFTER_EXIT.store(true, Ordering::SeqCst);
                 return Flow::Quit;
             }
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return Flow::Continue;
         }
 
@@ -47,13 +47,13 @@ impl App {
         // leave the answer ambiguous.
         if let Some(sw) = self.channel_switch.take() {
             self.channel_switch_key(cx, sw, code);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return Flow::Continue;
         }
 
         if let Some(req) = cx.question_gate.pending() {
             self.question_key(cx, &req, code, mods);
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return Flow::Continue;
         }
 
@@ -86,6 +86,7 @@ impl App {
                 Overlay::Notices(mut view) => {
                     use flashagent_tui::notice_log::NoticeAction;
                     if view.handle_key(code, mods) == NoticeAction::Close {
+                        self.renderer.mark_dirty();
                         return Flow::Continue;
                     }
                     self.overlay = Some(Overlay::Notices(view));
@@ -93,7 +94,10 @@ impl App {
                 Overlay::Rules(mut view) => {
                     use flashagent_tui::rules_view::RulesAction;
                     match view.handle_key(code, mods) {
-                        RulesAction::Close => return Flow::Continue,
+                        RulesAction::Close => {
+                            self.renderer.mark_dirty();
+                            return Flow::Continue;
+                        }
                         RulesAction::Remove(idx) => self.remove_rule(cx, &mut view, idx),
                         RulesAction::ClearAll => self.clear_rules(cx, &mut view),
                         RulesAction::None => {}
@@ -102,11 +106,11 @@ impl App {
                 }
                 Overlay::Palette(menu) => {
                     let flow = self.palette_key(cx, menu, code, mods).await;
-                    self.renderer.request_reprint();
+                    self.renderer.mark_dirty();
                     return flow;
                 }
             }
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return Flow::Continue;
         }
 
@@ -339,9 +343,10 @@ impl App {
         match action {
             SettingsAction::Close => self.close_settings(cx, settings, shown_mode, shown_effort),
             SettingsAction::OpenTools => {
-                // The list of tools, with what is off in it already.
+                // Settings closes and Tools opens in its place, the same handoff
+                // `/mcp` uses.
                 self.keep_settings(cx, &settings.config, shown_mode, shown_effort);
-                self.tools_command(cx);
+                self.tools_command(cx, "");
             }
             SettingsAction::OpenProviders => {
                 self.keep_settings(cx, &settings.config, shown_mode, shown_effort);
@@ -554,7 +559,7 @@ impl App {
             };
             let _ = tx_ch.send(target);
         });
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     fn sampling_key(&mut self, cx: &LoopCtx<'_>, mut view: SamplingView, code: KeyCode, mods: KeyModifiers) {
@@ -609,7 +614,7 @@ impl App {
             }
             view.refresh(&self.agents, width);
             self.overlay = Some(Overlay::Agents(view));
-            self.renderer.request_reprint();
+            self.renderer.mark_dirty();
             return;
         }
 
@@ -645,7 +650,7 @@ impl App {
             KeyCode::Char('o') | KeyCode::Enter => self.agents_perform(cx, view, AgentsClick::Report, width),
             _ => self.overlay = Some(Overlay::Agents(view)),
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// A press on the panel: the click already picked what it reached.
@@ -664,7 +669,7 @@ impl App {
             flashagent_tui::agents_view::AgentsClick::Select(_) => self.overlay = Some(Overlay::Agents(view)),
             act => self.agents_perform(cx, view, act, width),
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// What message/stop/copy/report do to the selected child: one body for
@@ -726,7 +731,7 @@ impl App {
                             usage: row.usage,
                         };
                         self.chat.push_subagent_answer(&finished, &row.role, row.seconds);
-                        self.renderer.request_reprint();
+                        self.renderer.mark_dirty();
                     } else {
                         self.notice(tr("That subagent has no report yet"));
                         self.overlay = Some(Overlay::Agents(view));
@@ -735,7 +740,7 @@ impl App {
             }
             AgentsClick::None | AgentsClick::Select(_) => self.overlay = Some(Overlay::Agents(view)),
         }
-        self.renderer.request_reprint();
+        self.renderer.mark_dirty();
     }
 
     /// Owns every key: 'd' and 'e' are list commands and letters in a note.

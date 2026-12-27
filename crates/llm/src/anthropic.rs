@@ -15,7 +15,8 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde_json::{json, Value};
 
 use crate::client::{pump, Client, EventStream, Malformed, WireDecoder};
-use crate::repair::repair_json;
+use crate::parse::SseDecoder;
+use crate::repair::parse_tool_args_object;
 use crate::thinking::{DiscoveredModel, ServerDiscovery, ServerKind, ThinkingProfile, ThinkingProtocol};
 use crate::types::{ChatMessage, FinishReason, LlmError, LlmEvent, Role, ThinkingEffort, ToolCall, ToolSpec, TurnOptions, Usage};
 
@@ -64,7 +65,7 @@ enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Family {
     mode: Mode,
-    /// Accepts `{type: "disabled"}`: Fable and Opus 5.5 always think.
+    /// Accepts `{type: "disabled"}`.
     can_disable: bool,
     /// Thinks when `thinking` is left out, at `default_effort`.
     thinks_by_default: bool,
@@ -72,7 +73,7 @@ struct Family {
     efforts: &'static [&'static str],
     /// Takes `thinking.display`. These models leave the thinking text empty unless asked.
     display: bool,
-    /// temperature, top_p and top_k, removed from Opus 4.7 and Sonnet 5 on.
+    /// temperature, top_p and top_k, removed from Opus 4.7 on.
     sampling: bool,
     vision: bool,
     /// Tokens; 0 when unknown.
@@ -114,17 +115,12 @@ fn family(model: &str) -> Family {
         return Family { vision: false, context: 0, max_output: 8_192, ..BUDGET };
     };
     let words: Vec<&str> = rest.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-    let tier = words.iter().copied().find(|w| matches!(*w, "opus" | "sonnet" | "haiku" | "fable" | "mythos")).unwrap_or_default();
+    let tier = words.iter().copied().find(|w| matches!(*w, "opus" | "sonnet" | "haiku")).unwrap_or_default();
     // Dates and `v1` are not version numbers.
     let mut numbers = words.iter().filter(|w| (1..=2).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_digit())).filter_map(|w| w.parse::<u32>().ok());
     let version = numbers.next().map(|major| major * 10 + numbers.next().unwrap_or(0).min(9)).unwrap_or(u32::MAX);
-    let always = Family { can_disable: false, ..ADAPTIVE };
     match tier {
-        "fable" | "mythos" => always,
-        "opus" if version >= 55 => Family { default_effort: "medium", ..always },
-        "opus" if version >= 50 => ADAPTIVE,
         "opus" if version >= 47 => Family { thinks_by_default: false, ..ADAPTIVE },
-        "sonnet" | "haiku" if version >= 50 => ADAPTIVE,
         "opus" | "sonnet" if version >= 46 => Family {
             thinks_by_default: false,
             efforts: &["low", "medium", "high", "max"],
@@ -238,10 +234,9 @@ impl Plan {
         if lower.contains("context limit") {
             return match context_room(&lower) {
                 Some(room) if room < self.max_tokens => {
-                    // Remember it for this server and model: the next turn would
-                    // otherwise ask for the same too-large max_tokens and pay for
-                    // the same refusal again.
-                    CAPS.lock().insert(cap_key.to_string(), room);
+                    // Transient remaining room depends on this request's input
+                    // length; reduce max_tokens for this retry only and never
+                    // poison process-global CAPS for future turns.
                     self.max_tokens = room;
                     true
                 }
@@ -290,12 +285,8 @@ impl Plan {
     }
 }
 
-fn host(url: &str) -> &str {
-    url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default()
-}
-
 fn is_official(base: &str) -> bool {
-    host(root(base)).eq_ignore_ascii_case("api.anthropic.com")
+    crate::protocol::url_host(root(base)).as_deref() == Some("api.anthropic.com")
 }
 
 /// `https://api.anthropic.com`, `…/v1` and `…/v1/messages` all name the same
@@ -489,10 +480,7 @@ fn tool_id(id: &str) -> String {
 }
 
 fn tool_use(call: &ToolCall) -> Value {
-    let input = repair_json(&call.args_json)
-        .and_then(|fixed| serde_json::from_str::<Value>(&fixed).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let input = parse_tool_args_object(&call.args_json);
     json!({ "type": "tool_use", "id": tool_id(&call.id), "name": call.name, "input": input })
 }
 
@@ -732,58 +720,6 @@ fn body(model: &str, messages: &[ChatMessage], tools: &[ToolSpec], options: &Tur
     body
 }
 
-/// `event:` and `data:` records. Bytes wait until their line ends, so a chunk
-/// may split a line, or a character, anywhere.
-#[derive(Default)]
-struct Sse {
-    buf: Vec<u8>,
-    event: String,
-    data: String,
-}
-
-impl Sse {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
-        self.buf.extend_from_slice(bytes);
-        let mut out = Vec::new();
-        while let Some(end) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=end).collect();
-            self.line(&String::from_utf8_lossy(&line), &mut out);
-        }
-        out
-    }
-
-    fn finish(&mut self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        let rest = std::mem::take(&mut self.buf);
-        self.line(&String::from_utf8_lossy(&rest), &mut out);
-        self.line("", &mut out);
-        out
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<(String, String)>) {
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.is_empty() {
-            if !self.data.is_empty() {
-                out.push((std::mem::take(&mut self.event), std::mem::take(&mut self.data)));
-            }
-            self.event.clear();
-            return;
-        }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        match field {
-            "event" => self.event = value.to_string(),
-            "data" => {
-                if !self.data.is_empty() {
-                    self.data.push('\n');
-                }
-                self.data.push_str(value);
-            }
-            _ => {}
-        }
-    }
-}
-
 enum Block {
     /// Bytes of text so far.
     Text(usize),
@@ -830,7 +766,7 @@ impl Tokens {
 
 #[derive(Default)]
 struct Decoder {
-    sse: Sse,
+    sse: SseDecoder,
     /// Content blocks by their index, in the order they started.
     blocks: Vec<(u64, Block)>,
     tool_calls: usize,
@@ -848,16 +784,39 @@ struct Decoder {
 impl WireDecoder for Decoder {
     fn feed(&mut self, bytes: &[u8]) -> Vec<Result<LlmEvent, LlmError>> {
         let mut out = Vec::new();
-        for (name, data) in self.sse.feed(bytes) {
-            self.event(&name, &data, &mut out);
+        if self.done {
+            return out;
+        }
+        match self.sse.feed(bytes) {
+            Ok(events) => {
+                for (name, data) in events {
+                    self.event(name.as_deref().unwrap_or(""), &data, &mut out);
+                }
+            }
+            Err(err) => {
+                self.done = true;
+                out.push(Err(err));
+            }
         }
         out
     }
 
     fn finish(&mut self) -> Vec<Result<LlmEvent, LlmError>> {
         let mut out = Vec::new();
-        for (name, data) in self.sse.finish() {
-            self.event(&name, &data, &mut out);
+        if self.done {
+            return out;
+        }
+        match self.sse.finish() {
+            Ok(events) => {
+                for (name, data) in events {
+                    self.event(name.as_deref().unwrap_or(""), &data, &mut out);
+                }
+            }
+            Err(err) => {
+                self.done = true;
+                out.push(Err(err));
+                return out;
+            }
         }
         // `end` here and not `Done(Stop)`: without a `message_stop` the body
         // stopped mid-answer, and that is an error, not a turn that finished.
@@ -869,6 +828,10 @@ impl WireDecoder for Decoder {
     /// answer is over and why. Without both, the body was cut off.
     fn saw_terminal(&self) -> bool {
         self.stopped || self.stop.is_some()
+    }
+
+    fn stream_complete(&self) -> bool {
+        self.stopped || self.done
     }
 }
 
@@ -1339,44 +1302,29 @@ mod tests {
             (body["thinking"].clone(), body["output_config"]["effort"].clone())
         };
         let summarized = json!({ "type": "adaptive", "display": "summarized" });
-        assert_eq!(ask("claude-opus-4-8", "xhigh"), (summarized.clone(), json!("xhigh")));
-        assert_eq!(ask("claude-opus-4-8", "off"), (json!({ "type": "disabled" }), Value::Null));
-        assert_eq!(ask("claude-opus-5", "off"), (json!({ "type": "disabled" }), Value::Null), "no effort, so never above high");
+        assert_eq!(ask("claude-opus-4-7", "xhigh"), (summarized.clone(), json!("xhigh")));
+        assert_eq!(ask("claude-opus-4-7", "off"), (json!({ "type": "disabled" }), Value::Null));
         assert_eq!(ask("claude-opus-4-6", "xhigh"), (json!({ "type": "adaptive" }), json!("high")), "4.6 has no xhigh and no display");
-        assert_eq!(ask("claude-opus-5-5", "off"), (summarized.clone(), json!("low")), "it cannot stop thinking, so it thinks least");
-        assert_eq!(ask("claude-fable-5-1", "none"), (summarized.clone(), json!("low")));
-        assert_eq!(ask("claude-sonnet-5", "on"), (summarized, Value::Null));
+        assert_eq!(ask("claude-sonnet-4-6", "on"), (json!({ "type": "adaptive" }), Value::Null));
         assert_eq!(ask("claude-sonnet-4-5-20250929", "medium"), (json!({ "type": "enabled", "budget_tokens": 12288 }), Value::Null));
         assert_eq!(ask("claude-sonnet-4-5", "off").0, Value::Null);
         assert_eq!(ask("claude-3-5-haiku-20241022", "high").0, Value::Null, "a model without extended thinking gets none");
 
-        let preset = |model: &str, thinking: ThinkingEffort| {
-            let llm = client("https://api.anthropic.com", model).with_profile(profile(&family(model)));
-            let options = TurnOptions { thinking, ..Default::default() };
-            let messages = [ChatMessage::user("hi")];
-            body(model, &messages, &[], &options, &plan(&llm, model, &messages, &options))["output_config"]["effort"].clone()
-        };
-        // opus-4-8 is the model whose listing says `"max": {"supported": false}`
-        // (line 1741), so the presets it is really offered stop at xhigh. The
-        // fallback family still names max, which is why this pins the answer to
-        // the listing rather than to the guess: picking the top rung has to mean
-        // the top rung *the server acknowledged*, not the highest name we know.
-        let no_max = Family { efforts: &["low", "medium", "high", "xhigh"], ..family("claude-opus-4-8") };
-        let listed = client("https://api.anthropic.com", "claude-opus-4-8").with_profile(profile(&no_max));
+        // Pin to the server-acknowledged preset list rather than the fallback table.
+        let no_max = Family { efforts: &["low", "medium", "high", "xhigh"], ..family("claude-opus-4-7") };
+        let listed = client("https://api.anthropic.com", "claude-opus-4-7").with_profile(profile(&no_max));
         let options = TurnOptions { thinking: ThinkingEffort::High, ..Default::default() };
         let messages = [ChatMessage::user("hi")];
-        let sent = body("claude-opus-4-8", &messages, &[], &options, &plan(&listed, "claude-opus-4-8", &messages, &options))
+        let sent = body("claude-opus-4-7", &messages, &[], &options, &plan(&listed, "claude-opus-4-7", &messages, &options))
             ["output_config"]["effort"]
             .clone();
         assert_eq!(sent, "xhigh", "the most the model offers");
-        assert_eq!(preset("claude-opus-5-5", ThinkingEffort::Off), "low");
-        assert_eq!(preset("claude-opus-5-5", ThinkingEffort::Default), "medium");
     }
 
     #[test]
     fn auto_leaves_the_depth_to_adaptive_thinking_so_a_new_prompt_keeps_the_cache() {
-        let greeting = request("claude-opus-5", &[ChatMessage::user("hi")], &[], &TurnOptions::default());
-        let task = request("claude-opus-5", &[ChatMessage::user("Refactor the parser in src/parse.rs and cover every edge case with tests")], &[], &TurnOptions::default());
+        let greeting = request("claude-opus-4-7", &[ChatMessage::user("hi")], &[], &TurnOptions::default());
+        let task = request("claude-opus-4-7", &[ChatMessage::user("Refactor the parser in src/parse.rs and cover every edge case with tests")], &[], &TurnOptions::default());
         assert_eq!(greeting["thinking"], task["thinking"]);
         assert!(greeting.get("output_config").is_none() && task.get("output_config").is_none());
     }
@@ -1418,23 +1366,18 @@ mod tests {
     #[test]
     fn presets_follow_the_model_family() {
         let presets = |m: &str| profile(&family(m)).presets.join(",");
-        assert_eq!(presets("claude-opus-5"), "off,low,medium,high,xhigh,max");
-        assert_eq!(presets("claude-opus-5-5"), "low,medium,high,xhigh,max");
-        assert_eq!(presets("claude-fable-5-1"), "low,medium,high,xhigh,max");
+        assert_eq!(presets("claude-opus-4-7"), "off,low,medium,high,xhigh,max");
         assert_eq!(presets("claude-sonnet-4-6"), "off,low,medium,high,max");
         assert_eq!(presets("claude-haiku-4-5-20251001"), "off,low,medium,high");
         assert!(!profile(&family("claude-3-haiku-20240307")).supported);
-        assert_eq!(profile(&family("claude-opus-5-5")).default_preset.as_deref(), Some("medium"));
-        assert_eq!(profile(&family("claude-opus-5")).default_preset.as_deref(), Some("high"));
-        assert_eq!(profile(&family("claude-opus-4-8")).default_preset.as_deref(), Some("off"), "it does not think unless asked");
-        assert_eq!(profile(&family("claude-opus-5")).protocol, ThinkingProtocol::Anthropic);
+        assert_eq!(profile(&family("claude-opus-4-7")).default_preset.as_deref(), Some("off"), "it does not think unless asked");
+        assert_eq!(profile(&family("claude-opus-4-7")).protocol, ThinkingProtocol::Anthropic);
         assert_eq!(family("us.anthropic.claude-opus-4-1-20250805-v1:0").max_output, 32_000);
         assert_eq!(family("claude-opus-4-20250514").max_output, 32_000);
         assert_eq!(family("anthropic/claude-sonnet-4.5").mode, Mode::Budget);
         assert_eq!(family("claude-3-7-sonnet-20250219").mode, Mode::Budget);
         assert_eq!(family("claude-sonnet-4-6").context, 1_000_000);
         assert_eq!(family("claude-haiku-4-5").context, 200_000);
-        assert!(!family("claude-mythos-preview").can_disable);
     }
 
     #[test]
@@ -1876,16 +1819,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_context_limit_the_server_names_is_used_from_then_on() {
+    async fn a_context_limit_reduces_only_that_retry_without_poisoning_global_caps() {
         let refusal = r#"{"type":"error","error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 1000 + 64000 > 5000, decrease input length or max_tokens and try again"}}"#;
-        let (url, seen) = serve(move |req| if req.contains("\"max_tokens\":64000") { ("400 Bad Request", refusal.to_string()) } else { ("200 OK", answer("ok")) }).await;
+        let first_turn_refused = std::sync::atomic::AtomicBool::new(false);
+        let (url, seen) = serve(move |req| {
+            if req.contains("\"max_tokens\":64000") && !first_turn_refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                ("400 Bad Request", refusal.to_string())
+            } else {
+                ("200 OK", answer("ok"))
+            }
+        })
+        .await;
         let llm = client(&url, "claude-opus-5-5");
-        for _ in 0..2 {
-            assert_eq!(said(&collect(&llm, &[ChatMessage::user("hi")]).await), "ok");
-        }
+        assert_eq!(said(&collect(&llm, &[ChatMessage::user("big prompt")]).await), "ok");
+        // Next turn (e.g. after compaction) must still ask for the full 64000, not the transient room 4000.
+        assert_eq!(said(&collect(&llm, &[ChatMessage::user("hi")]).await), "ok");
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3, "the second turn asked again with a max_tokens already refused");
-        assert!(sent_body(seen.last().unwrap())["max_tokens"].as_u64().unwrap() < 64000);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(sent_body(&seen[0])["max_tokens"], 64000);
+        assert_eq!(sent_body(&seen[1])["max_tokens"], 4000, "the retry shrinks to fit the remaining context room");
+        assert_eq!(sent_body(&seen[2])["max_tokens"], 64000, "subsequent turns must not be permanently capped");
+    }
+
+    #[test]
+    fn oversized_anthropic_sse_frame_fails_with_byte_limit_error() {
+        let mut decoder = Decoder::default();
+        let big = vec![b'x'; crate::client::MAX_FRAME_BYTES + 1];
+        let out = decoder.feed(&big);
+        assert!(matches!(out.as_slice(), [Err(LlmError::Stream(msg))] if msg.contains("byte limit")), "{out:?}");
     }
 
     #[tokio::test]

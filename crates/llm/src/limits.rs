@@ -31,11 +31,10 @@ pub enum LimitsOutcome {
 /// One balance check, bounded: a menu must open even when the provider is
 /// slow, and a failed check is a line, not a reason to keep the spinner.
 pub async fn fetch(endpoint: &Endpoint) -> LimitsOutcome {
-    let host = host_of(&endpoint.url);
-    if is_local(&host) {
+    if crate::protocol::is_local_url(&endpoint.url) {
         return LimitsOutcome::Unsupported("this server runs on your machine; there is no account to ask");
     }
-    let is_domain = |domain: &str| host == domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'));
+    let is_domain = |domain: &str| crate::protocol::host_matches(&endpoint.url, domain);
     let task = async {
         if is_domain("deepseek.com") {
             return deepseek(endpoint).await;
@@ -58,40 +57,6 @@ pub async fn fetch(endpoint: &Endpoint) -> LimitsOutcome {
     tokio::time::timeout(Duration::from_secs(8), task)
         .await
         .unwrap_or_else(|_| LimitsOutcome::Failed("the provider did not answer in 8 seconds".to_string()))
-}
-
-fn host_of(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host_port.strip_prefix('[') {
-        Some(inner) => inner.split(']').next().unwrap_or(inner),
-        None => host_port.split(':').next().unwrap_or(host_port),
-    };
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn origin_of(url: &str) -> String {
-    let scheme = url.split_once("://").map_or("https", |(scheme, _)| scheme);
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    // The port stays and the credentials go: a gateway on :3000 answers on
-    // :3000, and `user:pw@` is not part of its address.
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    format!("{scheme}://{host_port}")
-}
-
-fn is_local(host: &str) -> bool {
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-        };
-    }
-    false
 }
 
 fn client(endpoint: &Endpoint) -> Result<reqwest::Client, String> {
@@ -137,7 +102,7 @@ async fn deepseek(endpoint: &Endpoint) -> LimitsOutcome {
         Ok(c) => c,
         Err(e) => return LimitsOutcome::Failed(e),
     };
-    let url = format!("{}/user/balance", origin_of(&endpoint.url));
+    let url = format!("{}/user/balance", crate::protocol::url_origin(&endpoint.url));
     match get_json(&client, &url).await {
         Ok(value) => deepseek_lines(&value).map_or_else(
             || LimitsOutcome::Failed("DeepSeek answered without a balance".to_string()),
@@ -176,7 +141,7 @@ async fn openrouter(endpoint: &Endpoint) -> LimitsOutcome {
         Ok(c) => c,
         Err(e) => return LimitsOutcome::Failed(e),
     };
-    let origin = origin_of(&endpoint.url);
+    let origin = crate::protocol::url_origin(&endpoint.url);
     let credits = get_json(&client, &format!("{origin}/api/v1/credits")).await.ok();
     let key = get_json(&client, &format!("{origin}/api/v1/key")).await.ok();
     if credits.is_none() && key.is_none() {
@@ -226,7 +191,7 @@ async fn gateway(endpoint: &Endpoint) -> LimitsOutcome {
         Ok(c) => c,
         Err(e) => return LimitsOutcome::Failed(e),
     };
-    let origin = origin_of(&endpoint.url);
+    let origin = crate::protocol::url_origin(&endpoint.url);
     let subscription = format!("{origin}/v1/dashboard/billing/subscription");
     let value = match get_json(&client, &subscription).await {
         Ok(value) => value,
@@ -287,9 +252,9 @@ mod tests {
 
     #[test]
     fn a_gateway_is_asked_on_its_own_port_and_without_credentials() {
-        assert_eq!(origin_of("http://gw:3000/v1"), "http://gw:3000");
-        assert_eq!(origin_of("https://api.example.com/v1"), "https://api.example.com");
-        assert_eq!(origin_of("https://user:pw@API.Example.com:8443/v1"), "https://API.Example.com:8443");
+        assert_eq!(crate::protocol::url_origin("http://gw:3000/v1"), "http://gw:3000");
+        assert_eq!(crate::protocol::url_origin("https://api.example.com/v1"), "https://api.example.com");
+        assert_eq!(crate::protocol::url_origin("https://user:pw@API.Example.com:8443/v1"), "https://api.example.com:8443");
     }
 
     #[test]
@@ -316,11 +281,11 @@ mod tests {
 
     #[test]
     fn a_local_server_has_no_account_and_a_gateway_is_not_guessed() {
-        assert!(is_local("localhost"));
-        assert!(is_local("127.0.0.1"));
-        assert!(is_local("192.168.1.5"));
-        assert!(!is_local("api.example.com"));
-        assert_eq!(host_of("https://user:pw@API.Example.com:8443/v1"), "api.example.com");
+        assert!(crate::protocol::is_local_host("localhost"));
+        assert!(crate::protocol::is_local_host("127.0.0.1"));
+        assert!(crate::protocol::is_local_host("192.168.1.5"));
+        assert!(!crate::protocol::is_local_host("api.example.com"));
+        assert_eq!(crate::protocol::url_host("https://user:pw@API.Example.com:8443/v1").as_deref(), Some("api.example.com"));
     }
 
     #[test]

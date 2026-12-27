@@ -272,7 +272,6 @@ mod tg_costs {
                     crate::registry::Handler::Agent
                         | crate::registry::Handler::SpawnAgent
                         | crate::registry::Handler::SendMessage
-                        | crate::registry::Handler::ReviewAgent
                 )
             })
             .map(|d| {
