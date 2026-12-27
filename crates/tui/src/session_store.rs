@@ -215,32 +215,57 @@ pub fn claim_session_in(dir: &std::path::Path, session_id: &str) -> Option<Sessi
 }
 
 fn holder_is_alive(path: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let trimmed = text.trim();
+    // A newly created lock file may be momentarily empty before the holder writes its PID.
+    if trimmed.is_empty() {
+        return std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(3));
+    }
+    let Ok(pid) = trimmed.parse::<u32>() else { return false };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let Ok(text) = std::fs::read_to_string(path) else { return false };
-        let trimmed = text.trim();
-        // A newly created lock file may be momentarily empty before the holder writes its PID.
-        if trimmed.is_empty() {
-            return std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age < std::time::Duration::from_secs(3));
-        }
-        let Ok(pid) = trimmed.parse::<u32>() else { return false };
         std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
     {
-        // No /proc to ask whether that pid is still there, and a lock we cannot
-        // check is honoured for half a day — longer than any session — and then
-        // treated as stale rather than shutting the session out forever.
-        let _ = path;
+        windows_pid_is_alive(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    {
+        let _ = pid;
         std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age < std::time::Duration::from_secs(12 * 3600))
+    }
+}
+
+#[cfg(windows)]
+fn windows_pid_is_alive(pid: u32) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    // SAFETY: Plain Win32 handle query with no aliasing; handle is always closed if non-null.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
     }
 }
 
