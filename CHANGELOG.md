@@ -1,5 +1,49 @@
 # Changelog
 
+## b810 — Compact prompts & tool schemas, security & web hardening, streaming/retry fixes, and TUI polish
+
+- **Compaction & KV-cache preservation (includes b801).** Preserved the prompt
+  prefix cache during compaction, raised compaction timeouts, reported real
+  failure reasons, and replayed full `reasoning_content` history on
+  OpenAI-compatible requests so KV cache stays warm across turns.
+- **Compact system prompt & streamlined tool schemas (−29% tool tokens).**
+  Made `REASONING` local-only, renamed `PROJECT PLAN` to `WORKSPACE MAP` with
+  entry-point ranking and noise-file filtering, dropped debug tail lines
+  (`Model:` / `Thinking Mode:`), injected a 1-line list of available skills
+  (hiding `skill` when empty), and trimmed bloated/duplicate parameters across
+  `edit` (dropped `patch`, `files[].edits`, and line-range conflicts),
+  `user_interaction` (dropped `steps`, top-level duplicates, and model-supplied
+  `timeout_secs`), `memory` (`view` / `write` upsert / `delete`), `web`
+  (dropped raw HTTP `request`), and `agent` (dropped redundant `role`). Removed
+  obsolete `git`, `env_info`, and `review_agent` tools and default multi-role
+  subagent profiles (single `general` profile).
+- **Unified 1-based indexing & `plan` statuses.** Aligned `read.offset` and
+  `plan` step indices to 1-based numbering matching printed line numbers, and
+  unified `plan.items[].status` on `pending` / `in_progress` / `done`
+  (`completed` accepted as an alias).
+- **Streaming, repair & loop resilience.** Reworked SSE/tag stream parsing and
+  RFC 8259 control-character escaping in tool JSON repair (no more silent
+  renaming of unknown keys into missing required keys), collapsed repeated
+  connection-error stubs on retry/resume, improved repetition detection for
+  tables and bullets, and simplified tokenizer estimation.
+- **Filesystem, web & shell improvements.** Added `.gitignore` filtering,
+  cleaner glob matching, and ambiguity diagnostics for loose `replace` matches
+  in `fs_tools`; added DNS-pinning SSRF protection (`GuardedResolver`), capped
+  response reading, and structure-preserving HTML-to-text conversion in `web`;
+  switched `shell` to async process-tree teardown and fixed silent `exit 1`
+  error reporting.
+- **Permissions, atomic writes & updater hardening.** Added permission checks
+  for piped download-to-interpreter commands, command substitution, and
+  out-of-project path arguments; unified atomic file writes with mode
+  preservation; hardened self-update with staged atomic replacement, SHA-256
+  verification, a 1-hour background check interval (was 4 min), and safer
+  Windows asset selection.
+- **TUI & codebase cleanup.** Fixed mascot contrast (eyes, mouth, crown) across
+  all color themes, added a `/context` modal and arguments for `/rules` and
+  `/tools`, improved terminal resize handling, and removed dead code
+  (`tips.rs`, `stages.rs`, −1,017 net lines) while keeping Russian `i18n` and
+  Telegram bot integration intact.
+
 ## b800 — Airy animated TUI start screen, decisive Orchestrator, model pickers, and Android APK
 
 - **Refreshed TUI start screen & richer animations.** Replaced the heavy rigid
