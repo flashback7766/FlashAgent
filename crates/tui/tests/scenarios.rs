@@ -1563,7 +1563,7 @@ fn a_tool_that_is_turned_off_goes_out_of_the_prompt_with_it() {
 
     // The prompt starts by promising a way to ask.
     let first = &server.turns()[0].body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
-    assert!(first.contains("MANDATORY user_interaction"), "the asking rules are not in the prompt:\n{first}");
+    assert!(first.contains("ASKING THE USER (user_interaction):"), "the asking rules are not in the prompt:\n{first}");
 
     // `user_interaction` is switched off via inline `/tools disable`.
     term.type_text("/tools disable user_interaction");
@@ -1573,7 +1573,7 @@ fn a_tool_that_is_turned_off_goes_out_of_the_prompt_with_it() {
     ask(&term, "after", "After.");
     let second = &server.turns()[1].body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
     assert!(
-        !second.contains("MANDATORY user_interaction"),
+        !second.contains("ASKING THE USER (user_interaction):"),
         "the prompt still promises user_interaction, which is switched off:\n{second}"
     );
     // And it is not left with no way to ask at all.

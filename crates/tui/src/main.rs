@@ -2712,7 +2712,7 @@ fn update_context_usage(
     // for KV-prefix stability, but belongs under "Memory and project" in the
     // component breakdown rather than inflating "System prompt".
     let project_plan_tokens = flashagent_core::prompt::extract_project_plan_section(system_text)
-        .map(&count)
+        .map(count)
         .unwrap_or(0);
     let system_total: usize = history
         .iter()

@@ -301,16 +301,13 @@ fn write_atomic_checked(
         // Capture post-rename metadata (rename updates ctime on Unix). On Unix,
         // confirm the path still names our inode so a racing external writer
         // forbids a later rollback.
+        #[cfg(unix)]
         let version = std::fs::symlink_metadata(target).ok().and_then(|meta| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if temp_id != Some((meta.dev(), meta.ino())) {
-                    return None;
-                }
-            }
-            Some(FileVersion::of(&meta))
+            use std::os::unix::fs::MetadataExt;
+            (temp_id == Some((meta.dev(), meta.ino()))).then(|| FileVersion::of(&meta))
         });
+        #[cfg(not(unix))]
+        let version = std::fs::symlink_metadata(target).ok().map(|meta| FileVersion::of(&meta));
         Ok(version)
     })();
     if result.is_err() && created {
