@@ -493,6 +493,9 @@ impl McpReview {
 pub struct McpTrustAnswer {
     pub remember: Vec<String>,
     pub once: Vec<String>,
+    /// The final press belongs to this screen, even if the console delivers
+    /// its release only after the chat reader has started.
+    pub held_key: Option<char>,
 }
 
 pub async fn run_mcp_trust_screen(servers: Vec<McpServerToAsk>) -> anyhow::Result<McpTrustAnswer> {
@@ -521,6 +524,7 @@ pub async fn run_mcp_trust_screen_with_mode(servers: Vec<McpServerToAsk>, safe_m
     let mut review = McpReview::default();
     let mut last_layout = None;
     let mut dirty = true;
+    let mut held_key = None;
 
     loop {
         // Every server has been asked about: the screen goes back to the app.
@@ -563,6 +567,12 @@ pub async fn run_mcp_trust_screen_with_mode(servers: Vec<McpServerToAsk>, safe_m
                         // allowed stay allowed.
                         let _ = quit;
                         break;
+                    } else if screen.done() {
+                        // Preserve the physical key. Safe mode maps 1 and
+                        // Enter to 2 for the decision only.
+                        if let KeyCode::Char(c) = key.code {
+                            held_key = Some(c);
+                        }
                     }
                 }
             }
@@ -572,7 +582,7 @@ pub async fn run_mcp_trust_screen_with_mode(servers: Vec<McpServerToAsk>, safe_m
     let _ = execute!(stdout, cursor::Show, LeaveAlternateScreen);
     disable_raw_mode()?;
 
-    Ok(McpTrustAnswer { remember: std::mem::take(&mut screen.allowed), once: std::mem::take(&mut screen.once) })
+    Ok(McpTrustAnswer { remember: screen.allowed, once: screen.once, held_key })
 }
 
 pub async fn run_trust_screen(cwd: &mut PathBuf) -> anyhow::Result<StartupAction> {

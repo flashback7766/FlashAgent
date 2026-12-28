@@ -164,52 +164,46 @@ impl Term {
         self.parser.lock().unwrap().screen().contents()
     }
 
-    /// The first cell of a marker, not a colour that happened to appear elsewhere.
-    pub fn foreground_of(&self, needle: &str) -> Option<vt100::Color> {
+    /// A cursor move can leave blank cells before a marker. Combining
+    /// characters share a cell and wide glyphs occupy two columns.
+    fn locate(screen: &vt100::Screen, needle: &str) -> Option<(u16, u16)> {
         if needle.is_empty() {
             return None;
         }
-        let parser = self.parser.lock().unwrap();
-        let screen = parser.screen();
         let (rows, cols) = screen.size();
         for row in 0..rows {
             let mut line = String::new();
             let mut columns = Vec::new();
             for col in 0..cols {
-                let text = screen.cell(row, col).map(|c| c.contents()).unwrap_or(" ");
-                // A wide character's continuation has no text, but still owns a cell.
-                if !text.is_empty() {
-                    columns.push((line.len(), col));
-                    line.push_str(text);
+                let cell = screen.cell(row, col)?;
+                if cell.is_wide_continuation() {
+                    continue;
                 }
+                columns.push((line.len(), col));
+                line.push_str(if cell.has_contents() { cell.contents() } else { " " });
             }
             if let Some(byte) = line.find(needle) {
                 let col = columns.iter().find(|(offset, _)| *offset == byte)?.1;
-                return screen.cell(row, col).map(|c| c.fgcolor());
+                return Some((row, col));
             }
         }
         None
+    }
+
+    /// The first cell of a marker, not a colour that happened to appear elsewhere.
+    pub fn foreground_of(&self, needle: &str) -> Option<vt100::Color> {
+        let parser = self.parser.lock().unwrap();
+        let screen = parser.screen();
+        let (row, col) = Self::locate(screen, needle)?;
+        screen.cell(row, col).map(|c| c.fgcolor())
     }
 
     /// The 1-based (row, column) of `needle` on screen, for a synthetic mouse
     /// click on it.
     pub fn find_on_screen(&self, needle: &str) -> Option<(u16, u16)> {
         let parser = self.parser.lock().unwrap();
-        let screen = parser.screen();
-        let (rows, cols) = screen.size();
-        for row in 0..rows {
-            let mut line = String::new();
-            for col in 0..cols {
-                line.push_str(screen.cell(row, col).map(|c| c.contents()).unwrap_or(" "));
-            }
-            // Cells are one character each; the match is a byte offset into
-            // the collected string, and the click wants the cell number.
-            if let Some(byte) = line.find(needle) {
-                let col = line[..byte].chars().count();
-                return Some((row + 1, col as u16 + 1));
-            }
-        }
-        None
+        let (row, col) = Self::locate(parser.screen(), needle)?;
+        Some((row + 1, col + 1))
     }
 
     /// A left-button press and release at a cell, as SGR mouse reporting
@@ -297,4 +291,15 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 fn framed(screen: &str) -> String {
     screen.lines().map(|l| format!("  |{l}")).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn click_coordinates_include_blank_and_wide_cells() {
+    let mut parser = vt100::Parser::new(4, 32, 0);
+    parser.process("\x1b[2;6H界e\u{301}[Esc]".as_bytes());
+    assert_eq!(Term::locate(parser.screen(), "[Esc]"), Some((1, 8)));
+    assert_eq!(Term::locate(parser.screen(), "界e\u{301}[Esc]"), Some((1, 5)));
+    parser.process(b"\x1b[3;1Ha\x1b[3;4Hb");
+    assert_eq!(Term::locate(parser.screen(), "a  b"), Some((2, 0)));
+    assert_eq!(Term::locate(parser.screen(), "ab"), None);
 }

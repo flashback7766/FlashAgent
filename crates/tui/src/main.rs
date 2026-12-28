@@ -744,7 +744,7 @@ async fn main() -> Result<()> {
     // A project's `.mcp.json` can start a program, so the owner is asked
     // before it runs. The answer is remembered, unless the safe mode is on:
     // there, nothing runs without a question every time.
-    let allowed = approve_project_mcp_servers(&mut config, &mcp_manager, &cwd).await;
+    let (allowed, startup_key) = approve_project_mcp_servers(&mut config, &mcp_manager, &cwd).await;
     trace("main: mcp servers answered");
     mcp_manager.set_allowed(allowed.iter().cloned().collect());
     let mcp_bg = mcp_manager.clone();
@@ -911,6 +911,7 @@ async fn main() -> Result<()> {
         cwd_missing,
         first_run_verdict,
         pending_discovery,
+        startup_key,
         agent_events,
         agent_control,
         agent_finished,
@@ -1498,6 +1499,7 @@ struct AppContext {
     /// To be said in the conversation.
     first_run_verdict: Option<String>,
     pending_discovery: Option<tokio::task::JoinHandle<Option<flashagent_llm::ServerDiscovery>>>,
+    startup_key: Option<char>,
     agent_events: tokio::sync::mpsc::UnboundedReceiver<flashagent_core::SubagentEvent>,
     /// What running subagents report, and everything the rest of the task says:
     /// a child that answered, a message between agents, a review of a report.
@@ -1807,7 +1809,20 @@ fn open_snapshots(perm: &PermissionedTools, session_id: &str, cwd: &std::path::P
 /// `None`: nothing worth saving; `Ok(id)`: saved; `Err(why)`: not saved.
 type SaveOutcome = Option<std::result::Result<String, String>>;
 
-fn start_event_sources(tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>, tools_arc: &Arc<BuiltinTools>, pending_discovery: Option<tokio::task::JoinHandle<Option<flashagent_llm::ServerDiscovery>>>, url: String) {
+/// Windows can queue the final approval key-up with the initial resize.
+/// Only a matching release before the first new key belongs to startup.
+fn startup_release(held: &mut Option<char>, k: &crossterm::event::KeyEvent) -> bool {
+    let Some(c) = held.take() else { return false };
+    k.kind == KeyEventKind::Release && k.code == KeyCode::Char(c)
+}
+
+fn start_event_sources(
+    tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
+    tools_arc: &Arc<BuiltinTools>,
+    pending_discovery: Option<tokio::task::JoinHandle<Option<flashagent_llm::ServerDiscovery>>>,
+    url: String,
+    mut startup_key: Option<char>,
+) {
     {
         let mut ended = tools_arc.shells().subscribe();
         let tx = tx.clone();
@@ -1844,6 +1859,7 @@ fn start_event_sources(tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>, tools_a
                     Err(_) => return,
                 }
                 match crossterm::event::read() {
+                    Ok(Event::Key(k)) if startup_release(&mut startup_key, &k) => continue,
                     // Mid-paste only: alone, an unmatched release is more likely a key let go
                     // after Shift than a character.
                     Ok(Event::Key(k)) if k.kind == KeyEventKind::Release => {
@@ -2269,7 +2285,7 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     ctx.question_gate.set_notice_sender(tx.clone());
     // Start-up already asked, and was told nothing.
     let startup_silent = ctx.pending_discovery.is_none() && ctx.available_models.is_empty();
-    start_event_sources(&tx, &ctx.tools_arc, ctx.pending_discovery, ctx.source.0.base_url());
+    start_event_sources(&tx, &ctx.tools_arc, ctx.pending_discovery, ctx.source.0.base_url(), ctx.startup_key);
     // A running subagent reports into its own channel; both are read here and
     // handed to the loop as its own events, so a child's steps reach the screen
     // and its answer, its messages and the reviews reach the model.
@@ -2654,12 +2670,12 @@ async fn approve_project_mcp_servers(
     config: &mut AppConfig,
     mcp: &flashagent_tools::mcp::McpManager,
     cwd: &std::path::Path,
-) -> Vec<String> {
+) -> (Vec<String>, Option<char>) {
     trace("main: reading the project's mcp servers");
     let servers = mcp.project_servers();
     trace("main: project mcp servers read");
     if servers.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     // The ones already allowed, and the ones to ask about.
@@ -2676,12 +2692,12 @@ async fn approve_project_mcp_servers(
         to_ask.push(flashagent_tui::startup::McpServerToAsk { name, command });
     }
     if to_ask.is_empty() {
-        return allowed;
+        return (allowed, None);
     }
 
     if !std::io::stdout().is_terminal() {
         // No one to ask: the servers stay off rather than run unseen.
-        return allowed;
+        return (allowed, None);
     }
 
     let asked = flashagent_tui::startup::run_mcp_trust_screen_with_mode(to_ask, config.safe_mode).await.unwrap_or_default();
@@ -2697,7 +2713,7 @@ async fn approve_project_mcp_servers(
     allowed.extend(asked.remember);
     // "Just this time" runs the server now and asks again next launch.
     allowed.extend(asked.once);
-    allowed
+    (allowed, asked.held_key)
 }
 
 /// What a server runs, as one line: the command and its arguments.
@@ -3141,6 +3157,23 @@ mod tests {
         assert_eq!(p.label("m", "high").as_deref(), Some("Provider: Lab · m · thinking effort: high"));
         let p = PendingSwitch { effort: true, ..Default::default() };
         assert_eq!(p.label("m", "high").as_deref(), Some("Thinking effort: high"));
+    }
+
+    #[test]
+    fn only_the_outstanding_startup_release_belongs_to_the_approval_screen() {
+        use crossterm::event::KeyEvent;
+        let release = |c| KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Release);
+        for c in ['1', '2', '3'] {
+            let mut key = Some(c);
+            assert!(startup_release(&mut key, &release(c)));
+            assert!(!startup_release(&mut key, &release(c)));
+            let mut key = Some(c);
+            assert!(!startup_release(&mut key, &KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+            assert!(!startup_release(&mut key, &release(c)));
+            let mut key = Some(c);
+            assert!(!startup_release(&mut key, &release('{')));
+            assert!(!startup_release(&mut key, &release(c)));
+        }
     }
 
     #[test]
