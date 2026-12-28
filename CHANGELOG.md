@@ -1,5 +1,26 @@
 # Changelog
 
+## b820 — Persistent tasks, live tool previews and a refreshed terminal
+
+- **Persistent tasks.** Run `/persistent <task>` once or use `/persistent on`,
+  `off` and `status`. Tasks run while the client stays open, for up to 24 hours.
+  Send a clarification to resume a waiting task or press Esc to stop it.
+  Persistent keeps your permission mode and leaves commits to you.
+- **FlashInference.** On compatible servers, `/goal` now starts a Persistent
+  task. F4 offers Low, High, XHigh and Max. Max lets the model choose a
+  reasoning level on each step. Check the status line for its current choice.
+  Other providers can use client-side Persistent with their own reasoning
+  settings. Their legacy autonomous `/goal` mode still uses Accept All.
+- **Live tool previews.** See “Preparing tool call” as providers stream tool
+  arguments or early progress signals. Cancel a pending call before it runs.
+  Providers that buffer calls may skip the preview.
+- **Terminal refresh.** Updated the welcome screen, composer, settings,
+  approval cards and navigation in English and Russian. Narrow terminals
+  keep key actions visible, and approval diffs can be scrolled.
+- **Shell feedback.** Color codes no longer crowd out command output.
+  FlashAgent flags incomplete fish loops and unmatched wildcards even
+  when a later command exits successfully.
+
 ## b810 — Compact prompts & tool schemas, security & web hardening, streaming/retry fixes, and TUI polish
 
 - **Compaction & KV-cache preservation (includes b801).** Preserved the prompt
