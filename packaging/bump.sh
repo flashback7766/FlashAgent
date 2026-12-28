@@ -3,6 +3,22 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# The README names both channels on one line. A layout change must not
+# silently publish a new tag with an old version on the project page.
+update_readme() {
+    local pattern replacement
+    case "$1" in
+        stable) pattern='Stable v[0-9]+\.[0-9]+\.[0-9]+'; replacement="Stable v$2" ;;
+        beta)   pattern='Beta b[0-9]+'; replacement="Beta $2" ;;
+    esac
+    local readme="$ROOT_DIR/README.md"
+    if ! grep -Eq '^\*\*Stable v[0-9]+\.[0-9]+\.[0-9]+\*\* .* \*\*Beta b[0-9]+\*\*' "$readme"; then
+        echo "Cannot find the $1 version on the README release line." >&2
+        exit 1
+    fi
+    sed -E -i "/^\*\*Stable v/s/$pattern/$replacement/" "$readme"
+}
+
 # Usage:
 #   ./packaging/bump.sh mini             # +1
 #   ./packaging/bump.sh small-feature    # +3
@@ -28,7 +44,7 @@ if [ "${1:-}" = "stable" ]; then
         echo "No beta build tag (bN) found to cut the stable release from." >&2
         exit 1
     fi
-    if git -C "${ROOT_DIR}" tag --list "v${SEMVER}+b*" | grep -q .; then
+    if [ -n "$(git -C "${ROOT_DIR}" tag --list "v${SEMVER}+b*")" ]; then
         echo "v${SEMVER} is already released: $(git -C "${ROOT_DIR}" tag --list "v${SEMVER}+b*")" >&2
         exit 1
     fi
@@ -54,9 +70,7 @@ if [ "${1:-}" = "stable" ]; then
         echo "${OTHER_CHANGES}" >&2
         exit 1
     fi
-    if [ -f "${ROOT_DIR}/README.md" ]; then
-        sed -i "s/> \*\*Status:\*\* .*/> **Status:** Stable v${SEMVER}/" "${ROOT_DIR}/README.md"
-    fi
+    update_readme stable "$SEMVER"
     SUMMARY="$(grep -m1 -F "## ${NEW_TAG} " "${ROOT_DIR}/CHANGELOG.md" | sed "s/^## ${NEW_TAG} — //")"
     git -C "${ROOT_DIR}" add CHANGELOG.md README.md
     # Nothing to commit when the section was committed earlier and the status
@@ -158,14 +172,10 @@ if [ -n "${OTHER_CHANGES}" ]; then
     exit 1
 fi
 
+update_readme beta "$NEW_TAG"
 if [ -f "${ROOT_DIR}/packaging/arch/PKGBUILD" ]; then
     sed -i "s/^pkgver=.*/pkgver=${NEW_TAG}/" "${ROOT_DIR}/packaging/arch/PKGBUILD"
 fi
-if [ -f "${ROOT_DIR}/README.md" ]; then
-    # The status line names both channels, so match inside it. The old
-# pattern only matched a line that began with "Beta" and changed nothing.
-        sed -i "/^> \*\*Status:\*\*/s/Beta b[0-9]\{1,\}/Beta ${NEW_TAG}/" "${ROOT_DIR}/README.md"
-    fi
 
 SUMMARY="$(grep -m1 "^## ${NEW_TAG} " "${ROOT_DIR}/CHANGELOG.md" | sed "s/^## ${NEW_TAG} — //")"
 git -C "${ROOT_DIR}" add CHANGELOG.md README.md packaging/arch/PKGBUILD
