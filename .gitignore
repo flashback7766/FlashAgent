@@ -17,6 +17,7 @@ packaging/arch/*.pkg.tar.zst
 
 # Local session databases & temporary files
 ~test_output.txt
+/FIRST_REQUEST_DUMP.md
 *.log
 *.tmp
 .flashgent/

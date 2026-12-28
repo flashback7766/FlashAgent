@@ -35,6 +35,83 @@ fn ready_with(home: &Home, server: &MockServer, extra: serde_json::Value) -> Ter
     term
 }
 
+/// A launcher may open a PTY without making it the controlling terminal.
+/// Closing the master then delivers no SIGHUP. A blocked input reader used
+/// to keep the orphan alive, spinning on a full core.
+#[cfg(target_os = "linux")]
+fn disconnect_at(home: &Home, args: &[&str], prompt: &'static str) {
+    use portable_pty::{native_pty_system, PtySize};
+    let pair = native_pty_system().openpty(PtySize { rows: ROWS, cols: COLS, ..Default::default() }).unwrap();
+    let mut command = support::term::command(home, args);
+    command.set_controlling_tty(false);
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    drop(pair.master);
+    std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        let mut screen = vt100::Parser::new(ROWS, COLS, 0);
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 { break; }
+            screen.process(&buf[..n]);
+            if buf[..n].windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = writer.write_all(b"\x1b[1;1R");
+            }
+            if screen.screen().contents().contains(prompt) {
+                // Drop the last master handles on this thread.
+                let _ = tx.send(());
+                break;
+            }
+        }
+    });
+    let ready = rx.recv_timeout(WAIT).is_ok();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while ready && Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.exit_code(), 129, "expected the hangup exit path");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ready, "detached terminal never showed {prompt:?}");
+    panic!("FlashAgent stayed alive after losing its terminal at {prompt:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn losing_a_detached_terminal_stops_the_client() {
+    let server = MockServer::start(vec![]);
+    let home = Home::new();
+    home.set_up(&server.url);
+    disconnect_at(&home, &["-y"], PROMPT);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn losing_a_detached_terminal_at_folder_trust_stops_the_client() {
+    let server = MockServer::start(vec![]);
+    let home = Home::new();
+    home.set_up(&server.url);
+    disconnect_at(&home, &[], "trust this folder?");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn losing_a_detached_terminal_at_mcp_trust_never_starts_the_server() {
+    let server = MockServer::start(vec![]);
+    let home = Home::new();
+    let log = with_mcp_stub(&home);
+    home.set_up(&server.url);
+    disconnect_at(&home, &["-y"], "run this MCP server?");
+    assert!(!log.exists());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(home.config_path()).unwrap()).unwrap();
+    assert!(saved["trusted_mcp_servers"].as_array().is_none_or(Vec::is_empty));
+}
+
 /// A server that accepts the request and then says nothing. The turn cannot
 /// finish, so the question is not whether it ends but whether the app can still
 /// be stopped: a prompt that cannot be refused is what "hangs like a dead one"
@@ -505,6 +582,24 @@ fn the_session_is_listed_under_its_derived_first_prompt_title() {
 }
 
 #[test]
+fn palette_prefers_a_command_name_over_a_description_and_clears_only_its_search() {
+    let server = MockServer::start(Vec::new());
+    let home = Home::new();
+    let term = ready(&home, &server);
+    term.type_text("unfinished draft");
+    term.send("\x0b");
+    term.wait_for("Command palette", WAIT);
+    term.type_text("mode");
+    term.wait_for("› /mode ", WAIT);
+    term.type_text("l");
+    term.wait_for("› /model ", WAIT);
+    term.send("\x15"); // Ctrl+U
+    term.wait_for("› /help ", WAIT);
+    term.send(ESC);
+    term.wait_for("unfinished draft", WAIT);
+}
+
+#[test]
 fn ctrl_k_finds_a_command_by_what_it_is_called_or_its_key() {
     let server = MockServer::start(Vec::new());
     let home = Home::new();
@@ -573,7 +668,7 @@ fn a_keyboard_expanded_thought_can_be_opened_past_its_preview() {
     let home = Home::new();
     let mut term = ready_with(&home, &server, serde_json::json!({"animations":false}));
     ask(&term, "think through the answer", "Reasoning answer complete.");
-    let folded = term.wait_for("Thought:", WAIT);
+    let folded = term.wait_for("› Thought ", WAIT);
     assert!(!folded.contains("REASONING_TAIL"));
     term.type_text("/verbose all");
     term.send(ENTER);
@@ -808,16 +903,42 @@ fn a_tool_turn_runs_the_tool_and_hands_its_result_back_to_the_model() {
             name: "read".into(),
             arguments: serde_json::json!({ "header": "Read the notes file", "path": "notes.txt" }),
         },
-        Reply::Text("The notes say the code is 4217.".into()),
+        Reply::Held { before: "The notes say ".into(), after: "the code is 4217.".into() },
     ]);
     let home = Home::new();
-    std::fs::write(home.work().join("notes.txt"), "the code is 4217\n").unwrap();
+    std::fs::write(home.work().join("notes.txt"), "PRIVATE_FILE_LINE: the code is 4217\n").unwrap();
     let term = ready(&home, &server);
 
     term.type_text("what do the notes say?");
     term.send(ENTER);
     // The collapsed row names the exact target it read, not the model's note.
-    term.wait_for("Read notes.txt", WAIT);
+    term.wait_for("Read    notes.txt", WAIT);
+    term.wait_for("The notes say", WAIT);
+    assert!(!term.screen().contains("Worked for"));
+    server.release();
+    term.wait_for("The notes say the code is 4217.", WAIT);
+    term.wait_for("› Worked for", WAIT);
+    term.wait_gone("Read    notes.txt", WAIT);
+    let (row, col) = term.find_on_screen("› Worked for").unwrap();
+    assert_eq!(col, 1, "the work header lines up with the final answer");
+    term.click(row, col);
+    term.wait_for("▾ Worked for", WAIT);
+    term.wait_for("│  › √ Read    notes.txt", WAIT);
+    let (row, col) = term.find_on_screen("Read    notes.txt").unwrap();
+    term.click(row, col);
+    term.wait_for("PRIVATE_FILE_LINE", WAIT);
+    let (row, col) = term.find_on_screen("[arguments]").expect("a nested card footer");
+    term.click(row, col);
+    term.wait_for("\"path\": \"notes.txt\"", WAIT);
+    let (row, col) = term.find_on_screen("× ╮").expect("a nested card close button");
+    term.click(row, col);
+    term.wait_for("│  › √ Read    notes.txt", WAIT);
+    term.wait_gone("PRIVATE_FILE_LINE", WAIT);
+    let (row, col) = term.find_on_screen("▾ Worked for").unwrap();
+    term.click(row, col);
+    term.wait_for("› Worked for", WAIT);
+    term.wait_gone("notes.txt", WAIT);
+    term.wait_gone("PRIVATE_FILE_LINE", WAIT);
     term.wait_for("The notes say the code is 4217.", WAIT);
 
     let turns = server.turns();
@@ -832,6 +953,46 @@ fn a_tool_turn_runs_the_tool_and_hands_its_result_back_to_the_model() {
         "the file's content did not reach the model: {tool_result}"
     );
     assert_eq!(server.replies_left(), 0);
+}
+
+#[test]
+fn an_open_tool_survives_the_end_of_the_answer_and_a_second_summary_click() {
+    let server = MockServer::start(vec![
+        Reply::ToolCall {
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "first.txt", "header": "Inspect first file"}),
+        },
+        Reply::ToolCall {
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "second.txt", "header": "Inspect second file"}),
+        },
+        Reply::Held { before: "The files ".into(), after: "are different.".into() },
+    ]);
+    let home = Home::new();
+    std::fs::write(home.work().join("first.txt"), "FIRST_SECRET_LINE\n").unwrap();
+    std::fs::write(home.work().join("second.txt"), "SECOND_SECRET_LINE\n").unwrap();
+    let mut term = ready_with(&home, &server, serde_json::json!({"animations": false}));
+    term.type_text("compare the two files");
+    term.send(ENTER);
+    term.wait_for("The files", WAIT);
+    term.wait_for("Read    second.txt", WAIT);
+    let (row, col) = term.find_on_screen("Read    first.txt").unwrap();
+    term.click(row, col);
+    let during = term.wait_for("FIRST_SECRET_LINE", WAIT);
+    assert!(!during.contains("SECOND_SECRET_LINE") && !during.contains("Worked for"), "{during}");
+    server.release();
+    term.wait_for("The files are different.", WAIT);
+    let opened = term.wait_for("▾ Worked for", WAIT);
+    assert!(opened.contains("2 tools") && opened.contains("FIRST_SECRET_LINE"), "{opened}");
+    let (row, col) = term.find_on_screen("▾ Worked for").unwrap();
+    term.click(row, col);
+    term.wait_gone("FIRST_SECRET_LINE", WAIT);
+    let (row, col) = term.find_on_screen("› Worked for").unwrap();
+    term.click(row, col);
+    let reopened = term.wait_for("FIRST_SECRET_LINE", WAIT);
+    assert!(!reopened.contains("SECOND_SECRET_LINE"), "{reopened}");
+    assert_eq!(server.turns().len(), 3, "expansion must not call the provider");
+    quit(&mut term);
 }
 
 #[test]
@@ -1083,6 +1244,38 @@ const SCREENS: &[(&str, &str, &str)] = &[
 
 fn lines_of(term: &Term) -> Vec<String> {
     term.screen().lines().map(str::to_string).collect()
+}
+
+#[test]
+fn clicking_the_escape_shortcut_closes_settings_and_keeps_the_draft() {
+    let server = MockServer::start(vec![]);
+    let home = Home::new();
+    let mut term = ready_with(&home, &server, serde_json::json!({"animations": false}));
+    term.send(TAB);
+    term.wait_for("╭─ Settings", WAIT);
+    term.wait_for("[Esc]", WAIT);
+    let (row, col) = term.find_on_screen("[Esc]").expect("settings shortcut");
+    term.click(row, col + 4);
+    term.wait_gone("╭─ Settings", WAIT);
+    term.wait_for(PROMPT, WAIT);
+    term.type_text("unsubmitted draft");
+    term.send("\x0b");
+    term.wait_for("Command palette", WAIT);
+    let (row, col) = term.find_on_screen("[Esc]").expect("palette shortcut");
+    term.click(row, col);
+    term.wait_gone("Command palette", WAIT);
+    term.wait_for("unsubmitted draft", WAIT);
+    term.send("\x15");
+    term.wait_for(PROMPT, WAIT);
+    term.type_text("/agents");
+    term.send(ENTER);
+    term.wait_for("No subagents in this session.", WAIT);
+    let (row, col) = term.find_on_screen("[Esc]").expect("unboxed panel shortcut");
+    term.click(row, col + 2);
+    term.wait_gone("No subagents in this session.", WAIT);
+    term.wait_for(PROMPT, WAIT);
+    assert!(server.turns().is_empty());
+    quit(&mut term);
 }
 
 #[test]
@@ -1962,6 +2155,64 @@ fn a_server_from_a_project_is_asked_about_before_it_runs() {
     term.wait_for(PROMPT, WAIT);
     std::thread::sleep(Duration::from_millis(500));
     assert!(!stub_log(&log).contains("listed"), "the server ran without a yes: {}", stub_log(&log));
+}
+
+#[test]
+fn reviewing_a_long_mcp_command_never_approves_it() {
+    let server = MockServer::start(Vec::new());
+    let home = Home::new();
+    let log = with_mcp_stub(&home);
+    home.set_up(&server.url);
+    let path = home.work().join(".mcp.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let args = config["mcpServers"]["stub"]["args"].as_array_mut().unwrap();
+    args.push(serde_json::json!(format!("{}last_argument", "very_long_path/".repeat(76))));
+    std::fs::write(path, config.to_string()).unwrap();
+    let mut term = Term::start(&home, &["-y"], 60, 14);
+    let first = term.wait_for("3 No", WAIT);
+    assert!(first.contains("PgUp/PgDn") && first.contains("stub") && !first.contains("last_argument"), "{first}");
+    term.send("\x1b[B");
+    term.wait_for("2-12/", WAIT);
+    term.send("\x1b[A");
+    term.wait_for("1-11/", WAIT);
+    term.send("\x1b[6~");
+    term.wait_gone("1-11/", WAIT);
+    term.send("\x1b[5~");
+    term.wait_for("1-11/", WAIT);
+    term.send("\x1b[F");
+    let last = term.wait_for("last_argument", WAIT);
+    assert!(last.contains("3 No") && last.contains("PgUp/PgDn"), "{last}");
+    assert!(!log.exists(), "the program ran during review");
+    term.send("3");
+    term.wait_for(PROMPT, WAIT);
+    quit(&mut term);
+    assert!(!log.exists(), "the program ran after a refusal");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(home.config_path()).unwrap()).unwrap();
+    assert!(saved["trusted_mcp_servers"].as_array().is_none_or(Vec::is_empty));
+}
+
+/// In safe mode all three affirmative keys last one launch. The question
+/// must return on the next launch even if Enter was used last time.
+#[test]
+fn safe_mode_mcp_consent_is_always_once() {
+    let server = MockServer::start(Vec::new());
+    let home = Home::new();
+    let log = with_mcp_stub(&home);
+    home.set_up_with(&server.url, serde_json::json!({ "safe_mode": true }));
+    for (key, cols, rows) in [(ENTER, COLS, ROWS), ("1", 60, 14), ("2", COLS, ROWS)] {
+        let mut term = Term::start(&home, &["-y"], cols, rows);
+        let frame = term.wait_for("3 No", WAIT);
+        assert!(frame.contains("Safe mode") && frame.contains("1/2/Enter Once"), "{frame}");
+        assert!(!frame.contains("remember") && !frame.contains("Always"), "{frame}");
+        assert!(!log.exists(), "started before the question was answered");
+        term.send(key);
+        term.wait_for(PROMPT, WAIT);
+        wait_for_mcp(&log);
+        quit(&mut term);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(home.config_path()).unwrap()).unwrap();
+        assert!(saved["trusted_mcp_servers"].as_array().is_none_or(Vec::is_empty));
+        std::fs::remove_file(&log).unwrap();
+    }
 }
 
 /// Said yes: the server starts, and the answer is remembered, so the next
@@ -3983,6 +4234,67 @@ fn quitting_says_how_many_background_tasks_it_stops() {
     quit(&mut term);
 }
 
+#[test]
+fn the_russian_read_error_fits_beside_the_path_and_opens_the_original() {
+    let server = MockServer::start(vec![
+        Reply::ToolCall { name: "read".into(), arguments: serde_json::json!({"path": "missing.txt"}) },
+        Reply::Text("Проверка завершена.".into()),
+        Reply::Text("Готово.".into()),
+    ]);
+    let home = Home::new();
+    home.set_up_with(&server.url, serde_json::json!({ "interface_language": "ru", "animations": false }));
+    let mut term = Term::start(&home, &["-y"], 44, 22);
+    term.wait_for("Спросите FlashAgent", WAIT);
+    ask(&term, "read", "Проверка завершена.");
+    let frame = term.screen();
+    assert!(frame.contains("× Чтение missing.txt · файл не найден"), "{frame}");
+    assert_eq!(frame.matches("missing.txt").count(), 1, "{frame}");
+    let (row, column) = term.find_on_screen("файл не найден").unwrap();
+    term.click(row, column);
+    term.wait_for("error: read missing.txt: no such file", WAIT);
+    quit(&mut term);
+}
+
+#[test]
+fn a_saved_search_keeps_its_count_and_opens_both_links_in_a_narrow_russian_chat() {
+    let server = MockServer::start(Vec::new());
+    let home = Home::new();
+    home.set_up_with(&server.url, serde_json::json!({
+        "interface_language": "ru", "animations": false, "web_tools": false,
+    }));
+    let dir = home.path().join(".flashagent").join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = serde_json::json!({
+        "id": "session_1_1", "timestamp": 1, "model": MODEL, "cwd": "~/work",
+        "messages": [
+            {"role":"user", "content":"Найди документацию.", "tool_calls":[]},
+            {"role":"assistant", "content":"", "tool_calls":[
+                {"id":"lookup", "name":"web", "args_json":r#"{"action":"search","query":"документация Python"}"#}
+            ]},
+            {"role":"tool", "tool_call_id":"lookup", "tool_calls":[],
+             "content":"1. Руководство\nhttps://example.org/start\nВведение\n\n2. Справочник\nhttps://example.org/api\nФункции\n\n"},
+            {"role":"assistant", "content":"Есть две ссылки.", "tool_calls":[]}
+        ]
+    });
+    std::fs::write(dir.join("session_1_1.json"), session.to_string()).unwrap();
+    let mut term = Term::start(&home, &["-y", "--resume", "session_1_1"], 44, 25);
+    term.wait_for("› Ход работы", WAIT);
+    let (row, col) = term.find_on_screen("› Ход работы").unwrap();
+    term.click(row, col);
+    let frame = term.wait_for("2 результата", WAIT);
+    let line = frame.lines().find(|s| s.contains("2 результата")).unwrap();
+    assert!(line.contains("│  › √ Веб-поиск: «") && line.contains("…» · 2 результата"), "{frame}");
+    let (row, col) = term.find_on_screen("2 результата").unwrap();
+    term.click(row, col);
+    term.wait_for("https://example.org/start", WAIT);
+    term.wait_for("https://example.org/api", WAIT);
+    let (row, col) = term.find_on_screen("× ╮").unwrap();
+    term.click(row, col);
+    term.wait_gone("https://example.org/api", WAIT);
+    term.wait_for("2 результата", WAIT);
+    quit(&mut term);
+}
+
 /// The interface speaks the language the config names: the hint line, the
 /// tips and /help are in Russian when it says so. The model still hears
 /// English -- the system prompt is not part of this.
@@ -4108,9 +4420,18 @@ fn the_memory_screen_shows_the_new_vault_and_names_the_old_store() {
 /// speaks Russian before the next start, and the config keeps it.
 #[test]
 fn the_interface_language_can_be_turned_in_settings() {
-    let server = MockServer::start(Vec::new());
+    let server = MockServer::start(vec![
+        Reply::ToolCall {
+            name: "read".into(),
+            arguments: serde_json::json!({"path":"lang.txt","header":"Check the file"}),
+        },
+        Reply::Text("Language test complete.".into()),
+    ]);
     let home = Home::new();
+    std::fs::write(home.work().join("lang.txt"), "file content\n").unwrap();
     let term = ready(&home, &server);
+    ask(&term, "check the file", "Language test complete.");
+    term.wait_for("› Worked for", WAIT);
 
     term.send(TAB);
     term.wait_for("╭─ Settings", WAIT);
@@ -4127,6 +4448,15 @@ fn the_interface_language_can_be_turned_in_settings() {
     // The interface speaks it right away.
     let screen = term.wait_for("команды", WAIT);
     assert!(screen.contains("Ctrl+K"), "the hint line is gone:\n{screen}");
+
+    // The cached chat follows the language change without a resize.
+    let local = term.wait_for("› Заняло", WAIT);
+    assert!(local.contains("1 инструмент") && local.contains("Language test complete."), "{local}");
+    assert!(!local.contains("Worked for"), "{local}");
+    let (row, col) = term.find_on_screen("› Заняло").unwrap();
+    term.click(row, col);
+    term.wait_for("√ Прочитано", WAIT);
+    assert_eq!(server.turns().len(), 2);
 
     // And the next start keeps it.
     let config: serde_json::Value =
@@ -4548,7 +4878,11 @@ fn persistent_client_checkpoint_stays_with_its_own_task() {
     let home=Home::new();
     let term=ready(&home,&server);
     ask(&term,"/persistent track this","Verified the result.");
-    assert!(term.screen().contains("Checkpoint saved"));
+    term.wait_for("› Worked for", WAIT);
+    assert!(!term.screen().contains("Checkpoint saved"));
+    let (row, col) = term.find_on_screen("› Worked for").unwrap();
+    term.click(row, col);
+    term.wait_for("Checkpoint saved", WAIT);
     assert!(!term.screen().contains("utc_ms"));
     ask(&term,"Another question", "Independent reply.");
     let turns=server.turns();

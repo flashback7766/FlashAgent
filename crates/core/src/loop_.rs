@@ -1650,6 +1650,7 @@ fn asks_for_call(prompt: &str, name: &str) -> Option<usize> {
 fn fixable_by_another_call(tool: &str, result: &str) -> bool {
     tool != "run_shell"
         && tool != crate::orchestrator::DELEGATE_EXECUTION_TOOL
+        && crate::WebFailure::from_tool_error(tool, result).is_none()
         && !result.starts_with(crate::permissions::DENIED)
         && result != crate::permissions::DECLINED
         && !stopped_by_user(result)
@@ -3431,6 +3432,39 @@ mod tests {
         let _ = run_loop(&l, &llm, &ScriptedTools::new(vec![]), |_| {});
         // Asked at step 2 (failed), then not until step 6: every ask that goes ahead is a model call.
         assert_eq!(compactor.asked.lock().unwrap().len(), 1 + 3, "{:?}", compactor.asked.lock().unwrap());
+    }
+
+    #[test]
+    fn a_blocked_search_does_not_prompt_another_call_but_bad_arguments_do() {
+        let agent = AgentLoop::new(LoopConfig::default(), Arc::new(AtomicBool::new(false)));
+        for (tool, failure) in [
+            ("web", "error: search unavailable (DuckDuckGo: bot check, paused for 600s). Do not repeat immediately."),
+            ("web_search", "error: search unavailable (Firecrawl: HTTP 429, paused for 300s)."),
+            ("web", "error: search: check FLASHAGENT_SEARCH_PROVIDERS and the Brave key. No query sent."),
+            ("web", "error: search: time limit reached. Do not repeat immediately."),
+            ("web", "error: search: too many simultaneous queries"),
+            ("web", "error: search cancelled"),
+            ("web", "error: web is turned off in Settings (LLM & Reasoning → Web Tools)."),
+            ("web", "the tool 'web' is switched off in this session · the user turned it off, so do not call it"),
+            ("web_fetch", "error: HTTP 429: page rate limited. Do not repeat immediately."),
+            ("web", "error: HTTP 403 Forbidden: page requires a bot check. Use another source."),
+        ] {
+            let llm = RecordingLlm::new(vec![tool_turn(tool, "c1"), text_turn("Search is unavailable."), text_turn("unexpected")]);
+            let tools = ScriptedTools::new(vec![(true, failure)]);
+            let (history, done) = run_loop(&agent, &llm, &tools, |_| {});
+            assert!(matches!(done, DoneReason::Completed));
+            assert!(history.iter().any(|m| m.role == Role::Tool && m.content == failure));
+            assert_eq!(llm.requests.lock().unwrap().len(), 2, "{failure}");
+        }
+        for failure in ["error: web search needs a query", "error: search: provide a query of 1–2048 characters", "error: fetch: bad URL"] {
+            assert!(fixable_by_another_call("web", failure), "{failure}");
+        }
+        assert!(fixable_by_another_call("read", "error: search cancelled"));
+        let llm = RecordingLlm::new(vec![tool_turn("web", "c1"), text_turn("No query."), tool_turn("web", "c2"), text_turn("Done.")]);
+        let tools = ScriptedTools::new(vec![(true, "error: web search needs a query")]);
+        run_loop(&agent, &llm, &tools, |_| {});
+        assert_eq!(llm.requests.lock().unwrap()[2].last().unwrap().content, ERROR_NUDGE);
+        assert_eq!(tools.calls.lock().unwrap().len(), 2);
     }
 
     #[test]

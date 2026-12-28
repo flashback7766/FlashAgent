@@ -702,7 +702,7 @@ internal fun SettingsSheet(
                     }
                     FlashToggleRow(
                         tr(en, "Веб-инструменты", "Web tools"),
-                        tr(en, "web_search (DuckDuckGo) и web_fetch", "web_search (DuckDuckGo) and web_fetch"),
+                        tr(en, "Поиск в интернете и чтение страниц", "Web search and page reading"),
                         cfg?.webTools ?: true,
                     ) { v ->
                         vm.patchConfig { put("webTools", v) }

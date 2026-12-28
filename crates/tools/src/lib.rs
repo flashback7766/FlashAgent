@@ -119,7 +119,7 @@ fn truncate_output(mut text: String) -> String {
 pub struct BuiltinToolsConfig {
     /// For all filesystem tools and the shell.
     pub cwd: PathBuf,
-    /// Without it `web_search` uses DuckDuckGo.
+    /// When present, try Brave before the keyless search providers.
     pub brave_api_key: Option<String>,
     pub question_gate: Option<Arc<dyn QuestionGate>>,
     /// Set while `/goal` runs.
@@ -223,8 +223,7 @@ pub struct BuiltinTools {
     /// `None` means HOME, read when a memory call needs it.
     home: Option<PathBuf>,
     shells: ShellRegistry,
-    http: reqwest::Client,
-    brave_key: Option<String>,
+    search: web::Search,
     question_gate: Option<Arc<dyn QuestionGate>>,
     is_goal_mode: Arc<AtomicBool>,
     web_enabled: Arc<AtomicBool>,
@@ -262,10 +261,7 @@ pub struct BuiltinTools {
 
 impl BuiltinTools {
     pub fn new(config: BuiltinToolsConfig) -> Result<Self, ToolError> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| ToolError::Other(format!("http client: {e}")))?;
+        let search = web::Search::new(config.brave_api_key, config.chat_enabled)?;
         let mcp_manager = config
             .mcp_manager
             .unwrap_or_else(|| mcp::McpManager::new(config.cwd.clone()));
@@ -273,8 +269,7 @@ impl BuiltinTools {
             cwd: config.cwd.clone(),
             home: config.home,
             shells: ShellRegistry::with_cwd(config.cwd),
-            http,
-            brave_key: config.brave_api_key,
+            search,
             question_gate: config.question_gate,
             is_goal_mode: config.is_goal_mode.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             web_enabled: Arc::new(AtomicBool::new(config.web_enabled.unwrap_or(true))),
@@ -328,9 +323,11 @@ impl BuiltinTools {
 
     /// The tools that are off. The app changes them while the session runs.
     pub fn set_disabled_tools(&self, names: Vec<String>) {
+        let web_off = names.iter().any(|n| n == "web");
         if let Ok(mut off) = self.disabled.write() {
             *off = names;
         }
+        if web_off { self.clear_search_cache(); }
     }
 
     /// The tools that are off right now.
@@ -345,6 +342,13 @@ impl BuiltinTools {
 
     pub fn set_web_enabled(&self, enabled: bool) {
         self.web_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled { self.clear_search_cache(); }
+    }
+
+    /// Switching conversations or disabling the web tool drops query data.
+    /// The public endpoints' rate limits remain in force.
+    pub fn clear_search_cache(&self) {
+        self.search.clear();
     }
 
     /// `view_image` is only offered, and only works, when the model can see.
@@ -707,15 +711,10 @@ impl BuiltinTools {
                 match a.action.trim().to_ascii_lowercase().as_str() {
                     "search" => {
                         let query = a.query.ok_or_else(|| ToolError::Other("web search needs a query".into()))?;
-                        let count = a.count.unwrap_or(5);
-                        let key = self.brave_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
-                        match key {
-                            Some(key) => match web::search(&self.http, key, &query, count).await {
-                                Ok(found) => Ok(Answer::Text(found)),
-                                Err(_) => web::search_free(&self.http, &query, count).await.map(Answer::Text),
-                            },
-                            None => web::search_free(&self.http, &query, count).await.map(Answer::Text),
-                        }
+                        let count = a.count.unwrap_or(5).clamp(1, 20) as u32;
+                        self.search.run(&query, count, || {
+                            self.web_enabled.load(Ordering::Relaxed) && !self.tool_disabled("web")
+                        }).await.map(Answer::Text)
                     }
                     "fetch" => {
                         let url = a.url.ok_or_else(|| ToolError::Other("web fetch needs a url".into()))?;
@@ -1040,7 +1039,8 @@ impl EditToolArgs {
 struct WebArgs {
     action: String,
     query: Option<String>,
-    count: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    count: Option<i64>,
     url: Option<String>,
     method: Option<String>,
     #[serde(default)]

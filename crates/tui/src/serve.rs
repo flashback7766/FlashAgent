@@ -714,6 +714,7 @@ fn session_for(
 /// The headless session: history, tools and the loop, behind the HTTP API.
 struct ServeApp {
     state: SharedState,
+    search_cache: flashagent_tools::web::SearchCache,
     source: Arc<crate::backend::BackendSource>,
     perm: &'static flashagent_core::permissions::PermissionedTools,
     cancel: Arc<AtomicBool>,
@@ -770,6 +771,7 @@ impl ServeApp {
         });
         Self {
             state,
+            search_cache: Default::default(),
             source: base.source.clone(),
             perm: base.perm,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -854,6 +856,7 @@ impl ServeApp {
         let session_map = self.session_map.clone();
         let session_map_path = self.session_map_path.clone();
         let session_key = self.session_key.clone();
+        let search_cache = self.search_cache.clone();
         tokio::spawn(async move {
             // The TUI compacts between prompts; the serve only had the
             // mid-turn cut, which needs several steps inside ONE turn. A
@@ -917,6 +920,7 @@ impl ServeApp {
             let turn_fut = CURRENT_SESSION.scope(run_state, async move {
                 loop_.run(source.as_ref(), perm, shared, &mut on_event).await
             });
+            let turn_fut = search_cache.scope(turn_fut);
             let res = if unlimited_turn_budget {
                 flashagent_tools::scope_turn_unlimited(turn_fut).await
             } else {
@@ -972,6 +976,7 @@ impl ServeApp {
             return false;
         }
         self.session_id = crate::sessions::new_session_id();
+        self.search_cache = Default::default();
         {
             let mut st = self.state.lock().expect("serve state");
             st.begin_new_session();

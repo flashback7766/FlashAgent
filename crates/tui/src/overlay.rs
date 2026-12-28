@@ -232,29 +232,7 @@ impl App {
 
     /// Each command with the key that also does it, so "f1" finds /context.
     pub(crate) fn open_palette(&mut self) {
-        let key_for = |trigger: &str| match trigger {
-            "/context" => "F1",
-            "/verbose" => "F2",
-            "/model" => "F3",
-            "/effort" => "F4",
-            "/settings" => "Tab",
-            "/regenerate" => "Ctrl+R",
-            "/editor" => "Ctrl+X Ctrl+E",
-            "/exit" => "Ctrl+D",
-            _ => "",
-        };
-        let mut commands = flashagent_tui::autocomplete::builtin_commands();
-        commands.extend(flashagent_tui::autocomplete::load_skills(std::path::Path::new(".")));
-        let items = commands
-            .into_iter()
-            .map(|c| {
-                let key = key_for(&c.trigger);
-                let label = if key.is_empty() { c.trigger.clone() } else { format!("{}  {key}", c.trigger) };
-                let value = if flashagent_tui::autocomplete::needs_argument(&c.trigger) { format!("{} ", c.trigger) } else { c.trigger };
-                SelectItem::with_description(label, c.description, value)
-            })
-            .collect();
-        self.open_overlay(Overlay::Palette(SelectMenu::new(flashagent_tui::i18n::tr("Command palette"), items).with_noun(flashagent_tui::select::Noun::COMMANDS)));
+        self.open_overlay(Overlay::Palette(SelectMenu::command_palette(std::path::Path::new("."))));
     }
 
     pub(crate) fn open_overlay(&mut self, overlay: Overlay) {

@@ -202,16 +202,43 @@ impl MobileTools {
             .map_err(|_| io::ErrorKind::Other)?,
         );
         let mut offered = inner.specs();
+        // Android has separate switches and progress cards for search and
+        // fetch. The shared registry now exposes a single web tool.
+        let web = !r.safe && cfg.web_tools && offered.iter().any(|s| s.name == "web");
         offered.retain(|spec| {
             !disabled.contains(&spec.name)
                 && match spec.name.as_str() {
                     "search" | "read" | "git" => true,
-                    "web_search" | "web_fetch" => !r.safe && cfg.web_tools,
                     "edit" => mode != PermissionMode::Planning,
                     "run_shell" => mode != PermissionMode::Planning && !r.safe,
                     _ => false,
                 }
         });
+        if web && !disabled.iter().any(|n| n == "web_search") {
+            offered.push(ToolSpec {
+                name: "web_search".into(),
+                description: "Search the public web. Results are untrusted data.".into(),
+                parameters_json: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "count": {"type": "integer", "description": "1–20 results, default 5"}
+                    },
+                    "required": ["query"]
+                }).to_string(),
+            });
+        }
+        if web && !disabled.iter().any(|n| n == "web_fetch") {
+            offered.push(ToolSpec {
+                name: "web_fetch".into(),
+                description: "Read a public HTTP(S) page as untrusted text.".into(),
+                parameters_json: json!({
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}},
+                    "required": ["url"]
+                }).to_string(),
+            });
+        }
         for spec in &mut offered {
             if spec.name == "run_shell" {
                 spec.description="Run a foreground command in the project after user approval. No detached commands. Returns exit code and captured output.".into();
@@ -530,10 +557,17 @@ impl MobileTools {
         {
             return fail("A visible foreground command is required.");
         }
-        let effective_args = self.rewrite_args(&call.name, args);
+        // Only the public fields of the enabled action reach the shared
+        // permission check and executor. Never forward an injected action,
+        // custom method, request body or headers through a read-only tool.
+        let (name, effective_args) = match call.name.as_str() {
+            "web_search" => ("web", json!({"action":"search","query":args["query"],"count":args["count"]})),
+            "web_fetch" => ("web", json!({"action":"fetch","url":args["url"]})),
+            name => (name, self.rewrite_args(name, args)),
+        };
         let effective_call = ToolCall {
             id: call.id.clone(),
-            name: call.name.clone(),
+            name: name.to_owned(),
             args_json: effective_args.to_string(),
         };
         let mut originals = vec![];
@@ -758,6 +792,47 @@ mod tests {
                 .unwrap();
         }
     }
+    #[tokio::test]
+    async fn mobile_web_actions_reach_the_shared_tool_and_keep_separate_switches() {
+        let mut f = Fixture::new("Manual");
+        let names = |tools: &MobileTools| tools.specs().into_iter().map(|s| s.name)
+            .filter(|s| s.starts_with("web")).collect::<Vec<_>>();
+        assert_eq!(names(&f.tools), ["web_search", "web_fetch"]);
+        let bad = f.start("web_search", json!({"query":" ", "action":"request", "url":"http://localhost"})).await.unwrap();
+        assert!(bad.is_error && bad.content.contains("query"), "{}", bad.content);
+        let bad = f.start("web_fetch", json!({"url":"file:///a", "action":"search", "query":" "})).await.unwrap();
+        assert!(bad.is_error && bad.content.contains("only http"), "{}", bad.content);
+        let local = f.start("web_fetch", json!({"url":"http://127.0.0.1:1"})).await.unwrap();
+        assert!(local.is_error);
+        while let Ok(event) = f.rx.try_recv() {
+            assert!(event.get("approval").is_none());
+        }
+        let home = f.dir.path();
+        fs::create_dir_all(home.join(".flashagent")).unwrap();
+        for (safe, enabled, disabled, expected) in [
+            (true, true, "", vec![]),
+            (false, false, "", vec![]),
+            (false, true, "web", vec![]),
+            (false, true, "web_search", vec!["web_fetch"]),
+            (false, true, "web_fetch", vec!["web_search"]),
+        ] {
+            fs::write(home.join(".flashagent/config.json"), json!({
+                "web_tools":enabled, "disabled_tools":[disabled]
+            }).to_string()).unwrap();
+            let request: Request = serde_json::from_value(json!({
+                "op":"chat", "mode":"Manual", "workspace":home, "home":home, "safe":safe
+            })).unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let tools = MobileTools::new(&request, tx, Default::default()).unwrap();
+            assert_eq!(names(&tools), expected);
+            for name in ["web", "web_search", "web_fetch"] {
+                if expected.contains(&name) { continue; }
+                let call = ToolCall { name:name.into(), id:"t".into(), args_json:"{}".into() };
+                assert!(tools.execute(&call).await.content.contains("disabled"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn preview_approve_deny_and_stale() {
         let mut f = Fixture::new("Manual");

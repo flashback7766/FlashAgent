@@ -564,6 +564,7 @@ pub(crate) fn restore_session(
             flashagent_llm::Role::User => {
                 if std::mem::take(&mut in_turn) {
                     chat.on_event(&LoopEvent::Done(DoneReason::Completed));
+                    chat.finish_work(true);
                 }
                 let prompt = extract_user_prompt(&msg.content);
                 if prompt.is_empty() && !msg.images.is_empty() {
@@ -571,6 +572,7 @@ pub(crate) fn restore_session(
                 } else {
                     chat.push_user(prompt);
                 }
+                chat.begin_work(None);
                 history.push(msg);
             }
             flashagent_llm::Role::Assistant => {
@@ -634,8 +636,9 @@ pub(crate) fn restore_session(
                     chat.on_event(&LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
                     chat.on_event(&LoopEvent::ToolFinished {
                         id: call.id,
+                        is_error: result_was_an_error(&msg.content)
+                            || (call.name == "run_shell" && shell_failed(&msg.content)),
                         name: call.name,
-                        is_error: result_was_an_error(&msg.content),
                         result_len: msg.content.chars().count(),
                         result: Some(msg.content.clone()),
                     });
@@ -646,6 +649,7 @@ pub(crate) fn restore_session(
     }
     if in_turn {
         chat.on_event(&LoopEvent::Done(DoneReason::Completed));
+        chat.finish_work(!turn_in_flight);
     }
     // How long each thought took was not saved.
     chat.forget_thought_times();
@@ -655,6 +659,11 @@ pub(crate) fn restore_session(
         flashagent_core::mark_cut_short(history, flashagent_core::CutShort::Interrupted);
     }
     history.len() - before
+}
+
+/// Only the shell wrapper writes this first line. Program output may itself contain exit codes.
+fn shell_failed(content: &str) -> bool {
+    flashagent_tui::shell_exit_code(content).is_some_and(|code| code != 0)
 }
 
 /// A stored result says nothing else about how the call ended: the tools and
@@ -1220,6 +1229,14 @@ mod session_tests {
     }
 
     #[test]
+    fn only_the_shell_status_line_is_a_replayed_exit_code() {
+        assert!(shell_failed("exit code: 17\noutput:\nfailed"));
+        assert!(shell_failed("exit code: -1\noutput:\n"));
+        assert!(!shell_failed("exit code: 0\noutput:\nexit code: 4"));
+        assert!(!shell_failed("a status message\nexit code: 3"));
+    }
+
+    #[test]
     fn a_resumed_session_shows_its_tool_calls_and_thoughts_again() {
         let mut asked = ChatMessage::assistant("Reading it.");
         asked.reasoning = Some("**Reading Files**\nstore.py holds the bug".into());
@@ -1251,16 +1268,24 @@ mod session_tests {
         let mut chat = ChatView::default();
         let mut history = vec![ChatMessage::system("new prompt")];
         restore_session(saved, &mut chat, &mut history, &mut Vec::new());
-        // As the screen shows it, folded.
-        let (settled, live) = chat.render_split(100, flashagent_tui::ReasoningExpansion::default());
-        let text = settled.iter().chain(live.iter()).map(|(_, t)| flashagent_tui::strip_ansi(t)).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("Read store.py"), "the read is gone:\n{text}");
+        let screen = |chat: &ChatView| {
+            let (settled, live) = chat.render_split(100, flashagent_tui::ReasoningExpansion::none());
+            settled.iter().chain(live.iter()).map(|(_, t)| flashagent_tui::strip_ansi(t)).collect::<Vec<_>>()
+        };
+        let folded = screen(&chat);
+        let row = folded.iter().position(|r| r.contains("› Work  ·  1 tool")).expect("a summary with no invented clock");
+        assert!(folded.iter().any(|l| l.contains("Not run: store.py") && l.contains("· declined")), "{folded:?}");
+        assert!(!folded.iter().any(|l| l.contains("Reading it.") || l.contains("Reading Files")), "{folded:?}");
+        let Some(flashagent_tui::Click::Work(first)) = chat.owner_at(row) else { panic!("missing summary control") };
+        assert!(chat.toggle_work(first, flashagent_tui::ReasoningExpansion::none()));
+        let text = screen(&chat).join("\n");
+        assert!(text.contains("Read    store.py"), "the read is gone:\n{text}");
         assert!(text.lines().any(|l| l.contains("Not run: store.py") && l.contains("· declined")), "the declined edit is gone:\n{text}");
-        assert!(text.contains("Thought: Reading Files") && !text.contains("(1s)"), "{text}");
+        assert!(text.contains("Thought   Reading Files") && !text.contains("1s"), "{text}");
         // The words between calls are their own blocks, not one paragraph.
         let reading = text.find("Reading it.").unwrap();
         let declined = text.find("You declined the fix.").unwrap();
-        assert!(text[reading..declined].contains("Read store.py"), "{text}");
+        assert!(text[reading..declined].contains("Read    store.py"), "{text}");
         assert!(!text.contains('▌'), "a restored answer is not still being written");
         assert_eq!(chat.user_turn_count(), 2);
     }

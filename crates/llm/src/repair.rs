@@ -126,6 +126,7 @@ fn aliases_for(tool: &str) -> &'static [(&'static str, &'static [&'static str])]
         "web" => &[
             ("url", &["uri", "link", "href", "Url"]),
             ("query", &["q", "search", "search_query", "Query"]),
+            ("count", &["limit", "max_results", "num_results"]),
             ("body", &["data", "payload"]),
         ],
         // Kept for old calls replayed from a saved session.
@@ -454,9 +455,9 @@ fn canonical_names(tool: &str, mut value: serde_json::Value) -> serde_json::Valu
     if tool == "web" {
         if let Some(action) = obj.get("action").and_then(|a| a.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
             let mapped = match action.as_str() {
-                "http" | "api" | "curl" => Some("request"),
-                "get" | "open" | "read" | "scrape" => Some("fetch"),
-                "find" | "lookup" => Some("search"),
+                "request" | "http" | "api" | "curl" => Some("request"),
+                "fetch" | "get" | "open" | "read" | "scrape" => Some("fetch"),
+                "search" | "find" | "lookup" => Some("search"),
                 _ => None,
             };
             if let Some(canon) = mapped {

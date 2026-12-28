@@ -1,6 +1,11 @@
-//! `web_fetch` (URL as plain text) and `web_search` (Brave API or DuckDuckGo).
+//! Web search and guarded page retrieval for the built-in web tool.
 
-use serde_json::Value;
+mod results;
+mod search;
+
+pub use search::{search, search_free, SearchCache};
+pub(crate) use search::Search;
+pub use results::result_count;
 
 use crate::ToolError;
 
@@ -52,6 +57,10 @@ fn find_tag_end(s: &str) -> Option<usize> {
 /// noscript/svg, preserves newlines, headings, lists, links, and code blocks,
 /// and decodes common entities.
 pub(crate) fn html_to_text(html: &str) -> String {
+    html_to_text_at(html, None)
+}
+
+fn html_to_text_at(html: &str, base: Option<&reqwest::Url>) -> String {
     let mut out = String::with_capacity(html.len() / 2);
     let mut in_pre: usize = 0;
     let mut pending_newlines: usize = 0;
@@ -178,10 +187,16 @@ pub(crate) fn html_to_text(html: &str) -> String {
                     if !is_closing {
                         if let Some(raw_href) = attribute(html, i, "href") {
                             let href = decode_entities(raw_href.trim());
-                            let usable = href.starts_with("http://")
-                                || href.starts_with("https://")
-                                || href.starts_with('/');
-                            if usable && active_link.is_none() {
+                            let target = if href.is_empty() || href.starts_with('#') {
+                                None
+                            } else if let Some(base) = base {
+                                base.join(&href).ok()
+                                    .filter(|u| matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none())
+                                    .map(String::from)
+                            } else {
+                                (href.starts_with("http://") || href.starts_with("https://") || href.starts_with('/')).then_some(href)
+                            };
+                            if let Some(href) = target.filter(|_| active_link.is_none()) {
                                 flush_ws(&mut out, &mut pending_newlines, &mut pending_space);
                                 out.push('[');
                                 active_link = Some((href, out.len()));
@@ -342,6 +357,12 @@ const MAX_REDIRECTS: usize = 5;
 /// before it is followed. A redirect that takes the fetch down from https to
 /// http is refused too: what was approved was a secure address.
 pub async fn fetch_text(url: &str) -> Result<String, ToolError> {
+    // The budget covers resolution and every redirect, not just the last hop.
+    tokio::time::timeout(std::time::Duration::from_secs(30), fetch_page(url)).await
+        .map_err(|_| ToolError::Other("fetch: page timed out after 30s".into()))?
+}
+
+async fn fetch_page(url: &str) -> Result<String, ToolError> {
     let approved_local = approved_local(url);
     let mut current =
         reqwest::Url::parse(url).map_err(|e| ToolError::Other(format!("fetch: bad URL {url}: {e}")))?;
@@ -351,7 +372,9 @@ pub async fn fetch_text(url: &str) -> Result<String, ToolError> {
     let mut redirects = 0usize;
     loop {
         let (client, _pin) = checked_client(&current, approved_local.as_ref()).await?;
-        let resp = client.get(current.clone()).send().await.map_err(|e| ToolError::Other(format!("fetch: {e}")))?;
+        let resp = client.get(current.clone())
+            .header(reqwest::header::USER_AGENT, concat!("FlashAgent/", env!("CARGO_PKG_VERSION")))
+            .send().await.map_err(|e| ToolError::Other(format!("fetch: {}", e.without_url())))?;
         if resp.status().is_redirection() {
             let location = resp
                 .headers()
@@ -518,25 +541,27 @@ async fn checked_client(
     let literal = bare.parse::<std::net::IpAddr>().ok();
     let addrs: Vec<std::net::SocketAddr> = match literal {
         Some(ip) => vec![std::net::SocketAddr::new(ip, port)],
-        None => tokio::net::lookup_host((bare.as_str(), port))
-            .await
+        None => tokio::time::timeout(std::time::Duration::from_secs(5), tokio::net::lookup_host((bare.as_str(), port)))
+            .await.map_err(|_| ToolError::Other(format!("cannot resolve {bare}: timed out")))?
             .map_err(|e| ToolError::Other(format!("cannot resolve {bare}: {e}")))?
             .collect(),
     };
-    let Some(first) = addrs.first().copied() else {
+    if addrs.is_empty() {
         return Err(ToolError::Other(format!("{bare} has no address")));
-    };
+    }
     let same_approved_local =
         approved_local.is_some_and(|approved| approved.host == bare && approved.port == port);
-    if !same_approved_local && addrs.iter().any(|a| flashagent_core::is_local_ip(a.ip())) {
+    if let Some(local) = addrs.iter().find(|a| !same_approved_local && flashagent_core::is_local_ip(a.ip())) {
         return Err(ToolError::Other(format!(
             "{host} leads to a local address ({}); a local address is fetched only when the URL names it, so it can be approved",
-            first.ip()
+            local.ip()
         )));
     }
     let shared = shared_guarded()?;
     let pin = if literal.is_none() {
-        Some(shared.resolver.pin(&bare, vec![first]))
+        // All addresses passed the same check. Keep both IP families so
+        // a host with no working IPv6 route can still use a verified IPv4.
+        Some(shared.resolver.pin(&bare, addrs))
     } else {
         None
     };
@@ -546,6 +571,7 @@ async fn checked_client(
 fn guarded_client_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     builder
         .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
         // A system proxy resolves the URL itself and bypasses the checked IP.
         .no_proxy()
@@ -581,7 +607,7 @@ const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
 fn append_body(bytes: &mut Vec<u8>, chunk: &[u8]) -> bool {
     let keep = chunk.len().min(MAX_FETCH_BYTES.saturating_sub(bytes.len()));
     bytes.extend_from_slice(&chunk[..keep]);
-    keep < chunk.len() || bytes.len() >= MAX_FETCH_BYTES
+    keep < chunk.len()
 }
 
 async fn read_body_capped(resp: &mut reqwest::Response, label: &str) -> Result<(String, bool), ToolError> {
@@ -598,69 +624,44 @@ async fn read_body_capped(resp: &mut reqwest::Response, label: &str) -> Result<(
 
 async fn read_fetched(mut resp: reqwest::Response) -> Result<String, ToolError> {
     let status = resp.status();
+    if challenge_header(&resp) {
+        return Err(ToolError::Other(format!("HTTP {status}: page requires a bot check. Use another source.")));
+    }
+    if status == 429 {
+        return Err(ToolError::Other("HTTP 429: page rate limited. Do not repeat immediately.".into()));
+    }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .to_string();
+        .to_ascii_lowercase();
     let (body, truncated) = read_body_capped(&mut resp, "read body").await?;
-    if !status.is_success() {
-        let note = if truncated { " [body truncated]" } else { "" };
-        return Err(ToolError::Other(format!("HTTP {status}: {}{note}", truncate_body(&body, 500))));
-    }
     let is_html = content_type.contains("html")
         || (content_type.is_empty() && body.trim_start().starts_with('<'));
-    let mut text = if is_html { html_to_text(&body) } else { body };
+    let ddg = resp.url().host_str().is_some_and(|host| host == "duckduckgo.com" || host.ends_with(".duckduckgo.com"));
+    if is_html && challenge_page(&body, ddg) {
+        return Err(ToolError::Other(format!("HTTP {status}: page requires a bot check. Use another source.")));
+    }
+    if !status.is_success() {
+        let note = if truncated { " [body truncated]" } else { "" };
+        let reason = if is_html { html_to_text(&body) } else { body };
+        return Err(ToolError::Other(format!("HTTP {status}: {}{note}", truncate_body(&reason, 500))));
+    }
+    if content_type.starts_with("application/pdf") || content_type.starts_with("image/")
+        || content_type.starts_with("audio/") || content_type.starts_with("video/")
+        || body.as_bytes().contains(&0)
+    {
+        return Err(ToolError::Other("fetch: binary response. Choose a text or HTML source.".into()));
+    }
+    let mut text = if is_html { html_to_text_at(&body, Some(resp.url())) } else { body };
+    if is_html && text.trim().is_empty() && status != 204 {
+        return Err(ToolError::Other("fetch: no readable text in this page. Try a different source.".into()));
+    }
     if truncated {
         text.push_str(&format!("\n...[truncated body at {MAX_FETCH_BYTES} bytes]"));
     }
     Ok(text)
-}
-
-pub async fn search(
-    http: &reqwest::Client,
-    api_key: &str,
-    query: &str,
-    count: u32,
-) -> Result<String, ToolError> {
-    let count_str = count.to_string();
-    let mut resp = http
-        .get("https://api.search.brave.com/res/v1/web/search")
-        .header("X-Subscription-Token", api_key)
-        .query(&[("q", query), ("count", count_str.as_str())])
-        .send()
-        .await
-        .map_err(|e| ToolError::Other(format!("search: {e}")))?;
-    let status = resp.status();
-    let (body, truncated) = read_body_capped(&mut resp, "read body").await?;
-    if !status.is_success() {
-        let note = if truncated { " [body truncated]" } else { "" };
-        return Err(ToolError::Other(format!("HTTP {status}: {}{note}", truncate_body(&body, 500))));
-    }
-    if truncated {
-        return Err(ToolError::Other(format!(
-            "bad search response: response body exceeded {MAX_FETCH_BYTES} bytes"
-        )));
-    }
-    let json: Value = serde_json::from_str(&body)
-        .map_err(|e| ToolError::Other(format!("bad search response: {e}")))?;
-    let Some(results) = json.pointer("/web/results").and_then(Value::as_array) else {
-        return Ok("no results".into());
-    };
-    let mut out = String::new();
-    for (i, r) in results.iter().enumerate() {
-        let title = r.get("title").and_then(Value::as_str).unwrap_or("(no title)");
-        let url = r.get("url").and_then(Value::as_str).unwrap_or("");
-        let desc = r.get("description").and_then(Value::as_str).unwrap_or("");
-        out.push_str(&format!("{}. {title}\n{url}\n{desc}\n\n", i + 1));
-    }
-    if out.is_empty() {
-        // An empty list is an answer: without this the tool returned a blank
-        // string, which reads as a broken tool rather than as no matches.
-        return Ok("no results".into());
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,54 +676,47 @@ pub struct SearchResult {
 const LINK_CLASSES: [&str; 2] = ["result__a", "result-link"];
 const SNIPPET_CLASSES: [&str; 2] = ["result__snippet", "result-snippet"];
 
-/// Anchored on the class names, not the page structure: each result is a link,
-/// and the first snippet after it belongs to it.
+/// Match the actual class attribute. A script, a rejected ad or an
+/// unrelated link must not donate its snippet to a previous result.
 pub fn parse_duckduckgo_html(html: &str, limit: usize) -> Vec<SearchResult> {
-    // ASCII only: offsets found in it slice `html`, and a full lowercase
-    // changes the length of letters such as `İ`.
-    let lower = html.to_ascii_lowercase();
-    let mut marks: Vec<(usize, bool)> = tags_with_class(&lower, &LINK_CLASSES)
-        .into_iter()
-        .map(|at| (at, true))
-        .chain(tags_with_class(&lower, &SNIPPET_CLASSES).into_iter().map(|at| (at, false)))
-        .collect();
-    marks.sort_unstable();
-    marks.dedup();
-
-    let mut results: Vec<SearchResult> = Vec::new();
-    for (tag, is_link) in marks {
-        if is_link {
-            let Some(href) = attribute(html, tag, "href") else { continue };
-            let Some(url) = result_url(&href) else { continue };
-            let mut title = inner_text(html, tag);
-            if title.is_empty() {
-                title = "(no title)".to_string();
-            }
-            results.push(SearchResult { title, url, snippet: String::new() });
-        } else if let Some(last) = results.last_mut() {
-            if last.snippet.is_empty() {
-                last.snippet = inner_text(html, tag);
-            }
+    let mut out = Vec::<SearchResult>::new();
+    let mut cursor = 0;
+    let mut pending = None;
+    while let Some(offset) = html[cursor..].find('<') {
+        let start = cursor + offset;
+        let rest = &html[start..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else { break };
+            cursor = start + 4 + end + 3;
+            continue;
         }
-    }
-    results.truncate(limit);
-    results
-}
-
-/// The class must be a whole name in the attribute, not a prefix of a longer one.
-fn tags_with_class(lower: &str, classes: &[&str; 2]) -> Vec<usize> {
-    let mut out = Vec::new();
-    for class in classes {
-        let mut from = 0;
-        while let Some(found) = lower[from..].find(class) {
-            let at = from + found;
-            from = at + class.len();
-            let part_of_a_longer_name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-            if lower[..at].ends_with(part_of_a_longer_name) || lower[from..].starts_with(part_of_a_longer_name) {
-                continue;
-            }
-            if let Some(tag) = lower[..at].rfind('<') {
-                out.push(tag);
+        let Some(end) = find_tag_end(rest) else { break };
+        cursor = start + end + 1;
+        if starts_ci(rest, "<script") || starts_ci(rest, "<style") {
+            let close = if starts_ci(rest, "<script") { "</script>" } else { "</style>" };
+            let Some(at) = find_ci(&html[cursor..], close) else { break };
+            cursor += at + close.len();
+            continue;
+        }
+        let Some(tag) = rest[1..end].split_ascii_whitespace().next() else { continue };
+        let anchor = tag.eq_ignore_ascii_case("a");
+        if !anchor && !tag.eq_ignore_ascii_case("td") && !tag.eq_ignore_ascii_case("div") {
+            continue;
+        }
+        let Some(class) = attribute(html, start, "class") else { continue };
+        let class = class.to_ascii_lowercase();
+        if anchor && class.split_ascii_whitespace().any(|s| LINK_CLASSES.contains(&s)) {
+            if out.len() >= limit { break; }
+            pending = None;
+            let Some(href) = attribute(html, start, "href") else { continue };
+            let Some(url) = result_url(&href) else { continue };
+            let mut title = inner_text(html, start);
+            if title.is_empty() { title = "(no title)".to_string(); }
+            pending = Some(out.len());
+            out.push(SearchResult { title, url, snippet: String::new() });
+        } else if class.split_ascii_whitespace().any(|s| SNIPPET_CLASSES.contains(&s)) {
+            if let Some(index) = pending.take() {
+                out[index].snippet = inner_text(html, start);
             }
         }
     }
@@ -731,30 +725,28 @@ fn tags_with_class(lower: &str, classes: &[&str; 2]) -> Vec<usize> {
 
 fn tag_text(html: &str, tag: usize) -> Option<&str> {
     let rest = html.get(tag..)?;
-    let end = rest.find('>')?;
+    let end = find_tag_end(rest)?;
     Some(&rest[..end])
 }
 
 /// Either kind of quotes. Entities are left as written.
 fn attribute(html: &str, tag: usize, name: &str) -> Option<String> {
     let text = tag_text(html, tag)?;
-    // ASCII only, as in parse_duckduckgo_html: offsets in `lower` slice `text`.
-    let lower = text.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(found) = lower[from..].find(name) {
-        let at = from + found;
-        from = at + name.len();
-        let before_is_space = lower[..at].ends_with(char::is_whitespace);
-        let rest = lower[from..].trim_start();
-        if !before_is_space || !rest.starts_with('=') {
-            continue;
-        }
-        let value = text[from..].trim_start().strip_prefix('=')?.trim_start();
-        let quote = value.chars().next()?;
-        return match quote {
-            '"' | '\'' => value[1..].split(quote).next().map(str::to_string),
-            _ => value.split_whitespace().next().map(str::to_string),
+    // Consume entire values. A title containing a literal class= or href=
+    // must never supply the link's attributes.
+    let mut attrs = text[text.find(char::is_whitespace)?..].trim_start();
+    while !attrs.is_empty() {
+        let end = attrs.find(|c: char| c.is_whitespace() || c == '=')?;
+        let key = &attrs[..end];
+        attrs = attrs[end..].trim_start();
+        let Some(value) = attrs.strip_prefix('=') else { continue };
+        let value = value.trim_start();
+        let (field, tail) = match value.chars().next()? {
+            q @ ('"' | '\'') => value[1..].split_once(q)?,
+            _ => value.split_at(value.find(char::is_whitespace).unwrap_or(value.len())),
         };
+        if key.eq_ignore_ascii_case(name) { return Some(field.to_owned()); }
+        attrs = tail.trim_start();
     }
     None
 }
@@ -776,233 +768,63 @@ fn inner_text(html: &str, tag: usize) -> String {
 /// DuckDuckGo wraps the target in its own redirect (`/l/?uddg=...`); its ads
 /// and own pages are not results.
 fn result_url(href: &str) -> Option<String> {
-    let href = href.replace("&amp;", "&");
-    if let Some(target) = href.split("uddg=").nth(1) {
-        let encoded = target.split('&').next().unwrap_or(target);
-        let url = urlencoding_decode(encoded);
-        return url.starts_with("http").then_some(url);
-    }
-    let bare = href.trim_start_matches("https:").trim_start_matches("http:");
-    // `//host` is the absolute link itself; a single `/` is one of DuckDuckGo's pages.
-    if bare.starts_with("//duckduckgo.com") || bare.starts_with("//ad.") || (bare.starts_with('/') && !bare.starts_with("//")) {
+    let text = decode_entities(href.trim());
+    let url = if text.starts_with('/') {
+        reqwest::Url::parse("https://duckduckgo.com").ok()?.join(&text).ok()?
+    } else {
+        reqwest::Url::parse(&text).ok()?
+    };
+    let host = url.host_str()?;
+    let target = if host == "duckduckgo.com" || host.ends_with(".duckduckgo.com") {
+        if url.path() != "/l/" && url.path() != "/l" { return None; }
+        let (_, raw) = url.query_pairs().find(|(name, _)| name == "uddg")?;
+        reqwest::Url::parse(&raw).ok()?
+    } else {
+        url
+    };
+    let host = target.host_str()?;
+    if !matches!(target.scheme(), "http" | "https") || host.starts_with("ad.")
+        || host == "duckduckgo.com" || host.ends_with(".duckduckgo.com")
+    {
         return None;
     }
-    href.starts_with("http").then_some(href)
-}
-
-fn urlencoding_decode(input: &str) -> String {
-    let mut out = Vec::new();
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-/// Tried in order; the lite page is the fallback when the first returns
-/// something that is not a results page.
-const FREE_ENDPOINTS: [&str; 2] =
-    ["https://html.duckduckgo.com/html/", "https://lite.duckduckgo.com/lite/"];
-
-/// The gap between two free searches. The wall is not about speed — a single
-/// query after minutes of silence is challenged too — but a request every
-/// second is what the free endpoint asks people not to do.
-const FREE_SEARCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_200);
-static FREE_SEARCH_GATE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-/// How long a request has to wait so that two free searches never leave at
-/// once. The caller keeps the slot it reserved, so parallel searches queue up
-/// instead of all waiting out the same interval.
-pub(crate) fn search_wait(last: Option<std::time::Instant>, now: std::time::Instant) -> std::time::Duration {
-    last.map(|at| (at + FREE_SEARCH_INTERVAL).saturating_duration_since(now))
-        .unwrap_or_default()
-}
-
-async fn wait_for_the_search_window() {
-    let wait = {
-        let mut gate = FREE_SEARCH_GATE.lock().unwrap_or_else(|p| p.into_inner());
-        let now = std::time::Instant::now();
-        let wait = search_wait(*gate, now);
-        *gate = Some(now + wait);
-        wait
-    };
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
-    }
-}
-
-/// No API key. A query that matches nothing says so. A page that is not a
-/// results page (rate limit, bot check, redesign) is an error, not an empty
-/// answer: the model can act on the first, not the second.
-///
-/// The wait between requests is what makes the retry real, and a challenge is
-/// retried once after it.
-pub async fn search_free(http: &reqwest::Client, query: &str, count: u32) -> Result<String, ToolError> {
-    let mut trouble = String::new();
-    // The token first: without it the html endpoint answers every request with
-    // the bot wall, which is what made search fail however slowly it was asked.
-    wait_for_the_search_window().await;
-    let vqd = vqd_token(http, query).await;
-    for endpoint in FREE_ENDPOINTS {
-        // Two passes on the same endpoint: the second one is the retry the
-        // challenge page asks for, now that the wait above has happened.
-        for _attempt in 0..2 {
-            wait_for_the_search_window().await;
-            let body = match fetch_results_page(http, endpoint, query, vqd.as_deref()).await {
-                Ok(body) => body,
-                Err(e) => {
-                    // A network error is not a rate limit: the other endpoint
-                    // may answer, so do not spend the retry on this one.
-                    trouble = e.to_string();
-                    break;
-                }
-            };
-            let results = parse_duckduckgo_html(&body, count as usize);
-            if !results.is_empty() {
-                let mut out = String::new();
-                for (i, r) in results.iter().enumerate() {
-                    out.push_str(&format!("{}. {}\n{}\n{}\n\n", i + 1, r.title, r.url, r.snippet));
-                }
-                return Ok(out);
-            }
-            if says_there_is_nothing(&body) {
-                return Ok("no results".into());
-            }
-            trouble = describe_unusable_page(&body);
-            // The common case is a bot check, and it clears after a pause: one
-            // more try on this endpoint is what the message always claimed.
-        }
-    }
-    Err(ToolError::Other(format!(
-        "search: DuckDuckGo did not return results ({trouble}). The free endpoint puts a bot wall \
-         in front of some networks; set BRAVE_API_KEY in the environment to search with a key instead."
-    )))
-}
-
-async fn fetch_results_page(http: &reqwest::Client, endpoint: &str, query: &str, vqd: Option<&str>) -> Result<String, ToolError> {
-    let request = match vqd {
-        // The html endpoint answers a bare GET with a 202 and a bot wall; the
-        // same query as a POST with the token from the search page is served.
-        Some(token) => http.post(endpoint).form(&[("q", query), ("vqd", token)]),
-        None => http.get(endpoint).query(&[("q", query)]),
-    };
-    let mut resp = request
-        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
-        .header("Accept", "text/html,application/xhtml+xml")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .send()
-        .await
-        .map_err(|e| ToolError::Other(format!("search: {e}")))?;
-    let status = resp.status();
-    let (body, _) = read_body_capped(&mut resp, "read search body").await?;
-    if !status.is_success() {
-        return Err(ToolError::Other(format!("HTTP {status}: {}", truncate_body(&body, 500))));
-    }
-    Ok(body)
-}
-
-/// The token DuckDuckGo puts in its search page for the next request. Without
-/// it the html endpoint only ever answers the bot wall, which is why a search
-/// failed no matter how slowly it was asked.
-pub(crate) fn find_vqd(html: &str) -> Option<String> {
-    for marker in ["vqd=\"", "vqd=", "vqd':"] {
-        if let Some(at) = html.find(marker) {
-            let rest = &html[at + marker.len()..];
-            let token: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            if token.len() >= 5 {
-                return Some(token);
-            }
-        }
-    }
-    None
-}
-
-async fn vqd_token(http: &reqwest::Client, query: &str) -> Option<String> {
-    let mut resp = http
-        .get("https://duckduckgo.com/")
-        .query(&[("q", query), ("ia", "web")])
-        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let (body, _) = read_body_capped(&mut resp, "read vqd").await.ok()?;
-    find_vqd(&body)
+    Some(target.into())
 }
 
 fn says_there_is_nothing(body: &str) -> bool {
-    let text = html_to_text(body).to_lowercase();
-    text.contains("no results") || text.contains("not match any documents")
+    html_to_text(body).to_ascii_lowercase().lines().any(|line| {
+        let text = line.trim().trim_start_matches('#').trim_start();
+        matches!(text, "no results" | "no results.") || text.starts_with("no results found for ")
+            || text.contains("did not match any documents")
+    })
 }
 
-/// Usually a bot check; otherwise markup the parser does not expect.
-fn describe_unusable_page(body: &str) -> String {
-    let text = html_to_text(body).to_lowercase();
-    // The wordings DuckDuckGo's own pages use, checked against the pages it
-    // sends: a challenge page is the common case, and calling it "a page with
-    // no results" hides the one fact the person can act on (try again, or set
-    // BRAVE_API_KEY).
-    let bot_check = [
-        "anomaly",
-        "unusual traffic",
-        "are you a robot",
-        "bots use duckduckgo too",
-        "complete the following challenge",
-        "confirm this search was made by a human",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle));
-    if bot_check {
-        "it asked for a bot check instead".to_string()
-    } else {
-        format!("the page it sent holds no results ({} characters)", body.len())
+fn challenge_header(response: &reqwest::Response) -> bool {
+    response.headers().get("cf-mitigated").is_some_and(|v| v == "challenge")
+}
+
+/// Match an interstitial, not an ordinary article about CAPTCHAs.
+fn challenge_page(body: &str, duckduckgo: bool) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("anomaly-modal") || lower.contains("anomaly.js?")
+        || lower.contains("id=\"challenge-form\"") || lower.contains("id='challenge-form'")
+        || lower.contains("<title>just a moment") && lower.contains("challenge-platform")
+        || lower.contains("<title>attention required! | cloudflare")
+        || lower.contains("<title>verify you are human")
+    {
+        return true;
     }
+    if !duckduckgo { return false; }
+    if lower.contains("result__a") || lower.contains("result-link") { return false; }
+    let text = html_to_text(&lower);
+    ["bots use duckduckgo too", "complete the following challenge", "confirm this search was made by a human",
+     "this error was reported as an anomaly", "unusual traffic", "are you a robot"]
+        .iter().any(|s| text.contains(s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_search_token_is_read_in_the_shapes_duckduckgo_writes_it() {
-        // Seen from a real page: a quote around the token. The bare form and
-        // the script-object form are the same value in other builds.
-        assert_eq!(find_vqd(r#"<input vqd="4-1431730018501639665165126700113421" name="vqd">"#).as_deref(), Some("4-1431730018501639665165126700113421"));
-        assert_eq!(find_vqd("href=\"/html/?q=x&vqd=4-55555&ia=web\"").as_deref(), Some("4-55555"));
-        assert_eq!(find_vqd("no token here"), None);
-        assert_eq!(find_vqd("vqd="), None, "an empty token is not a token");
-    }
-
-    #[test]
-    fn two_searches_leave_at_least_one_gap_apart() {
-        // The bug this pins: ten searches in a row left as one burst, so
-        // DuckDuckGo challenged everything after the first.
-        let now = std::time::Instant::now();
-        assert!(search_wait(None, now).is_zero(), "the first search waits for nothing");
-        let just_now = now - std::time::Duration::from_millis(200);
-        assert_eq!(search_wait(Some(just_now), now), std::time::Duration::from_millis(1_000));
-        let long_ago = now - std::time::Duration::from_secs(5);
-        assert!(search_wait(Some(long_ago), now).is_zero(), "an idle search need not wait");
-    }
 
     #[tokio::test]
     async fn the_guarded_client_bypasses_an_implicit_proxy_and_uses_the_pinned_ip() {
@@ -1035,6 +857,9 @@ mod tests {
         assert!(append_body(&mut bytes, b"0123456789"));
         assert_eq!(bytes.len(), MAX_FETCH_BYTES);
         assert!(bytes.ends_with(b"012"));
+        bytes.truncate(MAX_FETCH_BYTES - 3);
+        assert!(!append_body(&mut bytes, b"012"));
+        assert!(append_body(&mut bytes, b"3"));
     }
 
     #[tokio::test]
@@ -1271,17 +1096,33 @@ mod tests {
     #[test]
     fn a_page_without_results_is_told_apart_from_one_that_found_nothing() {
         assert!(says_there_is_nothing("<div>No results.</div>"));
+        assert!(says_there_is_nothing("<h1>No results found for <strong>text</strong></h1>"));
         assert!(!says_there_is_nothing("<div>Our servers are busy</div>"));
-        assert!(describe_unusable_page("<p>If this error persists, please let us know: this error was reported as an anomaly.</p>")
-            .contains("bot check"));
-        // The page DuckDuckGo sent on 2026-10-24, word for word in its parts
-        // that matter: a challenge is a challenge, not a page with no results.
-        assert!(describe_unusable_page(
-            "<p>Unfortunately, bots use DuckDuckGo too. Please complete the following challenge \
-             to confirm this search was made by a human. Select all squares containing a duck:</p>"
-        )
-        .contains("bot check"));
-        assert!(describe_unusable_page("<p>Something new</p>").contains("no results"));
+        assert!(challenge_page("<p>This error was reported as an anomaly.</p>", true));
+        assert!(challenge_page("<p>Unfortunately, bots use DuckDuckGo too. Please complete the following challenge.</p>", true));
+        assert!(!challenge_page("<p>Something new</p>", true));
+    }
+
+    #[test]
+    fn only_real_anchors_and_their_own_snippets_survive() {
+        let page = r#"
+        <!-- <a class="result__a" href="https://comment.test/">Fake</a> -->
+        <script>var html = '<a class="result__a" href="https://script.test/">Fake</a>'</script>
+        <i class="result__a" href="https://wrong.test/">Wrong tag</i>
+        <a title="fake class='result__a'" href="https://other.test/">Other</a>
+        <A
+          rel=nofollow title="fake href='https://wrong.test/'" CLASS = 'main result__a' href="https://ok.test/">Real</A>
+        <a class="result__a" href="/y.js?ad_provider=bing">Sponsored</a>
+        <div class="result__snippet">This belongs to the ad</div>
+        <a class=result-link href=https://two.test/>About bot checks</a>
+        <td
+            class='result-snippet'>Are you a robot? Learn how CAPTCHAs work.</td>"#;
+        let found = parse_duckduckgo_html(page, 5);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].url, "https://ok.test/");
+        assert_eq!(found[0].snippet, "");
+        assert!(found[1].snippet.contains("CAPTCHAs"));
+        assert!(!challenge_page(page, true));
     }
 
     #[test]
@@ -1324,8 +1165,10 @@ mod tests {
     }
 
     #[test]
-    fn urlencoding_decode_decodes_plus_as_space() {
-        assert_eq!(urlencoding_decode("hello+world%21"), "hello world!");
+    fn duckduckgo_redirects_decode_escapes_only_on_its_own_host() {
+        assert_eq!(result_url("/l/?uddg=https%3A%2F%2Fexample.com%2Fa+b%3Fc%3D%252B").unwrap(), "https://example.com/a%20b?c=%2B");
+        let direct = "https://example.com/?uddg=https://other.example/";
+        assert_eq!(result_url(direct).as_deref(), Some(direct));
     }
 
     #[test]

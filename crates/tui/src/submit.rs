@@ -397,7 +397,10 @@ impl App {
                 self.open_overlay(Overlay::Memory(modal));
             }
             "context" => self.open_context_modal(cx),
-            "clear" => self.clear_chat(),
+            "clear" => {
+                cx.tools_arc.clear_search_cache();
+                self.clear_chat();
+            }
             "regenerate" | "retry" => {
                 if !self.regenerate(cx) {
                     self.notice(tr("No previous turn to regenerate"));

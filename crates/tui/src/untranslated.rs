@@ -32,7 +32,11 @@
 //! written down and not merely forgotten.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+#[path = "../tests/support/ui_source.rs"]
+mod ui_source;
+use ui_source::{bracket_len, char_end, sources, string_end, without_tests};
 
 /// The phrases that are English on purpose.
 ///
@@ -177,22 +181,6 @@ const ENGLISH_ON_PURPOSE: &[(&str, &str)] = &[
     ),
 ];
 
-/// The sources of the interface, and the table of translations.
-fn sources() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "rs"))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    files.sort();
-    files
-}
-
 /// The table of translations: the English column of every pair.
 ///
 /// The table is read with the same walk as the sources, so a phrase that is
@@ -265,22 +253,10 @@ fn literals(text: &str) -> Vec<Literal> {
                 i = char_end(text, i);
             }
             b'"' => {
-                // A raw string is skipped whole: it holds code, not words.
-                if i > 0 && bytes[i - 1] == b'r' {
-                    let mut j = i + 1;
-                    let mut hashes = 0;
-                    while j < bytes.len() && bytes[j] == b'#' {
-                        hashes += 1;
-                        j += 1;
-                    }
-                    if j < bytes.len() && bytes[j] == b'"' {
-                        let closing: String =
-                            std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
-                        if let Some(end) = text[j + 1..].find(&closing) {
-                            i = j + 1 + end + closing.len();
-                            continue;
-                        }
-                    }
+                if let Some((prefix, raw, end)) = ui_source::raw_literal(text, i) {
+                    out.push(Literal { text: raw.to_string(), asked: asks_for_a_translation(text, prefix) });
+                    i = end;
+                    continue;
                 }
                 let start = i + 1;
                 let mut phrase = String::new();
@@ -297,11 +273,10 @@ fn literals(text: &str) -> Vec<Literal> {
                                     j += 1;
                                 }
                             } else {
-                                if let Some(next) = text[j + 1..].chars().next() {
-                                    phrase.push('\\');
-                                    phrase.push(next);
-                                }
-                                j += 2;
+                                let Some(next) = text[j + 1..].chars().next() else { break };
+                                phrase.push('\\');
+                                phrase.push(next);
+                                j += 1 + next.len_utf8();
                             }
                         }
                         b'"' => {
@@ -327,6 +302,21 @@ fn literals(text: &str) -> Vec<Literal> {
         }
     }
     out
+}
+
+#[test]
+fn windows_paths_and_raw_quotes_preserve_unicode_and_the_next_translation() {
+    let input = r###"let p = r"C:\long path\資料.rs";
+        let b = br#"a "quoted" } snippet"#;
+        tr(r##"Review "changed" files"##);
+        tr("Next phrase");"###;
+    let found = literals(input);
+    assert_eq!(found.len(), 4);
+    assert_eq!(found[0].text, r"C:\long path\資料.rs");
+    assert_eq!(found[1].text, r#"a "quoted" } snippet"#);
+    assert_eq!(found[2].text, r#"Review "changed" files"#);
+    assert_eq!(found[3].text, "Next phrase");
+    assert!(!found[0].asked && !found[1].asked && found[2].asked && found[3].asked);
 }
 
 /// Whether the literal stands where a translation was asked for.
@@ -355,127 +345,6 @@ fn call_name(text: &str, quote_at: usize) -> Option<String> {
         .rev()
         .collect();
     Some(name)
-}
-
-/// The source without its test modules: a phrase in a test never reaches the
-/// screen.
-///
-/// The whole module is taken out, not everything after the first
-/// `#[cfg(test)]`: a file may hold a test module in the middle and the
-/// interface after it, and that part used to go unread.
-fn without_tests(text: &str) -> String {
-    const MARK: &str = "#[cfg(test)]";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(MARK) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + MARK.len()..];
-        let Some(open) = after.find('{') else { break };
-        let Some(len) = block_len(&after[open..]) else { break };
-        rest = &after[open + len..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The end of the character literal or of the lifetime that starts at the
-/// quote.
-///
-/// A lifetime (`'a`, `'static`) is not a character: treating it as one
-/// swallows everything up to the next quote, and the phrases in between go
-/// unread.
-fn char_end(text: &str, quote_at: usize) -> usize {
-    let bytes = text.as_bytes();
-    if let Some(next) = bytes.get(quote_at + 1) {
-        if next.is_ascii_alphabetic() || *next == b'_' {
-            let mut j = quote_at + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            if bytes.get(j) != Some(&b'\'') {
-                return quote_at + 1;
-            }
-        }
-    }
-    let mut j = quote_at + 1;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'\\' => j += 2,
-            b'\'' => return j + 1,
-            _ => j += 1,
-        }
-    }
-    bytes.len()
-}
-
-/// The length of the block that opens at the start of the text.
-///
-/// The braces are counted; the ones inside a string, a character or a comment
-/// are not. The answer is where the block ends, so the code after it can be
-/// read again.
-fn block_len(text: &str) -> Option<usize> {
-    bracket_len(text, 0, b'{', b'}')
-}
-
-/// The length of the bracketed run that opens at `open`: the place where the
-/// bracket that closes it stands.
-///
-/// The same counting as the block above, with the brackets of the call: the
-/// ones inside a string, a character or a comment are not counted, so a
-/// bracket in a phrase does not end the call early.
-fn bracket_len(text: &str, open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut i = open;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            b'\'' => {
-                i = char_end(text, i);
-            }
-            b'"' => {
-                i = string_end(text, i);
-            }
-            _ if bytes[i] == open_ch => {
-                depth += 1;
-                i += 1;
-            }
-            _ if bytes[i] == close_ch => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// The end of the string literal that starts at the opening quote.
-fn string_end(text: &str, quote_at: usize) -> usize {
-    let bytes = text.as_bytes();
-    let mut j = quote_at + 1;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'\\' => j += 2,
-            b'"' => return j + 1,
-            _ => j += 1,
-        }
-    }
-    bytes.len()
 }
 
 /// The source text of a literal, with the escapes read as what they mean, so

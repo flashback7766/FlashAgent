@@ -83,6 +83,22 @@ pub fn version() -> String {
     String::from_utf8_lossy(&out.stdout).trim().trim_start_matches("FlashAgent ").to_string()
 }
 
+pub fn command(home: &Home, args: &[&str]) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_flashagent"));
+    cmd.args(args);
+    cmd.cwd(home.work());
+    cmd.env("HOME", home.path());
+    cmd.env("USERPROFILE", home.path());
+    cmd.env("FLASHAGENT_CONFIG_PATH", home.config_path());
+    cmd.env("TERM", "xterm-256color");
+    // A parent shell may suppress crossterm colours. These PTYs model
+    // a colour-capable terminal, including assertions about RGB cells.
+    cmd.env_remove("NO_COLOR");
+    cmd.env_remove("FLASHAGENT_API_KEY");
+    cmd.env_remove("FLASHAGENT_TRUST_DIR");
+    cmd
+}
+
 pub struct Term {
     parser: Arc<Mutex<vt100::Parser>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -100,18 +116,7 @@ impl Term {
         let pty = native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .expect("open a pseudo-terminal");
-        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_flashagent"));
-        cmd.args(args);
-        cmd.cwd(home.work());
-        cmd.env("HOME", home.path());
-        cmd.env("USERPROFILE", home.path());
-        cmd.env("FLASHAGENT_CONFIG_PATH", home.config_path());
-        cmd.env("TERM", "xterm-256color");
-        // A parent shell may suppress crossterm colours. These PTYs model
-        // a colour-capable terminal, including assertions about RGB cells.
-        cmd.env_remove("NO_COLOR");
-        cmd.env_remove("FLASHAGENT_API_KEY");
-        cmd.env_remove("FLASHAGENT_TRUST_DIR");
+        let mut cmd = command(home, args);
         for (key, value) in env {
             cmd.env(key, value);
         }

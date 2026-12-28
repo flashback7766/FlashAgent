@@ -24,6 +24,7 @@ pub mod subagents;
 pub mod task_notices;
 pub mod toolcheck;
 pub mod usage_history;
+mod web_failure;
 
 pub use budget::Budget;
 pub use config::{
@@ -64,6 +65,7 @@ pub use permissions::{
 pub use personality::{BaseStyle, Level as TraitLevel, Personality, Trait as PersonalityTrait};
 pub use prompt::{build_system_prompt, OrchestratorPromptRole, PromptDetail, SystemPromptConfig};
 pub use task_notices::{is_task_notice, NoticeInbox, TASK_NOTICE_NOTE, TASK_NOTICE_OPENING};
+pub use web_failure::WebFailure;
 pub use snapshots::{FilePreview, RewindReport, Rewindable, SnapshotStore};
 pub use subagents::{
     AgentRole, ChildUsage, Mailbox, MessageTool, ResolvedSubagentLlm,

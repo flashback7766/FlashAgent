@@ -394,7 +394,7 @@ impl SettingsView {
             (crate::i18n::tr("Context Auto Warm-up"), if self.config.auto_warm_prompt_cache {
                 crate::i18n::tr("Enabled (the prefix is cached before the first message)").into()
             } else { crate::i18n::tr("Disabled").into() }),
-            (crate::i18n::tr("Web tools"), if self.config.web_tools { crate::i18n::tr("Enabled (web_fetch, web_search)").into() } else { crate::i18n::tr("Disabled").into() }),
+            (crate::i18n::tr("Web tools"), if self.config.web_tools { crate::i18n::tr("Enabled (search and fetch)").into() } else { crate::i18n::tr("Disabled").into() }),
             // Not "on connection failure" any more: the retries also wait out the statuses
 // a gateway returns while it is busy, and zero means zero. A label that named
 // one of the two reasons was wrong about the other, and the setting it

@@ -587,6 +587,41 @@ pub(crate) fn trace(phase: &str) {
     }
 }
 
+/// Watch from the first interactive screen. The tool registry arrives later,
+/// after the folder and MCP questions, before a shell command can start.
+#[cfg(unix)]
+fn watch_terminal() -> tokio::sync::oneshot::Sender<Arc<BuiltinTools>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (send, mut registry) = tokio::sync::oneshot::channel::<Arc<BuiltinTools>>();
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    tokio::spawn(async move {
+        let (Ok(mut hup), Ok(mut term)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) else { return };
+        let code = tokio::select! {
+            _ = hup.recv() => 129,
+            _ = term.recv() => 143,
+            // A detached PTY may deliver no SIGHUP. On Linux crossterm
+            // can spin in the input reader, so check on another task.
+            _ = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if !std::io::stdin().is_terminal() { break; }
+                }
+            }, if tty => 129,
+        };
+        if let Ok(tools) = registry.try_recv() {
+            // Background commands run in their own process groups and
+            // could otherwise survive the client, holding their ports.
+            tools.shells().stop_all();
+            restore_enhanced_keys();
+        }
+        // A SIGTERM may leave the terminal in raw mode on the alternate screen.
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = crossterm::terminal::disable_raw_mode();
+        std::process::exit(code);
+    });
+    send
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<()> {
     flashagent_svc::updater::remove_stale_backups_beside_exe();
@@ -659,6 +694,8 @@ async fn main() -> Result<()> {
     flashagent_tui::i18n::set(flashagent_tui::i18n::Lang::from_code(&config.interface_language));
     let Some((force_setup, skip_trust, session_start, cli_prompt)) = cli_start(&mut config).await? else { return Ok(()) };
     trace("main: command line read");
+    #[cfg(unix)]
+    let terminal = watch_terminal();
 
     let probe_tools = if cli_prompt.is_some() {
         false
@@ -741,7 +778,7 @@ async fn main() -> Result<()> {
     }
     let tools_arc: Arc<BuiltinTools> = Arc::new(BuiltinTools::new(BuiltinToolsConfig {
         cwd: cwd.clone(),
-        // DuckDuckGo unless the environment names a Brave key.
+        // A configured Brave key takes priority over keyless search.
         brave_api_key: std::env::var("BRAVE_API_KEY").ok().filter(|k| !k.trim().is_empty()),
         question_gate: Some(question_gate.clone()),
         is_goal_mode: None,
@@ -760,27 +797,8 @@ async fn main() -> Result<()> {
         github: None,
     })?);
     trace("main: tools built");
-    // A closed terminal window (SIGHUP) or a kill (SIGTERM) skips the normal
-    // exit; the background tasks run in their own process groups and would
-    // outlive FlashAgent, holding their ports.
     #[cfg(unix)]
-    {
-        let tools = tools_arc.clone();
-        tokio::spawn(async move {
-            use tokio::signal::unix::{signal, SignalKind};
-            let (Ok(mut hup), Ok(mut term)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) else { return };
-            let code = tokio::select! {
-                _ = hup.recv() => 129,
-                _ = term.recv() => 143,
-            };
-            tools.shells().stop_all();
-            // After SIGTERM the terminal is still there, in raw mode on the alternate screen.
-            restore_enhanced_keys();
-            let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen);
-            let _ = crossterm::terminal::disable_raw_mode();
-            std::process::exit(code);
-        });
-    }
+    let _ = terminal.send(tools_arc.clone());
     // The built-in toolset plus `spawn_agent`. The two channels are made here,
     // before the toolset that needs them, and the app's event loop reads them:
     // a running child's steps go to the screen, and a finished child's answer
@@ -2511,6 +2529,7 @@ async fn event_loop(
             let memory_block = app.memory_block.clone();
             if app.switch_session(session_id, &id, &memory_block, w.perm, &running) {
                 w.tools_arc.clear_plan();
+                w.tools_arc.clear_search_cache();
                 app.tell_of_lost_tasks(&w.tools_arc.shells().tasks());
                 // Release the previous session's lock before acquiring the new one
                 // so two windows cannot silently overwrite the same session file.
@@ -2655,7 +2674,7 @@ async fn approve_project_mcp_servers(
         return allowed;
     }
 
-    let asked = flashagent_tui::startup::run_mcp_trust_screen(to_ask).await.unwrap_or_default();
+    let asked = flashagent_tui::startup::run_mcp_trust_screen_with_mode(to_ask, config.safe_mode).await.unwrap_or_default();
     // Remembered only in the ordinary mode: the safe mode asks every time.
     if !config.safe_mode {
         for (name, cfg) in mcp.project_servers() {

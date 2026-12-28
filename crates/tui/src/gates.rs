@@ -34,6 +34,23 @@ impl TuiGate {
         waiting.first().filter(|w| w.decision.is_none()).map(|w| w.request.clone())
     }
 
+    /// An approval can belong to an earlier call in a parallel batch, or
+    /// to a child with its own transcript. Match the original request bytes
+    /// without copying a possibly large diff on every frame.
+    pub fn mark_pending_call(&self, chat: &mut ChatView) {
+        let line = {
+            let waiting = self.waiting.lock();
+            waiting.first().filter(|w| w.decision.is_none()).and_then(|w| {
+                let from = chat.work.first_running().or(chat.open_tool)?;
+                let offset = chat.lines.get(from..)?.iter().position(|line| line.tool_calls.iter().any(|c| {
+                    c.is_running && c.name == w.request.tool && c.args_json == w.request.args_json
+                }))?;
+                Some(from + offset)
+            })
+        };
+        chat.set_waiting_line(line);
+    }
+
     /// Stable identity of the head currently awaiting input.
     pub fn pending_id(&self) -> Option<u64> {
         self.waiting.lock().first().filter(|w| w.decision.is_none()).map(|w| w.id)
@@ -268,6 +285,27 @@ mod tests {
 
     fn request(tool: &str) -> ApprovalRequest {
         ApprovalRequest { tool: tool.into(), args_json: "{}".into(), category: Category::Read, diff: None }
+    }
+
+    #[test]
+    fn a_permission_belongs_to_its_own_call_even_if_a_newer_one_started() {
+        let gate = TuiGate::new();
+        let mut chat = ChatView::default();
+        chat.push_user("compare");
+        chat.begin_work(Some(std::time::Instant::now()));
+        chat.tool_started_id("a", "run_shell", "{}", None);
+        chat.tool_started_id("b", "run_shell", r#"{"command":"ls"}"#, None);
+        gate.waiting.lock().push(WaitingApproval { id: 1, request: request("run_shell"), decision: None });
+        gate.mark_pending_call(&mut chat);
+        assert_eq!(chat.awaiting_user, Some(1));
+        chat.tool_finished_id("b", false, Some("exit code: 0"));
+        assert_eq!(chat.settled_boundary(), 1);
+        gate.respond(Decision::Allow);
+        gate.mark_pending_call(&mut chat);
+        assert_eq!(chat.awaiting_user, None);
+        chat.tool_finished_id("a", false, Some("exit code: 0"));
+        assert_eq!(chat.lines[1].tool_calls[0].elapsed_ms, None);
+        assert!(chat.lines[2].tool_calls[0].elapsed_ms.is_some());
     }
 
     /// Two subagents share one gate. The second must not overwrite the card the

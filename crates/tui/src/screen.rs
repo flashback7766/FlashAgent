@@ -37,6 +37,34 @@ const SYNC_END: &str = "\x1b[?2026l";
 const HIDE_CURSOR: &str = "\x1b[?25l";
 const SHOW_CURSOR: &str = "\x1b[?25h";
 
+/// Space padding and colour escapes can be most of a mostly empty row.
+fn occupied(row: &str) -> isize {
+    crate::text::ansi_pieces(row).into_iter()
+        .filter(|(escape, _)| !escape)
+        .flat_map(|(_, text)| text.split_whitespace())
+        .map(UnicodeWidthStr::width)
+        .sum::<usize>() as isize
+}
+
+/// On a terminal without synchronized updates, closing a panel used to
+/// erase the panel before restoring the prompt below it. Start just after
+/// the lowest cumulative change in occupied cells. With this rotation,
+/// every row boundary has at least as much text as the sparser endpoint.
+fn order_repaint(changed: &mut [usize], old: &[String], new: &[String]) {
+    if changed.len() < 2 { return; }
+    let (mut delta, mut lowest, mut start) = (0, 0, 0);
+    for (at, &i) in changed.iter().enumerate() {
+        delta += occupied(&new[i]) - occupied(&old[i]);
+        if delta < lowest {
+            lowest = delta;
+            start = at + 1;
+        }
+    }
+    if lowest < delta.min(0) {
+        changed.rotate_left(start);
+    }
+}
+
 /// What the terminal shows, as far as this process knows.
 #[derive(Default)]
 pub struct Screen {
@@ -144,11 +172,13 @@ impl Screen {
             .collect();
         let cursor = cursor.filter(|(r, c)| (*r as usize) < h && (*c as usize) < w);
 
+        let mut changed: Vec<usize> = (0..h).filter(|&i| !self.valid || self.rows[i] != fitted[i]).collect();
+        if self.valid {
+            order_repaint(&mut changed, &self.rows, &fitted);
+        }
         let mut out = String::new();
-        for (i, row) in fitted.iter().enumerate() {
-            if self.valid && self.rows.get(i) == Some(row) {
-                continue;
-            }
+        for i in changed {
+            let row = &fitted[i];
             out.push_str(&format!("\x1b[{};1H\x1b[0m{row}\x1b[0m", i + 1));
             // A row that fills the width leaves the cursor past its last cell, where
             // an erase would take that cell too. A new line ends it instead: Windows'
@@ -309,6 +339,32 @@ mod tests {
         let second = s.compose(&rows(&["one", "TWO"]), None, 20, 5).unwrap();
         for frame in [&first, &second] {
             assert!(!frame.contains("\x1b[2J") && !frame.contains("\x1b[J"), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn a_split_repaint_restores_content_before_erasing_the_old_panel() {
+        let mut screen = Screen::new();
+        let mut terminal = vt100::Parser::new(6, 40, 0);
+        let full = "─".repeat(40);
+        let panel = rows(&[&full, " Settings ", &full, "", "", "Esc"]);
+        let prompt = rows(&["", "", "", &full, "› Ask FlashAgent", "Ctrl+K commands"]);
+        let typing = rows(&["", "", "", &full, "› a                   ", "Enter send   Ctrl+W delete word"]);
+        let filled = |p: &vt100::Parser| occupied(&p.screen().contents());
+        terminal.process(screen.compose(&panel, None, 40, 6).unwrap().as_bytes());
+        for next in [&prompt, &typing, &prompt, &panel] {
+            let frame = screen.compose(next, None, 40, 6).unwrap();
+            let mut expected = vt100::Parser::new(6, 40, 0);
+            expected.process(Screen::new().compose(next, None, 40, 6).unwrap().as_bytes());
+            let floor = filled(&terminal).min(filled(&expected));
+            // A PTY can split after any row, even in a single write.
+            for (i, &byte) in frame.as_bytes().iter().enumerate() {
+                terminal.process(&[byte]);
+                if byte == b'\n' || frame.as_bytes()[..=i].ends_with(b"\x1b[K") {
+                    assert!(filled(&terminal) >= floor, "after byte {i} of {frame:?}: {}", terminal.screen().contents());
+                }
+            }
+            assert_eq!(terminal.screen().contents(), expected.screen().contents());
         }
     }
 

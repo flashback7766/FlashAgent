@@ -240,6 +240,7 @@ pub(crate) fn refresh_prompt_tier(&mut self, cx: &LoopCtx<'_>) {
         self.cancel_warm_prompt_cache();
         self.turn_phase = TurnPhase::Waiting;
         self.turn_started = Some(std::time::Instant::now());
+        self.chat.begin_work(self.turn_started);
         // The last server count described the request before this one. A turn
         // that regenerates has just cut the history, so carrying it over would
         // show a window fuller than the prompt about to be sent; the first
@@ -625,6 +626,7 @@ pub(crate) fn refresh_prompt_tier(&mut self, cx: &LoopCtx<'_>) {
             // A hard-aborted or superseded turn reporting late.
             return Flow::Continue;
         }
+        self.chat.finish_work(matches!(res, Ok((_, DoneReason::Completed))));
         self.running = false;
         self.active_usage_role = flashagent_core::UsageRole::Main;
         self.active_usage_provider = None;

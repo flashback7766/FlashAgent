@@ -314,6 +314,16 @@ graph LR
   falls in, and a new question no longer throws the cache away: its cost
   barely grows with the length of the session (see
   [docs/numbers.md](docs/numbers.md)).
+- [`work.rs`](crates/tui/src/work.rs) groups completed steps by turn. The
+  application calls `begin_work` and `finish_work` at run boundaries. A
+  section stores indices into the original transcript. It never rewrites
+  messages, tool output or provider input. The final answer and any
+  refusals or errors stay visible when a section is closed. Restoring a
+  session rebuilds the sections without starting a clock.
+- `Click::Work` toggles a section. Each visible step still owns its own
+  controls. A change in the latest turn preserves the earlier rendered
+  rows and their click targets. Resizing or changing the language rebuilds
+  the cache.
 - A compaction card stays in the live tail with a spinner and elapsed time
   until its summary lands. Successful compaction retires the old server prompt
   count immediately; the gauge counts the rewritten history, not the archived
@@ -328,7 +338,7 @@ graph LR
   came from, so a click on a thought or a tool call opens or folds that one
   (`ChatLine::is_expanded` overrides F2 for it).
 - The mouse works the whole frame: every list scrolls with the wheel, each
-  card closes from its own ✕, the permission-mode label, the context gauge,
+  overlay offers a clickable `[Esc]` shortcut, the permission-mode label, the context gauge,
   the status row's provider and model names and the plan box are buttons, a
   drag selects transcript text and copies it when the button comes up, and
   the reading screens (`/usage`, `/memory`, `/agents`) answer clicks on

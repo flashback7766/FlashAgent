@@ -1192,7 +1192,7 @@ impl App {
             }
             if let Some(line) = self.renderer.card_line(m.row) {
                 if self.overlay.is_some() && cx.gate.pending_id().is_none() && cx.question_gate.pending().is_none() {
-                    // The card's own ✕ closes what Esc closes.
+                    // The header shortcut follows exactly the keyboard path.
                     if self.renderer.overlay_close_hit(m.row, m.column) {
                         self.handle_overlay_key(cx, KeyCode::Esc, KeyModifiers::NONE).await;
                         self.renderer.mark_dirty();
@@ -1350,6 +1350,12 @@ impl App {
         let expansion = ReasoningExpansion { all: self.all_expanded, last: self.last_expanded };
         if let Some(row) = self.renderer.chat_row_at(m.row) {
             match self.chat.owner_at(row) {
+                Some(flashagent_tui::Click::Work(i)) => {
+                    let before = self.count_chat_rows();
+                    if self.chat.toggle_work(i, expansion) {
+                        self.settle_block(before);
+                    }
+                }
                 Some(flashagent_tui::Click::Fold(i)) => {
                     let before = self.count_chat_rows();
                     if self.chat.toggle_line(i, expansion) {

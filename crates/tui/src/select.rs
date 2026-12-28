@@ -1,5 +1,7 @@
 //! Selection and menu primitives: settings, model picker, questions, approvals.
 
+mod palette;
+
 use flashagent_core::Decision;
 
 use crate::{visible_width, LineKind, RenderLine};
@@ -177,6 +179,7 @@ pub struct SelectMenu<T> {
     /// Index of the first shortcut in help. Empty search browses only
     /// the selected section. A query searches the entire reference.
     pub shortcuts: Option<usize>,
+    palette: bool,
     detail_rows: std::cell::Cell<usize>,
 }
 
@@ -193,6 +196,7 @@ impl<T> SelectMenu<T> {
             shown: std::cell::Cell::new(10),
             custom_entry: false,
             shortcuts: None,
+            palette: false,
             detail_rows: std::cell::Cell::new(1),
         }
     }
@@ -222,6 +226,9 @@ impl<T> SelectMenu<T> {
                 None => 0..self.items.len(),
             };
             return range.collect();
+        }
+        if self.palette {
+            return palette::ranked(&self.items, &self.filter);
         }
         self.items
             .iter()
@@ -381,7 +388,7 @@ impl<T> SelectMenu<T> {
 
     fn ensure_selection(&mut self) {
         let matches = self.filtered_indices();
-        if let Some(&first) = matches.first().filter(|_| !matches.contains(&self.selected)) {
+        if let Some(&first) = matches.first().filter(|_| self.palette || !matches.contains(&self.selected)) {
             self.selected = first;
         }
     }
@@ -531,7 +538,15 @@ impl<T> SelectMenu<T> {
             // arrow through them. A tight pane still has a detail row.
             let widest = matches[start..end].iter().map(|&i| visible_width(&self.items[i].label)).max().unwrap_or(0);
             let max_column = if self.custom_entry { inner_w.saturating_sub(45).min(inner_w / 2) } else { inner_w / 2 };
-            let column = widest.clamp(9, max_column.max(9));
+            let column = if self.palette { widest.clamp(15, max_column.clamp(15, 24)) } else { widest.clamp(9, max_column.max(9)) };
+            let key_for = |item: &SelectItem<T>| {
+                if self.palette { palette::shortcut(&item.label) } else { "" }
+            };
+            let description_room = |item: &SelectItem<T>| {
+                let key = key_for(item);
+                let reserve = if key.is_empty() { 0 } else { key.len() + 2 };
+                inner_w.saturating_sub(column + 7 + reserve)
+            };
             for &idx in &matches[start..end] {
                 let item = &self.items[idx];
                 let is_cur = idx == matches[cur_pos];
@@ -545,16 +560,24 @@ impl<T> SelectMenu<T> {
                 } else {
                     ("  ", format!("\x1b[38;2;160;155;145m{}\x1b[0m", item.label))
                 };
-                let line = if let Some(desc) = item.description.as_ref().filter(|_| {
-                    inner_w >= 44 && visible_width(&item.label) <= column
+                let mut line = if let Some(desc) = item.description.as_ref().filter(|_| {
+                    inner_w >= 44 && visible_width(&item.label) <= column && description_room(item) > 0
                 }) {
                     let spaces = " ".repeat(column.saturating_sub(visible_width(&item.label)) + 3);
-                    let info = crate::tool_views::clip_ellipsis(desc, inner_w.saturating_sub(column + 7));
+                    let info = crate::tool_views::clip_ellipsis(desc, description_room(item));
                     let ink = if is_cur { "\x1b[38;2;158;203;230m" } else { "\x1b[38;2;135;130;125m" };
                     format!("{cursor} {label_styled}{spaces}{ink}{info}{reset}")
                 } else {
                     format!("{cursor} {label_styled}")
                 };
+                let key = key_for(item);
+                if !key.is_empty() {
+                    let gap = inner_w.saturating_sub(visible_width(&line) + key.len() + 1);
+                    if gap >= 2 {
+                        let ink = if is_cur { "\x1b[1;38;2;225;175;95m" } else { "\x1b[38;2;160;155;145m" };
+                        line.push_str(&format!("{}{ink}{key}{reset}", " ".repeat(gap)));
+                    }
+                }
                 lines.push((
                     LineKind::System,
                     if is_cur { pad_row_bg(&line) } else { pad_row(&line) },
@@ -576,7 +599,7 @@ impl<T> SelectMenu<T> {
                 }
                 (Some(desc), _) if visible_width(&item.label) + 4 > inner_w => format!("{}  ·  {desc}", item.label),
                 (Some(desc), _) if visible_width(&item.label) > column => desc.clone(),
-                (Some(desc), _) if inner_w < 44 || visible_width(desc) + column + 7 > inner_w => desc.clone(),
+                (Some(desc), _) if inner_w < 44 || visible_width(desc) > description_room(item) => desc.clone(),
                 _ => String::new(),
             };
             let wrapped = crate::wrap_styled(&details, inner_w.saturating_sub(4).max(1));
@@ -614,6 +637,8 @@ impl<T> SelectMenu<T> {
         let mut hints = if reference {
             let target = if self.shortcuts.is_some_and(|mid| self.selected < mid) { "Keys" } else { "Commands" };
             vec![("Tab", target), ("↑/↓", "move"), (crate::i18n::tr("type"), "to filter")]
+        } else if self.palette && !self.filter.is_empty() {
+            vec![("↑/↓", "move"), ("Enter", "select"), ("Ctrl+U", "clear search")]
         } else {
             vec![("↑/↓", "move"), ("Enter", "select"), (crate::i18n::tr("type"), if self.custom_entry { "to filter or enter an id" } else { "to filter" })]
         };

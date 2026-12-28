@@ -306,52 +306,178 @@ impl McpTrustScreen {
     }
 
     pub fn render(&self, width: usize) -> Vec<String> {
-        let mut lines = Vec::new();
+        McpReview::new(self, width, usize::MAX, false).frame()
+    }
+}
+
+/// The command is what the person is approving. Break at a directory
+/// separator when possible so the file name stays readable. Preserve
+/// repeated spaces, e.g. inside a quoted argument, and never split a glyph.
+fn invocation_rows(value: &str, width: usize) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let safe = crate::text::shown_controls(value).replace('\n', "^J");
+    let mut rows = Vec::new();
+    let mut rest = safe.as_str();
+    while !rest.is_empty() {
+        let mut end = rest.len();
+        let mut split = None;
+        let mut used = 0;
+        for (at, g) in rest.grapheme_indices(true) {
+            used += g.width();
+            if at > 0 && used > width {
+                end = split.unwrap_or(at);
+                break;
+            }
+            if matches!(g, " " | "/" | "\\") {
+                split = Some(at + g.len());
+            }
+        }
+        rows.push(rest[..end].to_string());
+        rest = &rest[end..];
+    }
+    rows
+}
+
+/// Carry a key and its action across a wrap together. In safe mode every
+/// affirmative key has the same effect, even on a very wide screen.
+fn compact_mcp_choices(width: usize, safe_mode: bool) -> String {
+    use crate::i18n::tr;
+    use crate::text::visible_width;
+    let mut options = if safe_mode {
+        vec![tr("1/2/Enter Once"), tr("3 No")]
+    } else {
+        vec![tr("1/Enter Always"), tr("2 Once"), tr("3 No")]
+    };
+    let wide = options.join("  ");
+    if visible_width(&wide) <= width {
+        let with_esc = format!("{wide}  Esc {}", tr("skip the rest"));
+        return if visible_width(&with_esc) <= width { with_esc } else { wide };
+    }
+    options[0] = if safe_mode { tr("1/2 Once") } else { tr("1 Always") };
+    let mut label = String::new();
+    let mut used = 0;
+    for option in options {
+        let cells = visible_width(option);
+        if used != 0 {
+            if used + 2 + cells <= width {
+                label.push_str("  ");
+                used += 2;
+            } else {
+                label.push('\n');
+                used = 0;
+            }
+        }
+        label.push_str(option);
+        used += cells;
+    }
+    label
+}
+
+/// Keep the choices outside the scrolling region. Rebuild a potentially
+/// long command only when the dimensions or the current server change.
+#[derive(Default)]
+struct McpReview {
+    title: String,
+    body: Vec<String>,
+    choices: Vec<String>,
+    offset: usize,
+    room: usize,
+    show_scroll: bool,
+    width: usize,
+}
+
+impl McpReview {
+    fn new(screen: &McpTrustScreen, width: usize, height: usize, safe_mode: bool) -> Self {
+        use crate::i18n::tr;
+        use crate::text::{visible_width, wrap_styled};
+        let Some(server) = screen.servers.get(screen.current) else { return Self::default() };
         let reset = "\x1b[0m";
-        let prompt_style = "\x1b[1;38;2;225;175;95m"; // amber accent
-        let text_dim = "\x1b[38;2;160;155;145m";
-        let text_bright = "\x1b[1;38;2;232;227;218m";
-        let text_error = "\x1b[1;38;2;235;105;105m";
+        let accent = "\x1b[1;38;2;225;175;95m";
+        let dim = "\x1b[38;2;160;155;145m";
+        let bright = "\x1b[1;38;2;232;227;218m";
+        let inner = width.saturating_sub(4).max(2);
+        let question = tr("run this MCP server?");
+        let prefix = if safe_mode { tr("Safe mode") } else { "FlashAgent" };
+        let mut title = format!("{accent}{prefix}{reset} {dim}· {question}{reset}");
+        if visible_width(&title) > width {
+            let short = if safe_mode { prefix } else { question };
+            title = format!("{accent}{}{reset}", if visible_width(short) <= width { short } else { "MCP" });
+        }
+        let mut body = vec![String::new()];
+        let prose = |text: &str, colour: &str| wrap_styled(text, inner).into_iter()
+            .map(|line| format!("  {colour}{line}{reset}")).collect::<Vec<_>>();
+        body.extend(prose(tr("This project wants to start an MCP server:"), bright));
+        body.push(String::new());
+        for (value, colour) in [(&server.name, bright), (&server.command, dim)] {
+            for line in invocation_rows(value, inner) {
+                body.push(format!("  {colour}{line}{reset}"));
+            }
+        }
+        body.push(String::new());
+        body.extend(prose(tr("It runs a program from this project. Continue only if you trust what it does."), dim));
+        body.push(String::new());
+        let counter = (screen.servers.len() > 1).then(|| crate::i18n::tr_fill(
+            "{current} of {total} servers",
+            &[("current", &(screen.current + 1).to_string()), ("total", &screen.servers.len().to_string())],
+        ));
+        let mut choices = Vec::new();
+        if !safe_mode {
+            for opt in [tr("1. Yes, and remember"), tr("2. Yes, just this time"), tr("3. No, do not start it")] {
+                choices.extend(prose(opt, dim));
+            }
+            choices.push(String::new());
+            if let Some(counter) = &counter {
+                choices.extend(prose(counter, dim));
+                choices.push(String::new());
+            }
+            let hints = [("Enter", tr("confirm")), ("Esc", tr("skip the rest"))];
+            choices.push(format!("  {}", crate::key_hints(&hints, width.saturating_sub(3))));
+        }
+        if safe_mode || 1 + body.len() + choices.len() > height {
+            choices = prose(&compact_mcp_choices(inner, safe_mode), bright);
+            if let Some(counter) = counter { body.extend(prose(&counter, dim)); }
+            // Drop blank lines before spending a row on scroll hints.
+            if 1 + body.len() + choices.len() > height {
+                body.retain(|line| !line.is_empty());
+            }
+            if height < choices.len() + 3 { title.clear(); }
+        }
+        let fixed = usize::from(!title.is_empty()) + choices.len();
+        let available = height.saturating_sub(fixed);
+        let show_scroll = body.len() > available && available >= 2;
+        let room = available.saturating_sub(usize::from(show_scroll)).min(body.len());
+        Self { title, body, choices, offset: 0, room, show_scroll, width }
+    }
 
-        let Some(server) = self.servers.get(self.current) else {
-            return lines;
+    fn navigate(&mut self, code: KeyCode) -> bool {
+        let last = self.body.len().saturating_sub(self.room);
+        self.offset = match code {
+            KeyCode::Up => self.offset.saturating_sub(1),
+            KeyCode::Down => (self.offset + 1).min(last),
+            KeyCode::PageUp => self.offset.saturating_sub(self.room),
+            KeyCode::PageDown => self.offset.saturating_add(self.room).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            _ => return false,
         };
+        true
+    }
 
-        lines.push(format!("{prompt_style}FlashAgent{reset} {text_dim}\u{b7} {}{reset}", crate::i18n::tr("run this MCP server?")));
-        lines.push(String::new());
-        lines.push(format!("  {text_bright}{}{reset}", crate::i18n::tr("This project wants to start an MCP server:")));
-        lines.push(String::new());
-        lines.push(format!("  {text_bright}{}{reset}", crate::text::shown_controls(&server.name)));
-        // The command is the whole point of the question: it is what runs.
-        for l in wrap_words(&crate::text::shown_controls(&server.command), width.saturating_sub(4).max(20)) {
-            lines.push(format!("  {text_dim}{l}{reset}"));
+    fn frame(&self) -> Vec<String> {
+        let mut rows = Vec::new();
+        if !self.title.is_empty() { rows.push(self.title.clone()); }
+        let end = self.offset.saturating_add(self.room).min(self.body.len());
+        rows.extend_from_slice(&self.body[self.offset..end]);
+        if self.show_scroll {
+            let range = format!("{}-{end}/{}", self.offset + 1, self.body.len());
+            let hints = format!("↑/↓ {} · PgUp/PgDn", crate::i18n::tr("scroll"));
+            let hint = [hints.as_str(), "↑/↓ PgUp/PgDn", "↑/↓"].into_iter()
+                .find(|s| crate::visible_width(s) + range.len() + 5 <= self.width).unwrap_or("");
+            rows.push(format!("  \x1b[38;2;160;155;145m{hint}  {range}\x1b[0m"));
         }
-        lines.push(String::new());
-        let desc = crate::i18n::tr("It runs a program from this project. Continue only if you trust what it does.");
-        for l in wrap_words(desc, width.saturating_sub(4).max(20)) {
-            lines.push(format!("  {text_dim}{l}{reset}"));
-        }
-        lines.push(String::new());
-        let options = [
-            crate::i18n::tr("1. Yes, and remember"),
-            crate::i18n::tr("2. Yes, just this time"),
-            crate::i18n::tr("3. No, do not start it"),
-        ];
-        for opt in options {
-            lines.push(format!("  {text_dim}{opt}{reset}"));
-        }
-        let _ = text_error;
-        lines.push(String::new());
-        if self.servers.len() > 1 {
-            lines.push(format!(
-                "  {text_dim}{}{reset}",
-                crate::i18n::tr_fill("{current} of {total} servers", &[("current", &(self.current + 1).to_string()), ("total", &self.servers.len().to_string())])
-            ));
-            lines.push(String::new());
-        }
-        let hints = [("Enter", crate::i18n::tr("confirm")), ("Esc", crate::i18n::tr("skip the rest"))];
-        lines.push(format!("  {}", crate::key_hints(&hints, width.saturating_sub(2))));
-        lines
+        rows.extend_from_slice(&self.choices);
+        rows
     }
 }
 
@@ -370,6 +496,11 @@ pub struct McpTrustAnswer {
 }
 
 pub async fn run_mcp_trust_screen(servers: Vec<McpServerToAsk>) -> anyhow::Result<McpTrustAnswer> {
+    run_mcp_trust_screen_with_mode(servers, false).await
+}
+
+/// Safe mode asks again on every launch. Enter and 1 mean the same as 2.
+pub async fn run_mcp_trust_screen_with_mode(servers: Vec<McpServerToAsk>, safe_mode: bool) -> anyhow::Result<McpTrustAnswer> {
     use crossterm::{
         cursor,
         event::{Event, KeyEventKind},
@@ -387,14 +518,26 @@ pub async fn run_mcp_trust_screen(servers: Vec<McpServerToAsk>) -> anyhow::Resul
 
     let mut screen = McpTrustScreen::new(servers);
     let mut painter = crate::screen::Screen::new();
+    let mut review = McpReview::default();
+    let mut last_layout = None;
+    let mut dirty = true;
 
     loop {
         // Every server has been asked about: the screen goes back to the app.
         if screen.done() {
             break;
         }
-        let (term_w, _) = crossterm::terminal::size().unwrap_or((80, 24));
-        crate::screen::paint_page(&mut painter, &screen.render(term_w as usize), false);
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let layout = (screen.current, w, h);
+        if last_layout != Some(layout) {
+            review = McpReview::new(&screen, w as usize, h as usize, safe_mode);
+            last_layout = Some(layout);
+            dirty = true;
+        }
+        if dirty {
+            painter.paint_sized(&review.frame(), None, w, h);
+            dirty = false;
+        }
 
         // A terminal that stops answering the poll must still be left as we
         // found it: `?` here returned before the restore below.
@@ -409,7 +552,13 @@ pub async fn run_mcp_trust_screen(servers: Vec<McpServerToAsk>) -> anyhow::Resul
             };
             if let Event::Key(key) = event {
                 if key.kind != KeyEventKind::Release {
-                    if let Some(quit) = screen.handle_key(key.code, key.modifiers) {
+                    let code = match key.code {
+                        KeyCode::Char('1') | KeyCode::Enter if safe_mode => KeyCode::Char('2'),
+                        code => code,
+                    };
+                    if review.navigate(code) {
+                        dirty = true;
+                    } else if let Some(quit) = screen.handle_key(code, key.modifiers) {
                         // Esc means "do not start the rest": the ones already
                         // allowed stay allowed.
                         let _ = quit;
@@ -489,6 +638,96 @@ mod tests {
         let lines = screen.render(100).join("\n");
         assert!(lines.contains("sqlite"), "{lines}");
         assert!(lines.contains("uvx mcp-server-sqlite"), "{lines}");
+    }
+
+    #[test]
+    fn long_arguments_preserve_spaces_and_show_the_filename_and_controls() {
+        let path = format!("python3 {}mcp_stub.py  --flag  two  words", "subfolder/".repeat(20));
+        let rows = invocation_rows(&path, 36);
+        assert!(rows.iter().any(|r| r.contains("mcp_stub.py")), "{rows:?}");
+        assert_eq!(rows.concat(), path);
+        let windows = r"C:\длинное имя\資料\имя_файла.py  --label 👩‍💻";
+        for width in 2..72 {
+            let rows = invocation_rows(windows, width);
+            assert!(rows.iter().all(|s| crate::visible_width(s) <= width));
+            assert_eq!(rows.concat(), windows);
+            assert!(rows.last().unwrap().ends_with("👩‍💻"));
+        }
+        assert_eq!(invocation_rows("a\nb\x1b[2J", 24), ["a^Jb^[[2J"]);
+    }
+
+    #[test]
+    fn narrow_mcp_choices_keep_each_action_beside_its_key() {
+        let screen = McpTrustScreen::new(vec![McpServerToAsk {
+            name: "review-tools".into(), command: format!("python3 {}review.py", "path/".repeat(80)),
+        }]);
+        for width in 16..=36 {
+            let mut review = McpReview::new(&screen, width, 12, false);
+            let choices = review.choices.join("\n");
+            assert!(choices.contains("1 Always") || choices.contains("1/Enter Always"), "{width}: {choices}");
+            assert!(choices.contains("2 Once") && choices.contains("3 No"), "{width}: {choices}");
+            assert!(review.choices.iter().all(|r| crate::visible_width(r) <= width));
+            if width == 24 {
+                assert_eq!(review.choices.len(), 2);
+                assert!(review.choices[0].contains("1 Always  2 Once"));
+            }
+            let mut saw_name = false;
+            loop {
+                let rows = review.frame();
+                assert!(rows.ends_with(&review.choices) && rows.len() <= 12, "{width}: {rows:?}");
+                saw_name |= rows.join("\n").contains("review.py");
+                let previous = review.offset;
+                review.navigate(KeyCode::PageDown);
+                if previous == review.offset { break; }
+            }
+            assert!(saw_name, "{width}: could not reach the end of the command");
+        }
+    }
+
+    #[test]
+    fn mcp_review_keeps_choices_in_place_while_moving_one_row_or_a_page() {
+        let screen = McpTrustScreen::new(vec![McpServerToAsk {
+            name: "database".into(), command: format!("python3 {}stop.py", "dir/".repeat(1200)),
+        }]);
+        for width in [30, 44, 60, 80, 120] {
+            for height in [2, 3, 4, 8, 14, 24, 40] {
+                let mut review = McpReview::new(&screen, width, height, false);
+                let start = review.frame();
+                assert!(start.len() <= height, "{width}x{height} has {} rows", start.len());
+                assert!(start.iter().all(|row| crate::visible_width(row) <= width));
+                assert!(start.last().unwrap().contains("3 No"));
+                assert!(!start.join("\n").contains("stop.py"));
+                let mut reached = String::new();
+                for key in [KeyCode::Down, KeyCode::Up, KeyCode::PageDown, KeyCode::PageUp, KeyCode::End, KeyCode::Home] {
+                    let previous = review.offset;
+                    assert!(review.navigate(key));
+                    let rows = review.frame();
+                    assert_eq!(rows.last(), start.last());
+                    assert!(rows.len() <= height);
+                    assert!(rows.iter().all(|row| crate::visible_width(row) <= width));
+                    match key {
+                        KeyCode::Down => assert_eq!(review.offset, previous + 1),
+                        KeyCode::Up => assert_eq!(review.offset, previous - 1),
+                        KeyCode::PageDown => assert_eq!(review.offset, (previous + review.room).min(review.body.len() - review.room)),
+                        KeyCode::PageUp | KeyCode::Home => assert_eq!(review.offset, 0),
+                        KeyCode::End => assert_eq!(review.offset + review.room, review.body.len()),
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(review.frame(), start);
+                loop {
+                    reached.push_str(&review.frame().join("\n"));
+                    let before = review.offset;
+                    review.navigate(KeyCode::PageDown);
+                    if review.offset == before { break; }
+                }
+                assert!(reached.contains("stop.py"), "{width}x{height}");
+                for key in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('1'), KeyCode::Char('2'), KeyCode::Char('3')] {
+                    assert!(!review.navigate(key));
+                }
+            }
+        }
+        assert!(!McpReview::new(&screen, 120, 120, false).frame().join("\n").contains("PgUp/PgDn"));
     }
 
     /// "Yes, and remember" allows the server; "just this time" does not.

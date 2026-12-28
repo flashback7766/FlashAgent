@@ -236,7 +236,7 @@ impl UsageView {
 
     /// A press on the card: the tab strip switches, the footer's "r refresh"
     /// on the Limits tab asks the providers again. Row 0 is the top border,
-    /// which the ✕ owns; the rest of the card is reading, and the wheel and
+    /// which the header shortcut owns; the rest of the card is reading, and the wheel and
     /// arrows already serve it.
     pub fn click(&mut self, line: usize, column: usize) -> UsageAction {
         if line == 1 {

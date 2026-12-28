@@ -39,6 +39,7 @@ pub mod usage_view;
 #[cfg(test)]
 mod untranslated;
 mod tool_cards;
+mod work;
 pub mod image_cost;
 pub mod i18n;
 pub mod memory_view;
@@ -55,6 +56,7 @@ pub use stages::*;
 pub use welcome::*;
 pub use markdown::*;
 pub use gates::*;
+pub use tool_cards::shell_exit_code;
 pub use autocomplete::{AutocompleteCategory, AutocompleteItem, AutocompletePopup};
 pub use composer::{search_history, Composer, ComposerLayout, HistorySearch};
 pub use context_modal::ContextModal;
@@ -351,10 +353,11 @@ struct SettledRenderCache {
     boundary: usize,
     width: usize,
     expansion: ReasoningExpansion,
+    language: i18n::Lang,
     /// The `last_user_idx` this cache was built for (relevant under `verbose: last`).
     last_user_idx: usize,
-    /// Turn-independent prefix (`0..boundary.min(last_user_idx)`) that stays
-    /// valid even when a new user turn arrives under `verbose: last`.
+    /// Everything before the current turn, including its click map, can
+    /// survive a fold or a change of the latest turn under verbose: last.
     stable_boundary: usize,
     stable_rows: usize,
     stable_zones: usize,
@@ -381,6 +384,7 @@ pub type SettledLines = std::sync::Arc<Vec<RenderLine>>;
 /// there used to fold pages of thought away by accident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Click {
+    Work(usize),
     Fold(usize),
     Expand(usize),
 }
@@ -431,12 +435,13 @@ pub struct ToolDraft {
 
 #[derive(Default)]
 pub struct ChatView {
+    work: work::WorkLog,
     lines: Vec<ChatLine>,
     /// The calls being written right now, by the stream's own index.
     drafts: std::collections::BTreeMap<usize, ToolDraft>,
     preview: Option<flashagent_llm::ToolPreview>,
     /// An approval or question card is up: the call in flight has not run.
-    awaiting_user: bool,
+    awaiting_user: Option<usize>,
     /// The assistant line being streamed.
     streaming: Option<usize>,
     streaming_reasoning: Option<usize>,
@@ -649,6 +654,7 @@ impl ChatView {
             .into_iter()
             .chain(self.streaming_reasoning)
             .chain(self.open_tool)
+            .chain(self.work.first_running())
             .chain(open_card)
             .min()
             .unwrap_or(self.lines.len())
@@ -713,6 +719,8 @@ impl ChatView {
     }
 
     pub fn clear(&mut self) {
+        self.work = work::WorkLog::default();
+        self.awaiting_user = None;
         self.drafts.clear();
         self.preview = None;
         self.lines.clear();
@@ -762,6 +770,8 @@ impl ChatView {
     pub fn truncate_to_last_user(&mut self) -> bool {
         if let Some(pos) = self.lines.iter().rposition(|l| l.kind == LineKind::User) {
             self.lines.truncate(pos + 1);
+            self.work.truncate(self.lines.len());
+            self.awaiting_user = None;
             self.streaming = None;
             self.streaming_reasoning = None;
             self.reasoning_start = None;
@@ -792,6 +802,8 @@ impl ChatView {
             return false;
         };
         self.lines.truncate(pos);
+        self.work.truncate(self.lines.len());
+        self.awaiting_user = None;
         self.streaming = None;
         self.streaming_reasoning = None;
         self.reasoning_start = None;
@@ -862,7 +874,8 @@ impl ChatView {
     /// land while the current one is still streaming.
     fn insert_line(&mut self, at: usize, line: ChatLine) {
         self.lines.insert(at, line);
-        for idx in [&mut self.streaming, &mut self.streaming_reasoning, &mut self.open_tool].into_iter().flatten() {
+        self.work.inserted(at);
+        for idx in [&mut self.streaming, &mut self.streaming_reasoning, &mut self.open_tool, &mut self.awaiting_user].into_iter().flatten() {
             if *idx >= at {
                 *idx += 1;
             }
@@ -903,7 +916,7 @@ impl ChatView {
                 idx
             }
         };
-        for idx in [&mut self.streaming, &mut self.streaming_reasoning, &mut self.open_tool].into_iter().flatten() {
+        for idx in [&mut self.streaming, &mut self.streaming_reasoning, &mut self.open_tool, &mut self.awaiting_user].into_iter().flatten() {
             *idx = moved(*idx);
         }
         if self.context_baseline_line >= old_card {
@@ -955,14 +968,25 @@ impl ChatView {
         }
         self.streaming_reasoning = None;
         self.reasoning_start = None;
+        *self.settled_cache.lock() = SettledRenderCache::default();
         self.needs_reprint = true;
     }
 
     pub fn set_awaiting_user(&mut self, awaiting: bool) {
-        if self.awaiting_user != awaiting {
-            self.awaiting_user = awaiting;
-            self.needs_reprint = true;
+        self.set_waiting_line(self.open_tool.filter(|_| awaiting));
+    }
+
+    fn set_waiting_line(&mut self, line: Option<usize>) {
+        if self.awaiting_user == line { return; }
+        if let Some(previous) = self.awaiting_user {
+            self.invalidate_from(previous);
         }
+        self.awaiting_user = line;
+        if let Some(i) = line {
+            self.work.waiting(i);
+            self.invalidate_from(i);
+        }
+        self.needs_reprint = true;
     }
 
     pub fn push_system(&mut self, text: &str) {
@@ -1219,7 +1243,7 @@ impl ChatView {
         }
         let drop = self.lines.len() - keep;
         self.lines.drain(..drop);
-        for idx in [&mut self.streaming, &mut self.streaming_reasoning, &mut self.open_tool].into_iter().flatten() {
+        for idx in [&mut self.streaming, &mut self.streaming_reasoning, &mut self.open_tool, &mut self.awaiting_user].into_iter().flatten() {
             *idx = idx.saturating_sub(drop);
         }
         *self.settled_cache.lock() = SettledRenderCache::default();
@@ -1345,6 +1369,10 @@ impl ChatView {
                 self.drafts.clear();
             }
             LoopEvent::Done(reason) => {
+                // An abandoned turn may never report back to App::finish_turn.
+                if !matches!(reason, flashagent_core::DoneReason::Completed) {
+                    self.finish_work(false);
+                }
                 self.streaming = None;
                 // Taken either way: left over, it would time the next thought from here.
                 self.finish_thought();
@@ -1425,9 +1453,8 @@ fn tool_line(head: &str, subject_source: &str) -> String {
     out
 }
 
-fn render_single_tool_body(call: &ToolCallRecord, waiting: bool) -> Vec<RenderLine> {
+fn render_single_tool_body(call: &ToolCallRecord, parsed: &serde_json::Value, waiting: bool, width: usize) -> Vec<RenderLine> {
     use tool_views::CallState;
-    let parsed = tool_cards::arguments(call);
     let state = call.state(waiting);
     let name = call.name.as_str();
     let result = call.result.as_deref();
@@ -1473,7 +1500,7 @@ fn render_single_tool_body(call: &ToolCallRecord, waiting: bool) -> Vec<RenderLi
                     if state != CallState::Done { rows.push(tool_views::section(crate::i18n::tr("Proposed change"))); }
                     rows.extend(tool_views::diff_body(diff));
                 } else {
-                    let (_, _, body) = tool_cards::requested_change(name, &parsed);
+                    let (_, _, body) = tool_cards::requested_change(name, parsed);
                     if let Some(body) = body {
                         rows.push(tool_views::section(crate::i18n::tr("Requested change · original diff not retained")));
                         if name == "write_file" { rows.extend(tool_views::written_body(&body)); }
@@ -1496,6 +1523,9 @@ fn render_single_tool_body(call: &ToolCallRecord, waiting: bool) -> Vec<RenderLi
         }
         "git_status" => {
             if let Some(result) = result { rows.extend(tool_views::git_status_body(result)); }
+        }
+        _ if tool_cards::is_web_search(name, parsed) => {
+            if let Some(result) = result { rows.extend(tool_views::web_search_body(result, width)); }
         }
         "spawn_agent" => {
             if let Some(task) = text("task") {
@@ -1557,12 +1587,22 @@ fn render_tool_line_card(line: &ChatLine, width: usize, waiting: bool) -> tool_v
         tool_cards::group_title(line, waiting)
     };
     let mut body = Vec::new();
+    let mut full = line.full || line.tool_arguments_open;
     for (i, call) in calls.iter().enumerate() {
+        let parsed = tool_cards::arguments(call);
+        // A search already returns bounded excerpts. The generic preview cut
+        // can hide entire results or break a URL in the middle on narrow screens.
+        if calls.len() == 1 && tool_cards::is_web_search(&call.name, &parsed)
+            && call.state(waiting) == tool_views::CallState::Done
+            && call.result.as_deref().and_then(flashagent_tools::web::result_count).is_some()
+        {
+            full = true;
+        }
         if calls.len() > 1 {
             if i > 0 { body.push((LineKind::Tool, String::new())); }
             body.push((LineKind::Tool, tool_cards::call_title(call, waiting)));
         }
-        body.extend(render_single_tool_body(call, waiting));
+        body.extend(render_single_tool_body(call, &parsed, waiting, width));
     }
     let has_arguments = calls.iter().any(|call| call.name != "subagent_answer" && !call.args_json.is_empty());
     if line.tool_arguments_open {
@@ -1579,7 +1619,7 @@ fn render_tool_line_card(line: &ChatLine, width: usize, waiting: bool) -> tool_v
     let can_copy = calls.iter().any(|call| call.result.is_some()
         || (!call.is_error && call.state(waiting) != tool_views::CallState::NotRun && call.diff.is_some())
         || call.name == "subagent_answer");
-    tool_views::render_card(&title, body, width, line.full || line.tool_arguments_open, can_copy, has_arguments)
+    tool_views::render_card(&title, body, width, full, can_copy, has_arguments)
 }
 
 /// A blank line goes between blocks, so the question, the work and the
@@ -1589,6 +1629,8 @@ enum Block {
     Ask,
     /// Thinking and tool calls.
     Work,
+    /// A paragraph between steps in an open work summary.
+    Comment,
     Answer,
     /// Cards, diffs and notices bring their own spacing.
     Other,
@@ -1608,6 +1650,23 @@ fn block_of(kind: LineKind) -> Block {
 }
 
 impl ChatView {
+    /// Changes inside the newest turn are frequent. Keep all older rows
+    /// and their exact hit targets. Older edits still invalidate the cache.
+    fn invalidate_from(&self, line: usize) {
+        let mut cache = self.settled_cache.lock();
+        if cache.boundary <= line { return; }
+        if cache.stable_boundary == 0 || cache.stable_boundary > line {
+            *cache = SettledRenderCache::default();
+            return;
+        }
+        let rows = cache.stable_rows;
+        let zones = cache.stable_zones;
+        std::sync::Arc::make_mut(&mut cache.lines).truncate(rows);
+        std::sync::Arc::make_mut(&mut cache.owners).truncate(rows);
+        std::sync::Arc::make_mut(&mut cache.tool_zones).truncate(zones);
+        cache.boundary = cache.stable_boundary;
+    }
+
     /// `expansion` decides which reasoning blocks expand.
     pub fn render_split(
         &self,
@@ -1615,18 +1674,12 @@ impl ChatView {
         expansion: impl Into<ReasoningExpansion>,
     ) -> (SettledLines, Vec<RenderLine>) {
         let expansion = expansion.into();
+        let language = i18n::current();
         let boundary = self.settled_boundary();
         let last_user_idx = self.lines.iter().rposition(|l| l.kind == LineKind::User).unwrap_or(0);
-        // Under `verbose: last`, everything strictly before `last_user_idx` is
-        // permanently collapsed (`is_last_turn == false`). Within the same turn
-        // the whole `0..boundary` cache is reused directly; when a new user turn
-        // arrives, the `0..stable_boundary` prefix stays valid and only the
-        // previous turn is re-rendered.
-        let stable_target = if expansion.last && !expansion.all {
-            boundary.min(last_user_idx)
-        } else {
-            boundary
-        };
+        // A steering message can fall inside one section. Do not reuse half
+        // of an open section after the next question changes verbose: last.
+        let stable_target = boundary.min(self.work.turn_start(last_user_idx));
         let mut settled: Vec<RenderLine> = Vec::new();
         let mut live = Vec::new();
         let mut previous_block: Option<Block> = None;
@@ -1636,13 +1689,20 @@ impl ChatView {
         // cache is kept when it covers fewer lines than the new boundary, and
         // only the lines after it are drawn again.
         let cached_prefix = {
-            let cache = self.settled_cache.lock();
-            if cache.width == width && cache.expansion == expansion && !cache.lines.is_empty() {
+            let mut cache = self.settled_cache.lock();
+            if cache.width == width && cache.expansion == expansion && cache.language == language && !cache.lines.is_empty() {
                 let same_turn = expansion.all || !expansion.last || cache.last_user_idx == last_user_idx;
                 if same_turn && cache.boundary > 0 && cache.boundary <= boundary {
+                    // When appending, move the old buffers into this render.
+                    // Callers that retained a frame still see a stable snapshot.
+                    let lines = if cache.boundary == boundary {
+                        cache.lines.clone()
+                    } else {
+                        std::mem::take(&mut cache.lines)
+                    };
                     Some((
                         cache.boundary,
-                        cache.lines.clone(),
+                        lines,
                         cache.owners.clone(),
                         cache.tool_zones.clone(),
                         cache.stable_rows,
@@ -1676,55 +1736,31 @@ impl ChatView {
         let mut starts: Vec<(bool, usize, usize, bool)> = Vec::new();
         let mut tool_zones: Vec<(bool, ToolActionZone)> = Vec::new();
         let mut tool_cuts: Vec<(bool, usize, usize)> = Vec::new();
+        let mut thought_cuts = Vec::new();
+        let mut work_headers = Vec::new();
 
-        // The model's own first clause, not a label chosen for it: the stage
-        // list named work the model had not said and repeated itself.
-        fn reasoning_preview(text: &str) -> String {
-            let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
-            let clause = line.split_once(['.', '!', '?', ':']).map(|(before, _)| before).unwrap_or(line);
-            let clause = clause.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '#' | '`'));
-            let short = crate::tool_views::clip_ellipsis(clause, 60);
-            short.trim().to_string()
-        }
-        let push_reasoning = |target: &mut Vec<RenderLine>, text: &str, secs: Option<u64>, is_streaming: bool, is_expanded: bool, full: bool| {
+        let mut push_reasoning = |target: &mut Vec<RenderLine>, i: usize, text: &str, is_streaming: bool, is_expanded: bool, nested: bool| {
+            let secs = self.lines[i].reasoning_secs;
+            let layout = work::StepLayout::new(width, nested, !is_expanded);
+            let width = layout.width;
             if !is_expanded {
-                let chevron = "\x1b[38;2;135;130;125m›\x1b[0m";
-                let text_styled = if is_streaming {
-                    // A spinner and a still label: still working, without a sweep.
-                    let t = anim::now_ms();
-                    let preview = reasoning_preview(text);
-                    let label = if preview.is_empty() {
-                        crate::i18n::tr("Thinking").to_string()
-                    } else {
-                        format!("{}: {preview}", crate::i18n::tr("Thinking"))
-                    };
-                    format!(
-                        "  \x1b[38;2;138;180;248m{}\x1b[0m \x1b[1;38;2;160;155;145m{label}\x1b[0m {chevron}",
-                        anim::spinner(t),
-                    )
-                } else if let Some(s) = secs {
-                    let preview = reasoning_preview(text);
-                    let said = if preview.is_empty() { crate::i18n::tr("Thought").to_string() } else { preview };
-                    format!("  \x1b[38;2;135;130;125m•\x1b[0m \x1b[1;38;2;160;155;145m{}:\x1b[0m \x1b[1;38;2;232;227;218m{said}\x1b[0m \x1b[38;2;140;145;160m({s}s)\x1b[0m {chevron}", crate::i18n::tr("Thought"))
+                let elapsed = if is_streaming {
+                    self.reasoning_start.map(|t| t.elapsed()).filter(|d| d.as_secs() > 0)
                 } else {
-                    // Thinking lifted out of the answer text has no measured duration, but it
-                    // is plainly over.
-                    let preview = reasoning_preview(text);
-                    let said = if preview.is_empty() { crate::i18n::tr("Thought").to_string() } else { preview };
-                    format!("  \x1b[38;2;135;130;125m•\x1b[0m \x1b[1;38;2;160;155;145m{}:\x1b[0m \x1b[1;38;2;232;227;218m{said}\x1b[0m {chevron}", crate::i18n::tr("Thought"))
+                    secs.map(std::time::Duration::from_secs)
                 };
-                let budget = width.saturating_sub(4);
-                let clipped_styled = clip_ansi(&text_styled, budget);
-                target.push((LineKind::Reasoning, clipped_styled));
+                let row = work::thought_row(text, width, is_streaming, elapsed);
+                target.push((LineKind::Reasoning, layout.place(row)));
             } else {
+                let start = target.len();
                 let trimmed_text = text.trim();
                 // "Thinking:" used to stay under a finished answer.
                 let verb = if is_streaming { "Thinking" } else { "Thought" };
                 let elapsed = match (is_streaming, secs) {
-                    (false, Some(s)) => format!(" ({s}s)"),
+                    (false, Some(s)) => format!(" ({})", work::duration(std::time::Duration::from_secs(s))),
                     _ => String::new(),
                 };
-                let preview = reasoning_preview(text);
+                let preview = work::reasoning_preview(text);
                 let title_vis = if is_streaming {
                     if preview.is_empty() { format!("{}…", crate::i18n::tr(verb)) } else { format!("{} · {preview}", crate::i18n::tr(verb)) }
                 } else if elapsed.is_empty() {
@@ -1773,8 +1809,9 @@ impl ChatView {
                 // one poured them all into the transcript. The cut answers a
                 // click with the whole block; the header still folds it all.
                 let hidden = body.len().saturating_sub(BLOCK_PREVIEW_ROWS);
-                if hidden > 0 && !full {
+                if hidden > 0 && !self.lines[i].full {
                     target.extend(body.drain(..BLOCK_PREVIEW_ROWS));
+                    thought_cuts.push((i < boundary, target.len(), i));
                     let note = crate::i18n::tr_fill("… {n} more lines · click to show all", &[("n", &hidden.to_string())]);
                     let note = clip_ansi(&note, inner_w);
                     let pad = " ".repeat(inner_w.saturating_sub(visible_width(&note)));
@@ -1787,6 +1824,11 @@ impl ChatView {
                     LineKind::Reasoning,
                     format!("{border_color}╰{}╯{reset}", "─".repeat(bot_dashes)),
                 ));
+                if nested {
+                    for (_, row) in &mut target[start..] {
+                        *row = layout.place(std::mem::take(row));
+                    }
+                }
             }
         };
 
@@ -1817,9 +1859,29 @@ impl ChatView {
                 continue;
             }
 
+            let section = self.work.at(i);
+            let header = section.filter(|s| s.first() == i);
+            let folded = section.is_some_and(|s| !s.open(expansion, last_user_idx));
+            let member = section.is_some_and(|s| s.hides(i));
+            let hidden = folded && member;
+            if hidden && header.is_none() { continue; }
+
+            // Failures stay visible when folded. When opened, they line up
+            // with the other tools. User steering and the answer stay outside.
+            let open = section.is_some() && !folded;
+            let nested = open && (member || block_of(line.kind) == Block::Work);
+            let assistant = (line.kind == LineKind::Assistant).then(|| extract_thinking_from_text(&line.text));
+            let inline = assistant.as_ref().and_then(|(thought, _)| thought.as_deref()).filter(|_| {
+                // A native thought before a previous tool belongs to
+                // that step. It must not hide a later inline thought.
+                !folded && !self.lines[current_turn_user_idx.min(i)..i].iter().rev()
+                    .take_while(|l| !matches!(l.kind, LineKind::Assistant | LineKind::Tool | LineKind::ToolError))
+                    .any(|l| l.kind == LineKind::Reasoning)
+            });
+
             // The row above may be on the other side of the settled boundary, or in the
             // cache: the question settles while its thinking is still live.
-            let blank = |row: &RenderLine| row.1.trim().is_empty();
+            let blank = |row: &RenderLine| row.1.trim().is_empty() || row.1 == work::GUIDE;
             let row_above_blank = if i < boundary {
                 // The row above is the last one drawn; with the cached rows in
                 // front, that is their last row.
@@ -1837,14 +1899,22 @@ impl ChatView {
             };
             let target = if i < boundary { &mut settled } else { &mut live };
             // A blank row between asking, working and answering.
-            let block = block_of(line.kind);
+            let body = if nested && line.kind == LineKind::Assistant { Block::Comment } else { block_of(line.kind) };
+            let block = if header.is_some() || (open && inline.is_some()) { Block::Work } else { body };
             if let Some(previous) = previous_block {
                 let crossing = previous != block && previous != Block::Other && block != Block::Other;
                 if crossing && row_above_blank == Some(false) {
-                    target.push((LineKind::System, String::new()));
+                    let inside = header.is_none() && nested && previous != Block::Ask;
+                    target.push((LineKind::System, if inside { work::GUIDE.to_owned() } else { String::new() }));
                 }
             }
             previous_block = Some(block);
+            if let Some(section) = header {
+                work_headers.push((i < boundary, target.len(), i));
+                target.push((LineKind::Tool, section.header(width, !folded)));
+                if hidden { continue; }
+                previous_block = Some(body);
+            }
             starts.push((i < boundary, target.len(), i, true));
             let is_last_turn = i >= last_user_idx;
             // A card the user opened or folded by clicking keeps that.
@@ -1863,7 +1933,7 @@ impl ChatView {
                 // server that interleaves may still add to it.
                 let answer_begun = self.streaming.is_some_and(|a| a > i && !self.lines[a].text.trim().is_empty());
                 let is_streaming = self.streaming_reasoning == Some(i) && !answer_begun;
-                push_reasoning(target, &line.text, line.reasoning_secs, is_streaming, is_expanded, line.full);
+                push_reasoning(target, i, &line.text, is_streaming, is_expanded, nested);
                 continue;
             }
 
@@ -1879,77 +1949,77 @@ impl ChatView {
                 continue;
             }
 
-            if line.kind == LineKind::Assistant {
-                let (think_opt, answer) = extract_thinking_from_text(&line.text);
-                if let Some(think_text) = think_opt {
-                    let slice_start = current_turn_user_idx.min(i);
-                    let has_native_reasoning = self.lines[slice_start..i]
-                        .iter()
-                        .any(|l| l.kind == LineKind::Reasoning);
-                    if !has_native_reasoning {
-                        let is_streaming = self.streaming == Some(i);
-                        push_reasoning(target, &think_text, line.reasoning_secs, is_streaming, is_expanded, line.full);
+            if let Some((thought, answer)) = &assistant {
+                let layout = work::StepLayout::new(width, nested, false);
+                if let Some(think_text) = inline {
+                    // A provider can send the last thought and the final
+                    // answer on one line. End the guide between the two.
+                    push_reasoning(target, i, think_text, self.streaming == Some(i), is_expanded, open);
+                    if open && !answer.is_empty() {
+                        target.push((LineKind::System, layout.place(String::new())));
+                        previous_block = Some(body);
                     }
-                    if answer.is_empty() {
-                        continue;
-                    }
-                    for chunk in render_markdown_text(&answer, width) {
-                        target.push((LineKind::Assistant, chunk));
-                    }
-                    continue;
-                } else {
-                    for chunk in render_markdown_text(&line.text, width) {
-                        target.push((LineKind::Assistant, chunk));
-                    }
-                    // A blinking caret where the next words will land.
-                    if self.streaming == Some(i) {
-                        if let Some((_, last)) = target.last_mut().filter(|(k, _)| *k == LineKind::Assistant) {
-                            if visible_width(last) < width && anim::blink_on(anim::now_ms()) {
-                                last.push_str("\x1b[38;2;225;175;95m▌\x1b[0m");
-                            }
+                }
+                if thought.is_some() && answer.is_empty() { continue; }
+                for chunk in render_markdown_text(answer, layout.width) {
+                    target.push((LineKind::Assistant, layout.place(chunk)));
+                }
+                // A blinking caret where the next words will land.
+                if thought.is_none() && self.streaming == Some(i) {
+                    if let Some((_, last)) = target.last_mut().filter(|(k, _)| *k == LineKind::Assistant) {
+                        if visible_width(last) < width && anim::blink_on(anim::now_ms()) {
+                            last.push_str("\x1b[38;2;225;175;95m▌\x1b[0m");
                         }
                     }
-                    continue;
                 }
+                continue;
             }
 
             if matches!(line.kind, LineKind::Tool | LineKind::ToolError | LineKind::Subagent) {
                 let has_card = !line.tool_calls.is_empty() || line.tool_name.is_some() || line.details.is_some();
-                let waiting = self.awaiting_user && self.open_tool == Some(i);
+                let waiting = self.awaiting_user == Some(i);
                 if is_expanded && has_card {
                     let at = target.len();
-                    let card = render_tool_line_card(line, width, waiting);
+                    let layout = work::StepLayout::new(width, nested, false);
+                    let card = render_tool_line_card(line, layout.width, waiting);
                     for (row, from, to, control) in card.zones {
                         let action = match control {
                             tool_views::CardControl::Close => ToolAction::Close(i),
                             tool_views::CardControl::Copy => ToolAction::Copy(i),
                             tool_views::CardControl::Arguments => ToolAction::Arguments(i),
                         };
-                        tool_zones.push((i < boundary, ToolActionZone { row: at + row, from, to, action }));
+                        tool_zones.push((i < boundary, ToolActionZone {
+                            row: at + row, from: from + layout.inset, to: to + layout.inset, action,
+                        }));
                     }
                     if let Some(cut) = card.cut { tool_cuts.push((i < boundary, at + cut, i)); }
-                    target.extend(card.lines);
+                    target.extend(card.lines.into_iter().map(|(kind, row)| (kind, layout.place(row))));
                     continue;
                 }
                 if !line.tool_calls.is_empty() {
                     // Exactly one row, including failures: detail stays in the
                     // card rather than wrapping the collapsed summary.
-                    target.push((line.kind, tool_cards::compact_row(line, waiting, width)));
+                    let elapsed = line.tool_calls.last().filter(|call| call.is_running && !waiting)
+                        .and_then(|call| self.work.running_time(&call.id));
+                    let layout = work::StepLayout::new(width, nested, true);
+                    let row = tool_cards::compact_row(line, waiting, layout.width, elapsed);
+                    target.push((line.kind, layout.place(row)));
                     continue;
                 }
                 // Old tool notices without a retained call are ordinary text.
                 // Keep their error prose readable, rather than applying a
                 // fabricated call summary to a session diagnostic.
+                let layout = work::StepLayout::new(width, nested, false);
                 let plain = strip_ansi(&line.text);
-                if line.kind == LineKind::ToolError && visible_width(&plain) > width {
+                if line.kind == LineKind::ToolError && visible_width(&plain) > layout.width {
                     let indent = plain.chars().count() - plain.trim_start().chars().count();
                     let pad = " ".repeat(indent);
-                    for chunk in wrap(line.text.trim_start(), width.saturating_sub(indent).max(10)) {
-                        target.push((line.kind, format!("{pad}{chunk}")));
+                    for chunk in wrap(line.text.trim_start(), layout.width.saturating_sub(indent).max(1)) {
+                        target.push((line.kind, layout.place(format!("{pad}{chunk}"))));
                     }
                     continue;
                 }
-                target.push((line.kind, tool_views::clip_ellipsis(&line.text, width)));
+                target.push((line.kind, layout.place(tool_views::clip_ellipsis(&line.text, layout.width))));
                 continue;
             }
 
@@ -2001,7 +2071,7 @@ impl ChatView {
                 // A line can own no rows at all: an answer that was nothing but a
                 // think block, when reasoning has its own line already. There is
                 // nothing to fold and no row to put a click on.
-                if !foldable || *at >= rows.len() || rows[*at].1.trim().is_empty() {
+                if !foldable || *at >= end || rows[*at].1.trim().is_empty() {
                     continue;
                 }
                 // The header is the whole control: a click there folds or
@@ -2012,23 +2082,13 @@ impl ChatView {
                 if *control && matches!(rows[*at].0, LineKind::Reasoning | LineKind::Tool | LineKind::ToolError) {
                     owners[*at] = Some(Click::Fold(*i));
                 }
-                for row in *at..end.min(rows.len()) {
-                    let plain = strip_ansi(&rows[row].1);
-                    let is_cut = plain
-                        .trim_start()
-                        .trim_start_matches('│')
-                        .trim_start()
-                        .starts_with('\u{2026}');
-                    // Tool preview cuts are mapped by the renderer, not by
-                    // scanning output that may itself begin with an ellipsis.
-                    if self.lines[*i].kind != LineKind::Tool && self.lines[*i].kind != LineKind::ToolError
-                        && matches!(rows[row].0, LineKind::Reasoning) && is_cut
-                    {
-                        owners[row] = Some(Click::Expand(*i));
-                    }
-                }
             }
-            for (settled, row, i) in &tool_cuts {
+            for &(settled, row, i) in &work_headers {
+                if settled == settled_rows { owners[row] = Some(Click::Work(i)); }
+            }
+            // Use the exact rendered control, even inside nested frames.
+            // The body may itself contain a line starting with an ellipsis.
+            for (settled, row, i) in tool_cuts.iter().chain(&thought_cuts) {
                 if *settled == settled_rows && *row < owners.len() { owners[*row] = Some(Click::Expand(*i)); }
             }
             owners
@@ -2062,8 +2122,8 @@ impl ChatView {
                 } else {
                     (lines.len() + new_stable_rows, zones.len() + new_stable_zones)
                 };
-                let mut rows = lines.as_ref().clone();
-                rows.extend(settled.iter().cloned());
+                let mut rows = std::sync::Arc::unwrap_or_clone(lines);
+                rows.extend(settled);
                 let rows = std::sync::Arc::new(rows);
                 let mut all_owners = owners.as_ref().clone();
                 all_owners.extend(new_owners);
@@ -2079,6 +2139,7 @@ impl ChatView {
                     cache.boundary = boundary;
                     cache.width = width;
                     cache.expansion = expansion;
+                    cache.language = language;
                     cache.last_user_idx = last_user_idx;
                     cache.stable_boundary = stable_target;
                     cache.stable_rows = total_stable_rows;
@@ -2098,6 +2159,7 @@ impl ChatView {
                     cache.boundary = boundary;
                     cache.width = width;
                     cache.expansion = expansion;
+                    cache.language = language;
                     cache.last_user_idx = last_user_idx;
                     cache.stable_boundary = stable_target;
                     cache.stable_rows = new_stable_rows;
@@ -2124,7 +2186,7 @@ impl ChatView {
         line.is_expanded = Some(!shown);
         line.full = false;
         if shown { line.tool_arguments_open = false; }
-        *self.settled_cache.lock() = SettledRenderCache::default();
+        self.invalidate_from(i);
         true
     }
 
@@ -2138,7 +2200,7 @@ impl ChatView {
         // Keyboard expansion has no per-line override until the preview is clicked.
         line.is_expanded = Some(true);
         line.full = true;
-        *self.settled_cache.lock() = SettledRenderCache::default();
+        self.invalidate_from(i);
         true
     }
 
@@ -2221,7 +2283,7 @@ impl ChatView {
         if !has_arguments { return false; }
         line.tool_arguments_open = !line.tool_arguments_open;
         line.is_expanded = Some(true);
-        *self.settled_cache.lock() = SettledRenderCache::default();
+        self.invalidate_from(i);
         true
     }
 
@@ -2232,7 +2294,7 @@ impl ChatView {
         line.is_expanded = Some(false);
         line.full = false;
         line.tool_arguments_open = false;
-        *self.settled_cache.lock() = SettledRenderCache::default();
+        self.invalidate_from(i);
         true
     }
 
@@ -2291,7 +2353,7 @@ mod tests {
         let (settled, live) = chat.render_split(100, ReasoningExpansion::default());
         let text: Vec<String> = settled.iter().chain(live.iter()).map(|(_, l)| strip_ansi(l)).collect();
         let joined = text.join("\n");
-        assert!(joined.contains("Ran ls"), "{joined}");
+        assert!(joined.contains("Ran     ls"), "{joined}");
         assert!(!joined.contains("Running ls"), "{joined}");
         let user2 = text.iter().find(|l| l.contains("second")).unwrap();
         assert!(!user2.contains("answer two"), "stream leaked into the user line: {user2}");
@@ -2864,7 +2926,7 @@ mod tests {
         v.on_event(&LoopEvent::Done(flashagent_core::DoneReason::Completed));
         let (settled, live) = v.render_split(120, ReasoningExpansion::none());
         let rows: Vec<String> = settled.iter().chain(live.iter()).map(|(_, t)| strip_ansi(t)).collect();
-        let at = rows.iter().position(|row| row.contains("Thought:")).expect("a thought row");
+        let at = rows.iter().position(|row| row.contains("› Thought ")).expect("a thought row");
         assert!(v.owner_at(at).is_some(), "the thought row is not a fold target: {rows:?}");
         assert!(v.toggle_line(0, ReasoningExpansion::none()));
         let opened: String = v.render(120).iter().map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
@@ -3079,7 +3141,7 @@ mod tests {
                         name: "test".into(), id: "e".into(), is_error: false, result_len: 1, result: Some("ok".into()) });
         let (settled, live) = chat.render_split(110, ReasoningExpansion::none());
         let dump = settled.iter().chain(live.iter()).map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
-        assert!(dump.contains("Edited src/main.rs") && dump.contains("requested +2 -1"), "{dump}");
+        assert!(dump.contains("Edited  src/main.rs") && dump.contains("requested +2 -1"), "{dump}");
         assert!(!dump.contains("Add a second println to main"), "intent does not replace the compact facts");
         let (settled, live) = chat.render_split(110, ReasoningExpansion::all());
         let dump = settled.iter().chain(live.iter()).map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
@@ -3105,7 +3167,7 @@ mod tests {
             diff: Some("+    two\n".into()),
             elapsed_ms: Some(12),
         };
-        let body = render_single_tool_body(&call, false)
+        let body = render_single_tool_body(&call, &tool_cards::arguments(&call), false, 80)
             .iter()
             .map(|(_, text)| strip_ansi(text))
             .collect::<Vec<_>>()
@@ -3263,12 +3325,12 @@ ok".into()));
             let (settled, live) = v.render_split(100, ReasoningExpansion::none());
             settled.iter().chain(live.iter()).map(|(_, t)| crate::strip_ansi(t)).collect::<Vec<_>>()
         };
-        assert!(rows(&v).iter().any(|t| t.contains("Thinking:")), "a blank delta is not the answer yet");
+        assert!(rows(&v).iter().any(|t| t.contains("Thinking ")), "a blank delta is not the answer yet");
         v.on_event(&LoopEvent::TurnDelta("The answer".into()));
         let (settled, live) = v.render_split(100, ReasoningExpansion::none());
         let rows: Vec<String> = settled.iter().chain(live.iter()).map(|(_, t)| crate::strip_ansi(t)).collect();
-        assert!(rows.iter().any(|t| t.contains("Thought:")), "{rows:#?}");
-        assert!(!rows.iter().any(|t| t.contains("Thinking:")), "{rows:#?}");
+        assert!(rows.iter().any(|t| t.contains("› Thought ")), "{rows:#?}");
+        assert!(!rows.iter().any(|t| t.contains("Thinking ")), "{rows:#?}");
     }
 
     #[test]
@@ -3324,7 +3386,7 @@ hm".into()));
             settled.iter().chain(live.iter()).map(|(_, t)| crate::strip_ansi(t)).collect::<Vec<_>>()
         };
         let before = rows(&v);
-        let first_thought = before.iter().position(|t| t.contains("Thought:")).expect("a folded thought");
+        let first_thought = before.iter().position(|t| t.contains("› Thought ")).expect("a folded thought");
         // The answer next to it is not a card.
         let answer = before.iter().position(|t| t.contains("answer 1")).unwrap();
         assert!(v.owner_at(answer).is_none(), "an answer answers no click");
@@ -3951,7 +4013,7 @@ hm".into()));
         };
         // Folded first; the header opens the preview.
         let folded = rows(&v);
-        let header = folded.iter().position(|t| t.contains("Thought:")).expect("the thought is folded");
+        let header = folded.iter().position(|t| t.contains("› Thought ")).expect("the thought is folded");
         let Some(Click::Fold(i)) = v.owner_at(header) else { panic!("the header answers") };
         assert!(v.toggle_line(i, ReasoningExpansion::none()));
 
@@ -4100,6 +4162,40 @@ hm".into()));
     }
 
     #[test]
+    fn opening_a_search_once_shows_all_the_results_even_at_phone_width() {
+        let output = (1..=5).map(|n| format!(
+            "{n}. Guide {n}\nhttps://example.org/guide/{n}/a-long-section-name\n{}end-{n}\n\n",
+            "A paragraph about the guide. ".repeat(6)
+        )).collect::<String>();
+        for (name, args) in [
+            ("web", r#"{"action":" SEARCH ","q":"guide"}"#),
+            ("web_search", r#"{"query":"guide"}"#),
+        ] {
+            let mut chat = ChatView::default();
+            chat.tool_started(name, args, None);
+            chat.tool_finished(false, Some(&output));
+            let folded = tool_rows(&chat, 96, ReasoningExpansion::none());
+            let row = folded.iter().position(|line| line.contains("5 results")).unwrap();
+            let Some(Click::Fold(i)) = chat.owner_at(row) else { panic!("search must open") };
+            for width in [96, 44, 24] {
+                assert!(chat.toggle_line(i, false));
+                let rows = tool_rows(&chat, width, ReasoningExpansion::none());
+                assert!(rows.len() > BLOCK_PREVIEW_ROWS);
+                assert!(!(0..rows.len()).any(|r| matches!(chat.owner_at(r), Some(Click::Expand(_)))));
+                let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '│').collect::<String>();
+                assert!(compact(&rows.join("")).contains(&compact(&output)), "{name}, width {width}");
+                assert_eq!(chat.tool_copy_text(i).as_deref(), Some(output.as_str()));
+                assert!(chat.close_tool_card(i));
+            }
+        }
+
+        let mut page = ChatView::default();
+        page.tool_started("web", r#"{"action":"fetch","url":"https://example.org/"}"#, None);
+        page.tool_finished(false, Some(&output));
+        assert!(tool_rows(&page, 96, ReasoningExpansion::all()).iter().any(|row| row.contains("click to show all")));
+    }
+
+    #[test]
     fn full_tool_expansion_keeps_every_retained_shell_line_past_the_old_fifteen_line_cap() {
         let mut chat = ChatView::default();
         chat.push_user("check it");
@@ -4107,7 +4203,7 @@ hm".into()));
         let output = format!("exit code: 0\noutput:\n{}", (1..=45).map(|i| format!("retained shell line {i}")).collect::<Vec<_>>().join("\n"));
         chat.tool_finished(false, Some(&output));
         let folded = tool_rows(&chat, 100, ReasoningExpansion::none());
-        let header = folded.iter().position(|row| row.contains("Ran cargo test")).unwrap();
+        let header = folded.iter().position(|row| row.contains("Ran     cargo test")).unwrap();
         let Some(Click::Fold(i)) = chat.owner_at(header) else { panic!("the entire folded row opens its call") };
         assert!(chat.toggle_line(i, ReasoningExpansion::none()));
         let preview = tool_rows(&chat, 100, ReasoningExpansion::none());
@@ -4277,7 +4373,8 @@ hm".into()));
         assert!(unknown[0].ends_with("exit 0"), "{unknown:?}");
         assert!(chat.set_last_tool_elapsed_ms(3200));
         let measured = tool_rows(&chat, 80, ReasoningExpansion::none());
-        assert!(measured[0].ends_with("· 3.2s"), "{measured:?}");
+        assert!(measured[0].ends_with("  3.2s"), "{measured:?}");
+        assert_eq!(visible_width(&measured[0]), 78);
     }
 
     #[test]
@@ -4677,7 +4774,7 @@ mod bench_tmp {
         let n = 10_000;
         let t = Instant::now();
         for _ in 0..n {
-            let _ = render_single_tool_body(&call, false);
+            let _ = render_single_tool_body(&call, &tool_cards::arguments(&call), false, 80);
         }
         println!("tool card: {:.1} ms for {n} cards", t.elapsed().as_secs_f64() * 1000.0);
 

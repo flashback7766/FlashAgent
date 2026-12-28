@@ -1,6 +1,6 @@
 //! Compact transcript rows name the action, its exact target and the known
-//! outcome. Only adjacent successful filesystem reads/searches share a row;
-//! a command, change, failure or refusal always keeps its own card.
+//! outcome. In the main chat every call stays independently accessible.
+//! Compact panels may group adjacent successful filesystem reads/searches.
 
 use super::*;
 use crate::i18n::tr;
@@ -53,6 +53,20 @@ pub(crate) fn arguments(call: &ToolCallRecord) -> serde_json::Value {
     flashagent_llm::effective_args(&call.args_json, &call.name).unwrap_or_default()
 }
 
+pub(crate) fn is_web_search(name: &str, parsed: &serde_json::Value) -> bool {
+    name == "web_search" || (name == "web" && parsed["action"] == "search")
+}
+
+fn query_label(query: &str) -> String {
+    // Exact phrase operators are part of the query. Distinguish them from
+    // the quotes around the preview without changing what gets searched.
+    if query.contains('"') {
+        crate::i18n::tr_fill("'{query}'", &[("query", query)])
+    } else {
+        crate::i18n::tr_fill("\"{query}\"", &[("query", query)])
+    }
+}
+
 /// Nothing here shortens a path to its basename or rewrites a shell command.
 /// Width clipping belongs to the row, not to the retained facts.
 pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
@@ -63,13 +77,7 @@ pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
             let paths = call_paths(parsed);
             if paths.is_empty() { tr("file").to_string() } else { paths.join(", ") }
         }
-        "edit" => {
-            let mode = text("mode").unwrap_or("replace");
-            let paths = call_paths(parsed);
-            let what = if paths.is_empty() { tr("file").to_string() } else { paths.join(", ") };
-            format!("{mode} {what}")
-        }
-        "edit_file" | "write_file" | "patch_file" => {
+        "edit" | "edit_file" | "write_file" | "patch_file" => {
             let paths = call_paths(parsed);
             if paths.is_empty() { tr("file").to_string() } else { paths.join(", ") }
         }
@@ -90,7 +98,7 @@ pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
         "web" => {
             let action = text("action").unwrap_or("fetch");
             if action == "search" {
-                format!("\"{}\"", text("query").unwrap_or(""))
+                query_label(text("query").unwrap_or(""))
             } else if action == "request" {
                 format!("{} {}", text("method").unwrap_or("GET"), text("url").unwrap_or(""))
             } else {
@@ -123,7 +131,7 @@ pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
         }
         "glob" => format!("\"{}\"", text("pattern").unwrap_or("")),
         "list_dir" | "git_status" | "git_diff" => text("path").unwrap_or(".").to_string(),
-        "web_search" => format!("\"{}\"", text("query").unwrap_or("")),
+        "web_search" => query_label(text("query").unwrap_or("")),
         "web_fetch" => text("url").unwrap_or("").to_string(),
         "spawn_agent" => text("task").unwrap_or(tr("task")).to_string(),
         "ask_user" => {
@@ -182,7 +190,8 @@ fn action(name: &str, parsed: &serde_json::Value, state: CallState) -> String {
     if state == CallState::Waiting {
         return match name {
             "run_shell" => tr("Waiting to run").to_string(),
-            "edit_file" | "patch_file" => tr("Waiting to edit").to_string(),
+            "edit" if parsed["mode"] == "write" => tr("Waiting to write").to_string(),
+            "edit" | "edit_file" | "patch_file" => tr("Waiting to edit").to_string(),
             "write_file" => tr("Waiting to write").to_string(),
             "ask_user" => tr("Asking user:").to_string(),
             _ => format!("{} {name}", tr("Waiting on")),
@@ -277,14 +286,59 @@ pub(crate) fn not_run_note(result: &str) -> Option<&'static str> {
     }
 }
 
-fn failure_reason(result: &str) -> Option<String> {
+fn failure_line(result: &str) -> Option<&str> {
     let mut line = result.lines().map(str::trim).find(|line| !line.is_empty())?;
     while let Some(rest) = ["error:", "Error:", "edit:", "write:", "run_shell:"]
         .iter().find_map(|prefix| line.strip_prefix(prefix))
     {
         line = rest.trim_start();
     }
-    Some(crate::tool_views::clip_ellipsis(line, 72))
+    (!line.is_empty()).then_some(line)
+}
+
+fn failure_reason(result: &str) -> Option<String> {
+    failure_line(result).map(|line| crate::tool_views::clip_ellipsis(line, 72))
+}
+
+/// The filesystem tool includes its action and path in the diagnostic.
+/// Remove only a verb and a complete path already shown in this header.
+/// A second path, a partial batch and a nested error carry new information.
+fn call_failure(name: &str, parsed: &serde_json::Value, result: &str) -> Option<String> {
+    let line = failure_line(result)?;
+    let repeated = match name {
+        "read" | "read_file" => line.strip_prefix("read "),
+        "list_dir" => line.strip_prefix("list "),
+        "search" if parsed["mode"] == "list" => line.strip_prefix("list "),
+        "write_file" => line.strip_prefix("write "),
+        "edit" if parsed["mode"] == "write" => line.strip_prefix("write "),
+        _ => None,
+    };
+    let reason = repeated.and_then(|rest| {
+        if parsed["files"].is_array() { return None; }
+        let path = parsed["path"].as_str().filter(|p| !p.is_empty())?;
+        rest.strip_prefix(path)?.strip_prefix(": ").filter(|s| !s.is_empty())
+    });
+    // These diagnostics come from fs_tools::io_error. Translate only the
+    // header of a matching read. The copy action and the model keep the
+    // original diagnostic, including the exact spelling of a suggestion.
+    if let (Some(text), "read" | "read_file") = (reason, name) {
+        if text == "no such file" {
+            return Some(tr("no such file").to_string());
+        }
+        if let Some(near) = text.strip_prefix("no such file (did you mean ").and_then(|s| s.strip_suffix("?)")) {
+            let message = tr("no such file (did you mean {near}?)").replace("{near}", near);
+            return Some(crate::tool_views::clip_ellipsis(&message, 72));
+        }
+    }
+    Some(crate::tool_views::clip_ellipsis(reason.unwrap_or(line), 72))
+}
+
+/// Only the shell wrapper's first line can indicate the command status.
+/// The partial output of a timeout can itself include another exit code.
+pub fn shell_exit_code(content: &str) -> Option<i32> {
+    let first = content.lines().next()?.trim();
+    let status = first.strip_prefix("error: ").unwrap_or(first);
+    status.strip_prefix("exit code:")?.trim().parse().ok()
 }
 
 fn change_size(added: usize, deleted: usize) -> Option<String> {
@@ -348,23 +402,41 @@ fn requested_edits(parsed: &serde_json::Value) -> (usize, usize, Option<String>)
 enum Outcome {
     Text(String),
     Change(String),
+    SearchCount(usize),
+    SearchFailure(flashagent_core::WebFailure),
+}
+
+fn web_failure_label(failure: flashagent_core::WebFailure) -> &'static str {
+    use flashagent_core::WebFailure;
+    match failure {
+        WebFailure::Settings => tr("check settings"),
+        WebFailure::Disabled => tr("turned off"),
+        WebFailure::Cancelled => tr("cancelled"),
+        WebFailure::Busy => tr("service busy"),
+        WebFailure::TimeLimit => tr("time limit"),
+        WebFailure::Challenge => tr("bot check"),
+        WebFailure::RateLimit => tr("rate limit"),
+        WebFailure::Unavailable => tr("unavailable"),
+    }
 }
 
 impl Outcome {
-    fn text(&self) -> &str {
-        match self {
-            Self::Text(text) | Self::Change(text) => text,
-        }
-    }
-
     fn is_change(&self) -> bool {
         matches!(self, Self::Change(_))
     }
 
+    fn is_search(&self) -> bool {
+        matches!(self, Self::SearchCount(_) | Self::SearchFailure(_))
+    }
+
     /// The outcome as it goes into a row: diff sizes are coloured, text is not.
     fn styled(&self) -> String {
-        let text = one_line(self.text());
-        if self.is_change() { colored_size(&text) } else { text }
+        match self {
+            Self::Text(text) => one_line(text),
+            Self::Change(text) => colored_size(&one_line(text)),
+            Self::SearchCount(n) => crate::text::plural(*n, "result", "results"),
+            Self::SearchFailure(reason) => web_failure_label(*reason).to_owned(),
+        }
     }
 }
 
@@ -377,18 +449,28 @@ fn outcome(call: &ToolCallRecord, parsed: &serde_json::Value) -> Option<Outcome>
     }
     let result = call.result.as_deref();
     if call.name == "run_shell" {
-        let code = result.and_then(|text| text.lines().find_map(|line| {
-            line.trim().strip_prefix("exit code:")?.trim().parse::<i32>().ok()
-        }));
-        if let Some(code) = code {
+        if let Some(n) = crate::work::passed_tests(call, parsed) {
+            return Some(Outcome::Text(crate::i18n::tr_fill("{n} passed", &[("n", &n.to_string())])));
+        }
+        if let Some(code) = result.and_then(shell_exit_code) {
             return Some(Outcome::Text(format!("{} {code}", tr("exit"))));
         }
     }
     if call.is_error {
-        return result.and_then(failure_reason).map(Outcome::Text);
+        if let Some(reason) = result.and_then(|s| flashagent_core::WebFailure::from_tool_error(&call.name, s)) {
+            return Some(if is_web_search(&call.name, parsed) {
+                Outcome::SearchFailure(reason)
+            } else {
+                Outcome::Text(web_failure_label(reason).to_owned())
+            });
+        }
+        return result.and_then(|text| call_failure(&call.name, parsed, text)).map(Outcome::Text);
     }
     if local_control(&call.name, parsed) {
         return None;
+    }
+    if is_web_search(&call.name, parsed) {
+        return result.and_then(flashagent_tools::web::result_count).map(Outcome::SearchCount);
     }
     if call.name == "run_shell" {
         // Shell output is not a list of lines to count; without an exit code
@@ -444,14 +526,31 @@ struct Summary {
     elapsed_ms: Option<u64>,
 }
 
+/// Keep both quotes around a shortened search. The full query remains in
+/// the tool record, even if there is no room for a preview.
+fn clip_query(target: &str, width: usize) -> String {
+    if width < 3 { return String::new(); }
+    for (open, close) in [('"', '"'), ('«', '»'), ('\'', '\'')] {
+        if let Some(inner) = target.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
+            return format!("{open}{}{close}", crate::tool_views::clip_ellipsis(inner, width - 2));
+        }
+    }
+    crate::tool_views::clip_ellipsis(target, width)
+}
+
 impl Summary {
-    fn row(&self, width: usize, animated: bool) -> String {
+    /// With no width this is the unwrapped semantic transcript, including
+    /// the full target. Layout and animation belong only to terminal rows.
+    fn row(&self, columns: Option<usize>, running: Option<std::time::Duration>) -> String {
+        let animated = columns.is_some();
+        let width = columns.map_or(usize::MAX, crate::content_width);
         let mark = self.state.marker(animated);
         let colour = self.state.colour();
-        let action = one_line(&self.action);
+        let mut action = one_line(&self.action);
+        let search = self.outcome.as_ref().filter(|o| o.is_search());
+        let result_colour = if self.state == CallState::Failed { FAILED } else { MUTED };
         let mut suffix = String::new();
         if let Some(result) = &self.outcome {
-            let result_colour = if self.state == CallState::Failed { FAILED } else { MUTED };
             let shown = result.styled();
             if result.is_change() {
                 suffix.push_str(&format!(" {FAINT}·{OFF} {shown}"));
@@ -459,19 +558,47 @@ impl Summary {
                 suffix.push_str(&format!(" {FAINT}·{OFF} {result_colour}{shown}{OFF}"));
             }
         }
-        if let Some(ms) = self.elapsed_ms {
-            let elapsed = crate::goal::human_duration(std::time::Duration::from_millis(ms));
-            suffix.push_str(&format!(" {FAINT}·{OFF} {FAINT}{elapsed}{OFF}"));
+        let elapsed = running.or_else(|| self.elapsed_ms.map(std::time::Duration::from_millis));
+        let action_colour = if animated { colour } else { MUTED };
+        let marker = format!("  {FAINT}›{OFF} {colour}{mark}{OFF} ");
+        if let Some(result) = search {
+            let room = width.saturating_sub(visible_width(&marker) + visible_width(&suffix));
+            if visible_width(&action) + 8 > room {
+                action = if self.state == CallState::Failed { tr("Web") } else { tr("Web search:") }.into();
+            }
+            if visible_width(&action) + 4 > room { action = tr("Web").into(); }
+            if visible_width(&action) > room {
+                // At phone widths recover the separator cells before
+                // giving up any part of a result count or a failure reason.
+                let status = result.styled();
+                suffix = if visible_width(&action) <= room + 2 {
+                    format!(" {result_colour}{status}{OFF}")
+                } else {
+                    action.clear();
+                    format!("{result_colour}{status}{OFF}")
+                };
+            }
         }
-        let prefix = format!("  {FAINT}›{OFF} {colour}{mark}{OFF} {MUTED}{action}{OFF}");
+        let prefix = format!("{marker}{action_colour}{action}{OFF}");
         let mut target = one_line(&self.target);
         let available = width.saturating_sub(visible_width(&prefix));
         if !target.is_empty() {
-            if visible_width(&suffix) + 8 > available { suffix = crate::tool_views::clip_ellipsis(&suffix, available / 2); }
-            let room = available.saturating_sub(visible_width(&suffix) + 1);
-            target = format!(" {STRONG}{}{OFF}", crate::tool_views::clip_ellipsis(&target, room));
+            if search.is_none() && visible_width(&suffix) + 8 > available {
+                suffix = crate::tool_views::clip_ellipsis(&suffix, available / 2);
+            }
+            let room = available.saturating_sub(visible_width(&suffix));
+            let aligned = 14usize.saturating_sub(visible_width(&prefix)).max(1);
+            let gap = if animated && width >= 48 && visible_width(&target) + aligned <= room { aligned } else { 1 };
+            let budget = room.saturating_sub(gap);
+            let clipped = if search.is_some() { clip_query(&target, budget) } else { crate::tool_views::clip_ellipsis(&target, budget) };
+            target = if clipped.is_empty() { String::new() } else { format!("{:gap$}{STRONG}{clipped}{OFF}", "") };
         }
-        crate::tool_views::clip_ellipsis(&format!("{prefix}{target}{suffix}"), width)
+        let row = format!("{prefix}{target}{suffix}");
+        if animated {
+            crate::work::timed_row(&row, width, elapsed)
+        } else {
+            row
+        }
     }
 }
 
@@ -493,7 +620,7 @@ pub(crate) fn preparing_row(name: &str, args: &str, bytes: usize, width: usize) 
         outcome: size.map(Outcome::Text),
         elapsed_ms: None,
     };
-    summary.row(width, true)
+    summary.row(Some(width), None)
 }
 
 /// What is being written, in the words of the tool it will become.
@@ -533,9 +660,21 @@ fn partial_field<'a>(args: &'a str, key: &str) -> Option<&'a str> {
 
 fn call_summary(call: &ToolCallRecord, waiting: bool) -> Summary {
     let parsed = arguments(call);
+    let state = call.state(waiting);
+    // A batch may return successfully with an error for one of its files.
+    // Keep the actual result intact and show that failure in its own row.
+    if let Some(count) = failed_reads(call).filter(|_| state == CallState::Done) {
+        return Summary {
+            state: CallState::Failed,
+            action: action(&call.name, &parsed, state),
+            target: target(&call.name, &parsed),
+            outcome: Some(Outcome::Text(tr("{failed} failed").replace("{failed}", &count.to_string()))),
+            elapsed_ms: call.elapsed_ms,
+        };
+    }
     Summary {
-        state: call.state(waiting),
-        action: action(&call.name, &parsed, call.state(waiting)),
+        state,
+        action: action(&call.name, &parsed, state),
         target: target(&call.name, &parsed),
         outcome: outcome(call, &parsed),
         elapsed_ms: call.elapsed_ms,
@@ -547,7 +686,11 @@ pub(crate) fn call_title(call: &ToolCallRecord, waiting: bool) -> String {
     let state = summary.state;
     let action = one_line(&summary.action);
     let tool = one_line(&call.name);
-    let label = if action.ends_with(&tool) { action } else { format!("{action} {FAINT}·{OFF} {MUTED}{tool}") };
+    let label = if action.ends_with(&tool) || summary.outcome.as_ref().is_some_and(Outcome::is_search) {
+        action.trim_end_matches(':').to_string()
+    } else {
+        format!("{action} {FAINT}·{OFF} {MUTED}{tool}")
+    };
     let mut title = format!("{}{}{OFF} {MUTED}{label}{OFF}", state.colour(), state.marker(true));
     if !summary.target.is_empty() {
         title.push_str(&format!(" {FAINT}·{OFF} {STRONG}{}{OFF}", one_line(&summary.target)));
@@ -556,7 +699,7 @@ pub(crate) fn call_title(call: &ToolCallRecord, waiting: bool) -> String {
         title.push_str(&format!(" {FAINT}·{OFF} {MUTED}{}{OFF}", result.styled()));
     }
     if let Some(ms) = summary.elapsed_ms {
-        title.push_str(&format!(" {FAINT}· {}{OFF}", crate::goal::human_duration(std::time::Duration::from_millis(ms))));
+        title.push_str(&format!(" {FAINT}· {}{OFF}", crate::work::duration(std::time::Duration::from_millis(ms))));
     }
     title
 }
@@ -565,11 +708,16 @@ fn is_explore(name: &str) -> bool {
     matches!(name, "read" | "read_file" | "outline_file" | "search" | "list_dir" | "glob" | "grep")
 }
 
-fn has_problem(call: &ToolCallRecord) -> bool {
-    call.is_error || call.result.as_deref().is_some_and(|result| {
-        not_run_note(result).is_some() || (result.lines().any(crate::tool_views::is_file_separator)
-            && result.lines().any(|line| line.trim_start().starts_with("error:")))
-    })
+fn failed_reads(call: &ToolCallRecord) -> Option<usize> {
+    if !matches!(call.name.as_str(), "read" | "read_file") { return None; }
+    let result = call.result.as_deref()?;
+    if !crate::tool_views::is_file_separator(result.lines().next()?) { return None; }
+    let count = result.lines().filter(|line| line.trim_start().starts_with("error:")).count();
+    (count > 0).then_some(count)
+}
+
+pub(crate) fn has_problem(call: &ToolCallRecord) -> bool {
+    call.is_error || call.result.as_deref().and_then(not_run_note).is_some() || failed_reads(call).is_some()
 }
 
 fn exploration_counts(calls: &[ToolCallRecord]) -> (usize, usize) {
@@ -612,15 +760,23 @@ fn line_summary(line: &ChatLine, waiting: bool) -> Option<Summary> {
     Some(Summary { state, action: format!("{action} {}", counts.join(", ")), target: targets, outcome, elapsed_ms })
 }
 
-pub(crate) fn compact_row(line: &ChatLine, waiting: bool, width: usize) -> String {
-    line_summary(line, waiting).map_or_else(|| crate::tool_views::clip_ellipsis(&line.text, width), |summary| summary.row(width, true))
+pub(crate) fn compact_row(
+    line: &ChatLine,
+    waiting: bool,
+    width: usize,
+    running: Option<std::time::Duration>,
+) -> String {
+    line_summary(line, waiting).map_or_else(
+        || crate::tool_views::clip_ellipsis(&line.text, width),
+        |summary| summary.row(Some(width), running),
+    )
 }
 
 pub(crate) fn group_title(line: &ChatLine, waiting: bool) -> String {
     let Some(summary) = line_summary(line, waiting) else { return one_line(&line.text) };
     let mut title = format!("{}{}{OFF} {MUTED}{}{OFF}", summary.state.colour(), summary.state.marker(true), summary.action);
     if let Some(ms) = summary.elapsed_ms {
-        title.push_str(&format!(" {FAINT}· {}{OFF}", crate::goal::human_duration(std::time::Duration::from_millis(ms))));
+        title.push_str(&format!(" {FAINT}· {}{OFF}", crate::work::duration(std::time::Duration::from_millis(ms))));
     }
     title
 }
@@ -654,7 +810,7 @@ fn sync_line(line: &mut ChatLine) {
     });
     line.kind = if line.tool_calls.iter().any(|call| call.state(false) == CallState::Failed) { LineKind::ToolError } else { LineKind::Tool };
     if let Some(summary) = line_summary(line, false) {
-        line.text = summary.row(usize::MAX, false);
+        line.text = summary.row(None, None);
     }
 }
 
@@ -691,7 +847,7 @@ impl ChatView {
             name: name.to_string(), args_json: args_json.to_string(), result: None,
             is_error: false, is_running: true, added, deleted, diff, elapsed_ms: None,
         };
-        let fold = is_explore(name) && self.lines.last().is_some_and(|line| {
+        let fold = !self.work.tracking() && is_explore(name) && self.lines.last().is_some_and(|line| {
             line.kind == LineKind::Tool && matches!(&line.tool_group, Some(ToolGroupKind::Explore { .. }))
                 && !line.tool_calls.is_empty()
                 && line.tool_calls.iter().all(|call| is_explore(&call.name) && !call.is_running && !has_problem(call))
@@ -700,7 +856,7 @@ impl ChatView {
             let i = self.lines.len() - 1;
             self.lines[i].tool_calls.push(call);
             sync_line(&mut self.lines[i]);
-            self.invalidate_tool_cache(i);
+            self.invalidate_from(i);
             self.needs_reprint = true;
         } else {
             let mut line = ChatLine::new(LineKind::Tool, "");
@@ -708,7 +864,9 @@ impl ChatView {
             sync_line(&mut line);
             self.lines.push(line);
         }
-        self.open_tool = Some(self.lines.len() - 1);
+        let i = self.lines.len() - 1;
+        self.open_tool = Some(i);
+        self.work.tool_started(id, i);
     }
 
     /// The line and slot a call id still occupies, searching the newest rows
@@ -735,20 +893,23 @@ impl ChatView {
     /// whatever order the work comes back, and each answer belongs to its own
     /// call.
     pub(crate) fn tool_finished_id(&mut self, id: &str, is_error: bool, result: Option<&str>) {
-        self.streaming = None;
-        self.streaming_reasoning = None;
-        let located = self.find_running(id).or_else(|| {
-            self.open_tool.take().map(|i| (i, self.lines[i].tool_calls.len().saturating_sub(1)))
-        });
+        let located = if id.is_empty() {
+            self.open_tool.and_then(|i| {
+                let calls = &self.lines.get(i)?.tool_calls;
+                calls.iter().rposition(|c| c.is_running).map(|k| (i, k))
+            })
+        } else {
+            // A duplicate or late finish must never complete the next call,
+            // or stop an unrelated answer that is already streaming.
+            self.find_running(id)
+        };
         let Some((i, k)) = located else { return };
         if self.open_tool == Some(i) {
             self.open_tool = None;
         }
-        if i >= self.lines.len() || k >= self.lines[i].tool_calls.len() {
-            return;
-        }
         let last = k + 1 == self.lines[i].tool_calls.len();
         let call = &mut self.lines[i].tool_calls[k];
+        call.elapsed_ms = self.work.tool_elapsed(id);
         call.is_running = false;
         call.is_error = is_error;
         call.result = result.map(crate::cap_tool_result);
@@ -764,7 +925,7 @@ impl ChatView {
             self.needs_reprint = true;
         }
         sync_line(&mut self.lines[i]);
-        self.invalidate_tool_cache(i);
+        self.invalidate_from(i);
     }
 
     /// A caller can attach a measured execution time without starting a
@@ -774,16 +935,10 @@ impl ChatView {
         let Some(call) = self.lines[i].tool_calls.last_mut() else { return false };
         call.elapsed_ms = Some(elapsed_ms);
         sync_line(&mut self.lines[i]);
-        self.invalidate_tool_cache(i);
+        self.invalidate_from(i);
         true
     }
 
-    fn invalidate_tool_cache(&self, i: usize) {
-        let mut cache = self.settled_cache.lock();
-        if cache.boundary > i {
-            *cache = SettledRenderCache::default();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -850,6 +1005,67 @@ mod tests {
     }
 
     #[test]
+    fn web_search_shows_results_instead_of_output_lines() {
+        let mut search = started("web", r#"{"action":" SEARCH ","q":"Rust docs"}"#);
+        search.tool_finished(false, Some("1. Book\nhttps://example.org/book\n\n\n2. Docs\nhttps://example.org/docs\nDetails\n\n"));
+        assert_eq!(text_of(&search), "  › √ Searched web: \"Rust docs\" · 2 results");
+        let mut empty = started("web", r#"{"action":"search","query":"no hits"}"#);
+        empty.tool_finished(false, Some("no results"));
+        assert!(text_of(&empty).ends_with("· 0 results"));
+        let mut failed = started("web", r#"{"action":"search","query":"rust"}"#);
+        failed.tool_finished(true, Some("error: search unavailable (HTTP 429)"));
+        assert!(!text_of(&failed).contains("0 results"));
+        let mut old = started("web_search", r#"{"query":"rust"}"#);
+        old.tool_finished(false, Some("1. Rust\nhttps://rust-lang.org/\nLanguage\n"));
+        assert!(text_of(&old).ends_with("· 1 result"));
+    }
+
+    #[test]
+    fn search_failures_keep_the_reason_and_balanced_query_without_changing_copy() {
+        for (diagnostic, label) in [
+            ("search: check FLASHAGENT_SEARCH_PROVIDERS and the Brave key. No query sent.", "check settings"),
+            ("search unavailable (DuckDuckGo: bot check, paused for 600s).", "bot check"),
+            ("search unavailable (Mwmbl: HTTP 429, paused for 300s).", "rate limit"),
+            ("search unavailable (Firecrawl: network error, paused for 20s).", "unavailable"),
+            ("search: time limit reached. Do not repeat immediately.", "time limit"),
+        ] {
+            let mut chat = started("web", r#"{"action":"search","query":"Rust language documentation and examples"}"#);
+            let result = format!("error: {diagnostic}");
+            chat.tool_finished(true, Some(&result));
+            let line = chat.lines.last().unwrap();
+            for width in 24..=108 {
+                let row = strip_ansi(&compact_row(line, false, width, None));
+                assert!(visible_width(&row) <= width && row.contains('×'), "{width}: {row}");
+                assert_eq!(row.matches('"').count() % 2, 0, "{width}: {row}");
+                assert!(row.ends_with(label), "{width}: {row}");
+                if width == 44 { assert!(row.contains("\"Rust"), "{row}"); }
+            }
+            assert_eq!(chat.tool_copy_text(0).as_deref(), Some(result.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_narrow_search_keeps_the_count_and_balances_the_quoted_query() {
+        let mut chat = started("web", r#"{"action":"search","query":"Rust documentation and examples"}"#);
+        chat.tool_finished(false, Some("1. Book\nhttps://example.org/book\n\n2. Docs\nhttps://example.org/docs\n"));
+        let line = chat.lines.last().unwrap();
+        for width in 23..=92 {
+            let row = strip_ansi(&compact_row(line, false, width, None));
+            assert!(visible_width(&row) <= width, "{width}: {row}");
+            assert!(row.ends_with("2 results"), "{width}: {row}");
+            assert_eq!(row.matches('"').count() % 2, 0, "{width}: {row}");
+        }
+        let title = strip_ansi(&call_title(&line.tool_calls[0], false));
+        assert!(title.contains("Rust documentation and examples"));
+        assert!(title.contains("2 results") && !title.contains("· web ·"), "{title}");
+        assert_eq!(clip_query("«документация Python»", 8), "«докум…»");
+        assert_eq!(query_label("\"Python 3\" docs"), "'\"Python 3\" docs'");
+        assert_eq!(clip_query("'\"Python 3\" docs'", 8), "'\"Pyth…'");
+        assert_eq!(clip_query("\"日本語の例\"", 5), "\"日…\"");
+        assert_eq!(clip_query("\"日本語の例\"", 2), "");
+    }
+
+    #[test]
     fn a_compact_row_states_the_action_exact_target_and_known_count_or_exit() {
         let mut read = started("read_file", r#"{"header":"Inspect settings","file_path":"src/config.rs"}"#);
         assert_eq!(text_of(&read), "  › ◦ Reading src/config.rs");
@@ -864,6 +1080,36 @@ mod tests {
         edit.tool_started("edit_file", r#"{"path":"src/config.rs","edits":[]}"#, Some("--- a\n+++ b\n-old\n+new\n+extra".into()));
         edit.tool_finished(false, Some("applied"));
         assert_eq!(text_of(&edit), "  › √ Edited src/config.rs · +2 -1");
+    }
+
+    #[test]
+    fn a_file_error_names_its_target_once_and_preserves_the_raw_result() {
+        let path = r"C:\long path\資料.rs";
+        let args = serde_json::json!({"path":path}).to_string();
+        let mut read = started("read", &args);
+        let raw = format!("error: read {path}: no such file (did you mean 資料2.rs?)\nmore details");
+        read.tool_finished(true, Some(&raw));
+        let compact = text_of(&read);
+        assert_eq!(compact.matches(path).count(), 1, "{compact}");
+        assert!(compact.ends_with("· no such file (did you mean 資料2.rs?)"), "{compact}");
+        assert_eq!(read.tool_copy_text(0).as_deref(), Some(raw.as_str()));
+        let mut other = started("read", &args);
+        other.tool_finished(true, Some(&format!("error: read {path}.bak: denied")));
+        assert!(text_of(&other).ends_with(&format!("read {path}.bak: denied")));
+        let mut batch = started("read", r#"{"files":[{"path":"a"},{"path":"b"}]}"#);
+        batch.tool_finished(true, Some("error: read a: denied"));
+        assert!(text_of(&batch).contains("read a: denied"));
+    }
+
+    #[test]
+    fn shell_output_cannot_turn_a_timeout_into_a_zero_exit_status() {
+        let mut timed_out = started("run_shell", r#"{"command":"build"}"#);
+        timed_out.tool_finished(true, Some("error: timeout after 30s\npartial output:\nexit code: 0"));
+        let title = text_of(&timed_out);
+        assert!(title.contains("timeout after 30s") && !title.contains("exit 0"), "{title}");
+        let mut failed = started("run_shell", r#"{"command":"build"}"#);
+        failed.tool_finished(true, Some("error: exit code: 7\noutput:\nexit code: 0"));
+        assert!(text_of(&failed).ends_with("· exit 7"), "{}", text_of(&failed));
     }
 
     #[test]
@@ -935,6 +1181,8 @@ mod tests {
         chat.tool_started("read_file", r#"{"path":"d.rs"}"#, None);
         chat.tool_finished(false, Some("d"));
         assert_eq!(chat.lines.len(), 4, "partial batch errors stop grouping too");
+        let partial = strip_ansi(&chat.lines[2].text);
+        assert!(partial.contains("× Read") && partial.contains("1 failed"), "{partial}");
     }
 
     #[test]
@@ -951,7 +1199,7 @@ mod tests {
         let mut chat = started("read_file", r#"{"path":"日本語/非常に長い設定ファイル.rs"}"#);
         chat.tool_finished(true, Some(&format!("error: {}", "日".repeat(80))));
         for width in [0, 1, 8, 12, 24, 40, 80] {
-            let row = compact_row(&chat.lines[0], false, width);
+            let row = compact_row(&chat.lines[0], false, width, None);
             assert!(visible_width(&row) <= width, "{width}: {row:?}");
             assert!(!row.contains('\n'));
         }

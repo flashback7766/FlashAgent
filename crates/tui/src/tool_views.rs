@@ -250,6 +250,33 @@ pub(crate) fn section(text: &str) -> RenderLine {
     (LineKind::Tool, format!("{TEXT_MUTED}{text}{RESET}"))
 }
 
+/// The retained result is also the copy source. Reflow the description for
+/// this terminal only. Leave URLs whole for the card's lossless hard wrap.
+pub(crate) fn web_search_body(output: &str, width: usize) -> Vec<RenderLine> {
+    match flashagent_tools::web::result_count(output) {
+        None => return plain_body(output, false),
+        Some(0) => return vec![section(crate::i18n::tr("No results"))],
+        Some(_) => {}
+    }
+    let inner = card_width(width).saturating_sub(4).max(1);
+    let mut rows = Vec::new();
+    for group in output.trim().split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
+        if !rows.is_empty() { rows.push((LineKind::Tool, String::new())); }
+        for (i, line) in group.lines().enumerate() {
+            let plain = body_text(&crate::strip_ansi(line));
+            if i == 1 {
+                rows.push((LineKind::Tool, format!("{TEXT_READ}{plain}{RESET}")));
+                continue;
+            }
+            let colour = if i == 0 { TEXT_BRIGHT } else { TEXT_MUTED };
+            for wrapped in crate::text::wrap(&plain, inner) {
+                rows.push((LineKind::Tool, format!("{colour}{wrapped}{RESET}")));
+            }
+        }
+    }
+    rows
+}
+
 pub(crate) fn command_body(cwd: Option<&str>, cmd: &str, output: Option<&str>, state: CallState) -> Vec<RenderLine> {
     let mut lines = Vec::new();
     if let Some(cwd) = cwd.filter(|s| !s.is_empty()) {
@@ -467,6 +494,27 @@ mod tests {
         }
         assert_square(&preview, 80);
         assert_square(&full, 80);
+    }
+
+    #[test]
+    fn web_cards_reflow_excerpts_keep_the_entire_link_and_fall_back_for_old_records() {
+        let link = "https://example.org/a/long/documentation/path?lang=ru&view=all";
+        let result = format!("1. Rust Docs\n{link}\nRead this programming language guide with examples.\n\n2. Пример\nhttps://example.org/\nНачало работы с 🧑‍💻 и 東京.\n\n");
+        let rows = web_search_body(&result, 25);
+        let plain_rows: Vec<_> = rows.iter().map(|(_, row)| crate::strip_ansi(row)).collect();
+        assert_eq!(plain_rows[0], "1. Rust Docs");
+        assert_eq!(plain_rows[1], link);
+        assert_eq!(plain_rows[2], "Read this programming");
+        assert_eq!(plain_rows[3], "language guide with");
+        assert!(plain_rows.iter().any(|s| s == "2. Пример"));
+        for width in [17, 24, 44, 80, 160] {
+            let card = render_card("Web", web_search_body(&result, width), width, true, true, true);
+            assert_square(&card, width);
+            let text = plain(&card).replace(['│', ' ', '\n'], "");
+            assert!(text.contains(link) && text.contains("東京."), "{width}: {text}");
+        }
+        assert_eq!(web_search_body("old saved text", 25), plain_body("old saved text", false));
+        assert_eq!(web_search_body("no results", 25), [section("No results")]);
     }
 
     #[test]

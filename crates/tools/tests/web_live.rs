@@ -37,13 +37,7 @@ async fn call(name: &str, args: serde_json::Value) -> ToolOutput {
 #[ignore = "needs the internet"]
 async fn a_search_comes_back_with_results() {
     let out = call("web", serde_json::json!({ "action": "search", "query": "rust programming language" })).await;
-    if out.is_error {
-        // The free endpoint walls whole networks for a while, and a token does
-        // not change that. A walled search is a fact about the network, not a
-        // regression: the CI run with BRAVE_API_KEY is the strict one.
-        assert!(out.content.contains("did not return results"), "{}", out.content);
-        return;
-    }
+    // A blocked endpoint isn't a passing search. The fallback must return links.
     assert!(!out.is_error, "{}", out.content);
 
     assert!(out.content.starts_with("1. "), "no first result: {}", out.content);
@@ -63,14 +57,8 @@ async fn a_search_that_matches_nothing_says_so_instead_of_failing() {
     )
     .await;
     assert!(!out.content.is_empty(), "an empty answer is never acceptable");
-    if out.is_error {
-        // On some networks the free endpoint walls a query it dislikes. That is
-        // a search that did not happen, not a search that found nothing, and
-        // the model is told which one it was.
-        assert!(out.content.contains("did not return results"), "{}", out.content);
-    } else {
-        assert!(out.content.contains("no results"), "a matching failure must say so: {}", out.content);
-    }
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.content, "no results");
 }
 
 #[tokio::test]

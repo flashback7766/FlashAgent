@@ -4,6 +4,9 @@
 
 use std::path::Path;
 
+#[path = "support/ui_source.rs"]
+mod ui_source;
+
 /// Checked against the character maps of consola.ttf and CascadiaMono.ttf.
 const IN_BOTH_FONTS: &str = "«»¶·×—•…›←↑→↓∙√─│┌┐└┘├┤┬┴┼╭╮╯╰▀▄█▌■□▪▲▸►▼▾◊○●◦♦";
 
@@ -42,7 +45,7 @@ fn unescape(line: &str) -> String {
 fn drawn_symbols(path: &Path, found: &mut Vec<(char, String)>) {
     let text = std::fs::read_to_string(path).unwrap();
     // Tests may use anything; they are not drawn.
-    let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+    let code = ui_source::without_tests(&text);
     for (i, line) in code.lines().enumerate() {
         if line.trim_start().starts_with("//") {
             continue;
@@ -67,9 +70,9 @@ fn escapes_are_read_as_the_characters_they_name() {
 fn every_symbol_the_ui_draws_is_in_the_windows_console_fonts() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(root.join("src")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|e| e == "rs") {
+    for path in ui_source::sources() {
+        // The translation collector is itself a test-only module.
+        if path != root.join("src/untranslated.rs") {
             drawn_symbols(&path, &mut found);
         }
     }
@@ -79,4 +82,19 @@ fn every_symbol_the_ui_draws_is_in_the_windows_console_fonts() {
     // character that renders as a box on half the terminals the app supports.
     drawn_symbols(&root.join("../tools/src/plan_tool.rs"), &mut found);
     assert!(found.is_empty(), "shown as a box in Consolas or Cascadia Mono: {found:?}");
+}
+
+#[test]
+fn guards_reach_live_text_after_test_modules_and_report_the_original_line() {
+    let code = r###"#[cfg(test)]
+mod earlier;
+fn visible() { say("alive"); }
+// #[cfg(test)] is only an example.
+#[cfg(test)]
+mod private { const TEXT: &str = r#"test" } quote"#; }
+fn later() { say("last"); }"###;
+    let filtered = ui_source::without_tests(code);
+    assert!(filtered.contains("alive"));
+    assert!(!filtered.contains("earlier") && !filtered.contains("private"));
+    assert!(filtered.lines().nth(6).unwrap().contains("last"));
 }

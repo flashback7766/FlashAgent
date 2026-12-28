@@ -283,7 +283,7 @@ const WEB_ACTION: Param = one_of(
     &["search", "fetch"],
 );
 const WEB_QUERY: Param = opt_str("query", "search: query");
-const WEB_COUNT: Param = opt_int("count", "search: result count (default 5)");
+const WEB_COUNT: Param = opt_int("count", "search: 1–20 results (default 5)");
 const WEB_URL: Param = opt_str("url", "fetch: http(s) URL");
 
 const SKILL_ACTION: Param = one_of("action", "Skill action", &["list", "run"]);

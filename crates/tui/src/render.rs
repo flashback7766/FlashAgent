@@ -98,12 +98,10 @@ pub(crate) struct Renderer {
     /// Screen row of the "more lines below" marker, when one is painted: a
     /// click there returns to the bottom, the way End does.
     scroll_marker: Option<usize>,
-    /// The close button's column in the open card's top row, when the card
-    /// drew one. `frame` measures it, `paint_layout` says which screen row
-    /// the card's top landed on.
-    overlay_close_col: Option<u16>,
-    /// (row, column) of the ✕ on screen, for a click.
-    overlay_close: Option<(usize, u16)>,
+    /// Half-open cell range in the overlay header, translated to screen
+    /// coordinates only if the header itself is on screen.
+    overlay_close_cols: Option<(u16, u16)>,
+    overlay_close: Option<(usize, u16, u16)>,
     /// The command popup's place on the last frame, when one was open.
     pub(crate) popup_rows: Option<PopupRows>,
     /// The plan box on screen: (first row, one past the last row, from
@@ -685,7 +683,7 @@ impl Renderer {
             status_model: None,
             mouse_at: None,
             scroll_marker: None,
-            overlay_close_col: None,
+            overlay_close_cols: None,
             overlay_close: None,
             popup_rows: None,
             plan_zone: None,
@@ -1785,6 +1783,7 @@ impl Renderer {
         let mut text_cursor: Option<u16> = None;
 
         let mut card_hits: Vec<CardHitRow> = Vec::new();
+        self.overlay_close_cols = None;
         if gate.pending().is_some() {
             let (idx, hits) = append_approval_card(&mut tail, gate, &st, width, height as usize, inner_w, &border_color, joined);
             input_line_idx = idx;
@@ -1801,10 +1800,10 @@ impl Renderer {
             // The composer turns into the open menu or screen.
             let first_overlay_line = tail.len();
             tail.extend(overlay.render(width, height as usize, st.overlay_hover, st.overlay_flash));
-            // Every card closes from its own corner: the top row's last dash
-            // becomes the ✕, and its cell is what a click there hits.
+            // Only an overlay maps this button to Esc. In the conversation
+            // or a permission prompt the same key has a different effect.
             if let Some(first) = tail.get_mut(first_overlay_line) {
-                self.overlay_close_col = with_close_button(&mut first.1, st.overlay_hover);
+                self.overlay_close_cols = with_close_button(&mut first.1, st.overlay_hover);
             }
             input_line_idx = tail.len().saturating_sub(1);
         } else {
@@ -2022,14 +2021,14 @@ impl Renderer {
         let (top, skipped) = placement(paint_start - popup_lines);
         PopupRows { top, skipped, count: popup_lines }
     });
-    // The ✕ lives on the card's first row, which a card taller than the screen
+    // The shortcut lives on the card's first row, which a card taller than the screen
     // takes off the top: a corner nobody can reach is not a button.
     self.overlay_close = self
         .card_rows
         .as_ref()
         .and_then(|rows| {
             let drawn = rows.lines.get(rows.first..)?.iter().position(|line| *line == Some(0))? + rows.first;
-            self.overlay_close_col.map(|col| (rows.top + drawn - rows.first, col))
+            self.overlay_close_cols.map(|(from, to)| (rows.top + drawn - rows.first, from, to))
         });
     // The transcript's own hover: the row under the pointer, when a click
     // there would reach a thought or a tool call, takes a quiet background:
@@ -2299,10 +2298,10 @@ impl Renderer {
         self.status_gauge.map(|(row, from, to)| (row, from as usize, to as usize))
     }
 
-    /// A press on the open card's ✕: it closes what Esc closes.
+    /// The whole displayed shortcut, including both brackets, invokes Esc.
     pub(crate) fn overlay_close_hit(&self, row: u16, column: u16) -> bool {
         match self.overlay_close {
-            Some((close_row, close_col)) => row as usize == close_row && (close_col..close_col + 2).contains(&column),
+            Some((close_row, from, to)) => row as usize == close_row && (from..to).contains(&column),
             None => false,
         }
     }
@@ -2326,25 +2325,38 @@ impl Renderer {
     }
 }
 
-/// The card's top border gives its last dash to a ✕: same width, one cell of
-/// the run now says click-here-to-close. Returns the ✕'s visible column.
-fn with_close_button(line: &mut String, hover: Option<(usize, u16)>) -> Option<u16> {
-    let corner = ['╮', '╯', '┤'].iter().filter_map(|c| line.rfind(*c)).max()?;
-    let dash = line[..corner].rfind('─')?;
-    let close_col = visible_width(&line[..dash]) as u16;
-    // The dash sits inside a colour escape; the ✕ keeps it for what follows.
-    let border = line[..dash].rfind("\x1b[").map(|at| {
-        let rest = &line[at..];
-        rest.split_once('m').map_or(String::new(), |(seq, _)| format!("{seq}m"))
-    });
-    let highlight = if hover.is_some_and(|(row, col)| row == 0 && (close_col..close_col + 2).contains(&col)) {
+/// Spend only the free dashes at the end of the border. An unusually
+/// long title can leave too little room for the full shortcut.
+fn with_close_button(line: &mut String, hover: Option<(usize, u16)>) -> Option<(u16, u16)> {
+    // /agents uses a straight rule instead of rounded corners. Its
+    // final cell serves as the border, just like the right corner.
+    let corner = line.rfind(['╮', '╯', '┤']).or_else(|| {
+        line.trim_end_matches("\x1b[0m").strip_suffix('─').map(str::len)
+    })?;
+    let before = &line[..corner];
+    let dashes = before.chars().rev().take_while(|c| *c == '─').count();
+    let (label, left, right) = match dashes {
+        0 => return None,
+        1..=4 => ("×", "", ""),
+        5 => ("[Esc]", "", ""),
+        6 => ("[Esc]", "", " "),
+        _ => ("[Esc]", " ", " "),
+    };
+    let size = visible_width(label);
+    let start = corner - (left.len() + size + right.len()) * '─'.len_utf8();
+    let from = (visible_width(&line[..start]) + left.len()) as u16;
+    let to = from + size as u16;
+    let border = line[..start].rfind("\x1b[").and_then(|at| {
+        line[at..start].split_once('m').map(|(seq, _)| format!("{seq}m"))
+    }).unwrap_or_default();
+    let highlight = if hover.is_some_and(|(row, col)| row == 0 && (from..to).contains(&col)) {
         "\x1b[7;1;38;2;245;230;205m"
     } else {
         "\x1b[1;38;2;225;175;95m"
     };
-    let styled = format!("{highlight}✕\x1b[0m{}", border.unwrap_or_default());
-    line.replace_range(dash..dash + '─'.len_utf8(), &styled);
-    Some(close_col)
+    let styled = format!("{left}{highlight}{label}\x1b[0m{border}{right}");
+    line.replace_range(start..corner, &styled);
+    Some((from, to))
 }
 
 impl App {
@@ -2360,7 +2372,11 @@ impl App {
             self.approval_review = ApprovalReview::default();
             self.approval_review.id = approval_id;
         }
-        self.chat.set_awaiting_user(approval_id.is_some() || cx.question_gate.pending().is_some());
+        if approval_id.is_some() {
+            cx.gate.mark_pending_call(&mut self.chat);
+        } else {
+            self.chat.set_awaiting_user(cx.question_gate.pending().is_some());
+        }
         self.show_progress(cx);
         // Read every frame, so leaving settings without saving restores the theme;
         // while Settings is open, the theme picked there is the one shown.
@@ -2774,24 +2790,44 @@ mod scrollbar_tests {
     }
 
     #[test]
-    fn the_close_button_takes_the_last_dash_of_the_top_border() {
+    fn the_escape_shortcut_preserves_the_border_and_every_displayed_cell_is_clickable() {
         let border = "\x1b[38;2;95;90;85m";
-        let mut line = format!("{border}╭─ \x1b[1;38;2;225;175;95mPick\x1b[0m {border}{}╮\x1b[0m", "─".repeat(20));
-        let width = visible_width(&line);
-        let original = line.clone();
-        let col = with_close_button(&mut line, None);
-        assert_eq!(col, Some(width as u16 - 2), "the cell before the corner");
-        assert_eq!(visible_width(&line), width, "the corner keeps the card's width");
-        assert!(line.contains('✕'), "{line:?}");
-        assert!(line.contains("95;90;85m╮"), "the corner keeps its border colour: {line:?}");
-        let mut hovered = original;
-        assert_eq!(with_close_button(&mut hovered, Some((0, col.unwrap()))), col);
-        assert!(hovered.contains("\x1b[7;1;"), "the close button must answer its own hover");
-        assert_eq!(visible_width(&hovered), width);
-        // A card whose top row is not a border gains nothing.
-        let mut text = "no card here".to_string();
-        assert_eq!(with_close_button(&mut text, None), None);
-        assert_eq!(text, "no card here");
+        let mut renderer = Renderer::new();
+        for dashes in [1, 4, 5, 6, 7, 20] {
+            let original = format!("{border}╭─ \x1b[1;38;2;225;175;95m日本語 · Меню\x1b[0m {border}{}╮\x1b[0m", "─".repeat(dashes));
+            let mut line = original.clone();
+            let (from, to) = with_close_button(&mut line, None).unwrap();
+            let key = if dashes >= 5 { "[Esc]" } else { "×" };
+            assert!(line.contains(key) && line.contains("日本語 · Меню"));
+            assert_eq!(visible_width(&line), visible_width(&original));
+            assert_eq!(to - from, visible_width(key) as u16);
+            assert_eq!(visible_width(line.split_once(key).unwrap().0), from as usize);
+            assert!(line.contains("95;90;85m╮") || line.contains("95;90;85m ╮"));
+            renderer.overlay_close = Some((3, from, to));
+            for col in from..to {
+                assert!(renderer.overlay_close_hit(3, col));
+                let mut highlighted = original.clone();
+                assert_eq!(with_close_button(&mut highlighted, Some((0, col))), Some((from, to)));
+                assert!(highlighted.contains("\x1b[7;1;"));
+                assert_eq!(visible_width(&highlighted), visible_width(&original));
+            }
+            assert!(!renderer.overlay_close_hit(3, from - 1));
+            assert!(!renderer.overlay_close_hit(3, to));
+            assert!(!renderer.overlay_close_hit(2, from));
+        }
+        let view = flashagent_tui::agents_view::AgentsView::new(&Default::default(), 70);
+        let mut heading = view.render(70, 24).remove(0).1;
+        let width = visible_width(&heading);
+        let (start, end) = with_close_button(&mut heading, None).expect("straight header");
+        assert_eq!(end - start, 5);
+        assert!(heading.contains("[Esc]"));
+        assert_eq!(width, visible_width(&heading));
+
+        for text in ["no card here", "╭─ a title with no space╮"] {
+            let mut line = text.to_string();
+            assert_eq!(with_close_button(&mut line, None), None);
+            assert_eq!(line, text);
+        }
     }
 
     #[test]

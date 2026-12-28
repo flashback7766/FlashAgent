@@ -1150,6 +1150,10 @@ impl App {
         match code {
             KeyCode::Esc => return Flow::Continue,
             KeyCode::Char(c) if ctrl && matches!(c, 'k' | 'K' | '\u{043b}' | '\u{041b}') => return Flow::Continue,
+            KeyCode::Char('u' | 'U' | 'г' | 'Г') if ctrl => {
+                menu.filter.clear();
+                menu.selected = 0;
+            }
             KeyCode::Tab => menu.down(),
             KeyCode::BackTab => menu.up(),
             KeyCode::Enter => {
