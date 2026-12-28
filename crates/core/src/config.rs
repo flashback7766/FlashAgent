@@ -26,6 +26,9 @@ pub fn build_turn_options(
         ..Default::default()
     };
     apply_effort(&mut opts, effort);
+    if app_config.persistent_mode {
+        opts.task = Some(flashagent_llm::TaskWindow::new(None));
+    }
     opts
 }
 
@@ -510,6 +513,9 @@ pub struct AppConfig {
     pub yolo_mode: bool,
     /// "default", "off", "low", "medium", "high".
     pub thinking_effort: String,
+    /// A foreground task budget, independent of the provider's native level.
+    #[serde(default)]
+    pub persistent_mode: bool,
     #[serde(default)]
     pub sampling_preset: SamplingPreset,
     pub temperature: f32,
@@ -1004,6 +1010,7 @@ impl Default for AppConfig {
             permission_mode: PermissionMode::AcceptEdits,
             prompt_detail: default_prompt_detail(),
             yolo_mode: false,
+            persistent_mode: false,
             thinking_effort: "auto".to_string(),
             sampling_preset: SamplingPreset::Coding,
             temperature: 0.60,

@@ -110,7 +110,9 @@ pub fn builtin_commands() -> Vec<AutocompleteItem> {
         AutocompleteItem::new("/verbose", tr("Toggle verbose mode for thoughts and tool calls (all, last, off)"), AutocompleteCategory::Command),
         AutocompleteItem::new("/mode", tr("Cycle permission mode (Planning, Manual, Accept Edits, Accept All, YOLO when enabled)"), AutocompleteCategory::Command),
         AutocompleteItem::new("/prompt", tr("How much system prompt a model gets: auto, compact, standard or full"), AutocompleteCategory::Command),
-        AutocompleteItem::new("/goal", tr("Autonomous run: /goal <task> (limits in Settings → Goal)"), AutocompleteCategory::Command),
+        AutocompleteItem::new("/goal", if flash_inference() { tr("Run one Persistent task with current permissions") }
+            else { tr("Autonomous run: /goal <task> (limits in Settings → Goal)") }, AutocompleteCategory::Command),
+        AutocompleteItem::new("/persistent", tr("/persistent <task> runs once · /persistent on, off or status"), AutocompleteCategory::Command),
         AutocompleteItem::new("/resume", tr("Pick a saved session from this folder and continue it"), AutocompleteCategory::Command),
         AutocompleteItem::new("/mcp", tr("List and manage Model Context Protocol servers"), AutocompleteCategory::Command),
         AutocompleteItem::new("/tools", tr("What the model may call, and what it may not"), AutocompleteCategory::Command),
@@ -133,6 +135,17 @@ pub fn builtin_commands() -> Vec<AutocompleteItem> {
         AutocompleteItem::new("/uninstall", tr("Close FlashAgent and remove it; asks what data to delete"), AutocompleteCategory::Command),
         AutocompleteItem::new("/skills", tr("List skills from .agents/skills and ~/.flashagent/skills"), AutocompleteCategory::Command),
     ]
+}
+
+// Like the provider list, this describes the one foreground terminal.
+static FLASH_INFERENCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_flash_inference(enabled: bool) {
+    FLASH_INFERENCE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn flash_inference() -> bool {
+    FLASH_INFERENCE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The saved providers, `(name, how it is reached)`, for `/provider <name>`.
@@ -190,7 +203,21 @@ pub fn sub_commands(input: &str) -> Option<Vec<AutocompleteItem>> {
             AutocompleteItem::new("/memory", tr("List what FlashAgent remembers; forget or correct a fact"), AutocompleteCategory::Command),
             AutocompleteItem::new("/memory summary", tr("An overview of everything remembered, by topic"), AutocompleteCategory::Command),
         ])
+    } else if lower.starts_with("/persistent ") {
+        Some(vec![
+            AutocompleteItem::new("/persistent status", tr("Show task time and model choices"), AutocompleteCategory::Command),
+            AutocompleteItem::new("/persistent on", tr("Use Persistent for new tasks"), AutocompleteCategory::Command),
+            AutocompleteItem::new("/persistent off", tr("Disable Persistent for new tasks"), AutocompleteCategory::Command),
+        ])
     } else if lower.starts_with("/effort ") || lower == "/effort" {
+        if flash_inference() {
+            return Some(vec![
+                AutocompleteItem::new("/effort low", tr("Native Low · no looping"), AutocompleteCategory::Command),
+                AutocompleteItem::new("/effort high", tr("Native High · adaptive looping"), AutocompleteCategory::Command),
+                AutocompleteItem::new("/effort xhigh", tr("Native XHigh · adaptive looping"), AutocompleteCategory::Command),
+                AutocompleteItem::new("/effort max", tr("Persistent · model picks Low, High or XHigh each step"), AutocompleteCategory::Command),
+            ]);
+        }
         Some(vec![
             AutocompleteItem::new("/effort default", tr("Use API server default preset"), AutocompleteCategory::Command),
             AutocompleteItem::new("/effort off", tr("Disable model internal reasoning"), AutocompleteCategory::Command),
@@ -458,46 +485,48 @@ impl AutocompletePopup {
 
     /// The first item the render shows. A click on a popup row names this
     /// plus the row's offset, so one windowing answers both.
-    fn visible_start(&self) -> usize {
-        const MAX_VISIBLE: usize = 5;
-        let total = self.items.len();
-        if total <= MAX_VISIBLE || self.selected < MAX_VISIBLE / 2 {
-            0
-        } else if self.selected + (MAX_VISIBLE / 2) >= total {
-            total - MAX_VISIBLE
-        } else {
-            self.selected - (MAX_VISIBLE / 2)
-        }
+    fn visible_start(&self, shown: usize) -> usize {
+        self.selected.saturating_sub(shown / 2).min(self.items.len().saturating_sub(shown))
     }
 
     /// The item a popup row holds: row 0 is the top border, the rows after it
     /// are items in the shown window, the last row is the bottom border.
     pub fn click_item(&self, row: usize) -> Option<usize> {
-        const MAX_VISIBLE: usize = 5;
-        let shown = self.items.len().min(MAX_VISIBLE);
+        self.click_item_in(row, 7)
+    }
+
+    pub fn click_item_in(&self, row: usize, height: usize) -> Option<usize> {
+        let shown = self.items.len().min(height.saturating_sub(2).min(5));
         if row == 0 || row > shown {
             return None;
         }
-        Some(self.visible_start() + row - 1)
+        Some(self.visible_start(shown) + row - 1)
     }
 
     pub fn render(&self, width: usize) -> Vec<RenderLine> {
+        self.render_in(width, 7)
+    }
+
+    pub fn render_in(&self, width: usize, height: usize) -> Vec<RenderLine> {
+        if height < 3 {
+            return Vec::new();
+        }
         let mut lines = Vec::new();
         let inner_w = width.saturating_sub(2);
         let border_color = "\x1b[38;2;95;90;85m";
         let reset = "\x1b[0m";
 
-        let title = " Commands ";
+        let title = format!(" {} ", crate::i18n::tr("Commands"));
         let top_dashes = inner_w.saturating_sub(title.chars().count() + 1);
         lines.push((
             LineKind::System,
             format!("{border_color}╭─\x1b[38;2;232;227;218m{title}{border_color}{}╮{reset}", "─".repeat(top_dashes)),
         ));
 
-        let start_idx = self.visible_start();
-        const MAX_VISIBLE: usize = 5;
         let total = self.items.len();
-        let end_idx = (start_idx + MAX_VISIBLE).min(total);
+        let shown = height.saturating_sub(2).min(5).min(total);
+        let start_idx = self.visible_start(shown);
+        let end_idx = start_idx + shown;
 
         for (i, item) in self.items[start_idx..end_idx].iter().enumerate() {
             let actual_idx = start_idx + i;
@@ -546,8 +575,8 @@ impl AutocompletePopup {
             ));
         }
 
-        let bot_hint = if total > MAX_VISIBLE {
-            format!(" {} of {} ", self.selected + 1, total)
+        let bot_hint = if total > shown {
+            format!(" {} {} {} ", self.selected + 1, crate::i18n::tr("of"), total)
         } else {
             String::new()
         };

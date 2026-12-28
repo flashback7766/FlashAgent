@@ -21,7 +21,11 @@ impl App {
     /// approval over open settings takes Enter. `Flow::Next` means none claimed it.
     pub(crate) async fn handle_overlay_key(&mut self, cx: &mut LoopCtx<'_>, code: KeyCode, mods: KeyModifiers) -> Flow {
         if cx.gate.pending().is_some() {
-            // The conversation above stays readable while the card waits.
+            // Full review scrolls independently of the conversation.
+            if self.approval_review.navigate(code) {
+                self.renderer.mark_dirty();
+                return Flow::Continue;
+            }
             if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End) {
                 self.scroll_key(code, mods);
             } else {
@@ -61,12 +65,30 @@ impl App {
         // opened another.
         if let Some(overlay) = self.overlay.take() {
             match overlay {
+                Overlay::Help(mut menu) => {
+                    match code {
+                        KeyCode::Esc => {}
+                        KeyCode::Char('g' | 'G' | 'п' | 'П') if mods.contains(KeyModifiers::CONTROL) => self.park_prompt(),
+                        _ if is_ctrl_c(code, mods) => {}
+                        KeyCode::Tab | KeyCode::BackTab => {
+                            let keys = menu.shortcuts.unwrap_or(0);
+                            menu.filter.clear();
+                            menu.selected = if menu.selected >= keys { 0 } else { keys };
+                            self.overlay = Some(Overlay::Help(menu));
+                        }
+                        _ => {
+                            navigate_menu(&mut menu, code, mods);
+                            self.overlay = Some(Overlay::Help(menu));
+                        }
+                    }
+                }
                 Overlay::Settings(view) => self.settings_key(cx, view, code, mods).await,
                 Overlay::Sampling(view) => self.sampling_key(cx, view, code, mods),
                 Overlay::Memory(modal) => self.memory_key(cx, modal, code, mods),
                 Overlay::Agents(view) => self.agents_key(cx, view, code, mods),
-                Overlay::Context(modal) => {
+                Overlay::Context(mut modal) => {
                     if !matches!(code, KeyCode::F(1) | KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q')) {
+                        modal.handle_key(code);
                         self.overlay = Some(Overlay::Context(modal));
                     }
                 }
@@ -118,24 +140,25 @@ impl App {
     }
 
     pub(crate) fn approval_key(&mut self, cx: &LoopCtx<'_>, code: KeyCode, mods: KeyModifiers) {
+        let Some(id) = self.approval_review.id.filter(|id| Some(*id) == cx.gate.pending_id()) else { return };
         match code {
             // Ctrl+C refuses the call and interrupts the turn.
             _ if is_ctrl_c(code, mods) => {
-                cx.gate.respond(Decision::Deny);
+                cx.gate.respond_to(id, Decision::Deny);
                 self.confirm_select = ConfirmSelect::new();
                 self.interrupt(cx);
             }
             KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Char('\u{0432}') | KeyCode::Char('\u{0412}') => {
-                cx.gate.respond(Decision::Deny);
+                cx.gate.respond_to(id, Decision::Deny);
                 self.confirm_select = ConfirmSelect::new();
             }
             KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('\u{0444}') | KeyCode::Char('\u{0424}') => {
-                self.allow_always(cx);
+                self.allow_always(cx, id);
             }
-            KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Char('\u{043c}') | KeyCode::Char('\u{041c}') => self.show_whole_change(cx),
-            KeyCode::Enter if self.confirm_select.choice() == ConfirmChoice::Always => self.allow_always(cx),
+            KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Char('\u{043c}') | KeyCode::Char('\u{041c}') => self.approval_review.toggle(),
+            KeyCode::Enter if self.confirm_select.choice() == ConfirmChoice::Always => self.allow_always(cx, id),
             KeyCode::Enter => {
-                cx.gate.respond(self.confirm_select.decision());
+                cx.gate.respond_to(id, self.confirm_select.decision());
                 self.confirm_select = ConfirmSelect::new();
             }
             KeyCode::Left => self.confirm_select.left(),
@@ -145,35 +168,11 @@ impl App {
         }
     }
 
-    /// The whole diff, into the conversation above the card, once per call:
-    /// the card has room for only part of a long change.
-    fn show_whole_change(&mut self, cx: &LoopCtx<'_>) {
-        let Some(req) = cx.gate.pending() else { return };
-        let Some(diff) = req.diff.as_deref() else { return };
-        if self.whole_change_shown.as_deref() == Some(req.args_json.as_str()) {
-            return;
-        }
-        let (width, _) = crossterm::terminal::size().unwrap_or((100, 24));
-        self.chat.push_line(
-            LineKind::System,
-            format!(
-                "  \x1b[1;38;2;225;175;95m{}\x1b[0m \x1b[38;2;135;130;125m· {}\x1b[0m",
-                tr("The whole change"),
-                req.tool
-            ),
-        );
-        for row in crate::render::diff_rows(diff, (width as usize).saturating_sub(2)) {
-            self.chat.push_line(LineKind::System, row);
-        }
-        self.whole_change_shown = Some(req.args_json.clone());
-        self.renderer.scroll_to_bottom();
-    }
-
-    fn allow_always(&mut self, cx: &LoopCtx<'_>) {
-        if let Some(req) = cx.gate.pending() {
+    fn allow_always(&mut self, cx: &LoopCtx<'_>, id: u64) {
+        if let Some(req) = cx.gate.pending().filter(|_| cx.gate.pending_id() == Some(id)) {
             let rules = cx.perm.state().allow_always(&req);
             if rules.is_empty() {
-                self.notice(tr("Allowed once · this command is too broad to allow always"));
+                self.say(BackgroundNotice::fading(tr("Allowed once · this command is too broad to allow always").to_owned(), 6));
             } else {
                 // The rule is kept between the runs, not only until the app
                 // closes: a permission the owner gave was given on purpose,
@@ -181,10 +180,12 @@ impl App {
                 // that lives in memory. `/rules` shows what there is and
                 // takes it back.
                 self.remember_rules(cx);
-                self.notice(tr_fill("Always allowed: {rules}", &[("rules", &rules.join(", "))]));
+                // The next model delta replaces the input placeholder. Keep this
+                // permission change visible through a fast tool result.
+                self.say(BackgroundNotice::fading(tr_fill("Always allowed: {rules}", &[("rules", &rules.join(", "))]), 6));
             }
         }
-        cx.gate.respond(Decision::Allow);
+        cx.gate.respond_to(id, Decision::Allow);
         self.confirm_select = ConfirmSelect::new();
     }
 
@@ -1119,13 +1120,14 @@ impl App {
         match code {
             KeyCode::Up => menu.up(),
             KeyCode::Down => menu.down(),
+            KeyCode::Enter if menu.selected_value().is_none() => {}
             KeyCode::Enter => {
                 if let Some(val) = menu.selected_value().cloned() {
                     let changed = self.current_effort != val;
                     self.current_effort = val;
                     // Saved, not just held: a level chosen in F4 that died with
                     // the session was the one thing that made this feel broken.
-                    self.save_live_effort();
+                    self.save_selected_effort(cx.source);
                     self.refresh_welcome(cx.source, cx.mascot_mood);
                     if changed {
                         self.remember_effort_switch();
@@ -1148,18 +1150,22 @@ impl App {
         match code {
             KeyCode::Esc => return Flow::Continue,
             KeyCode::Char(c) if ctrl && matches!(c, 'k' | 'K' | '\u{043b}' | '\u{041b}') => return Flow::Continue,
-            KeyCode::Up => menu.up(),
-            KeyCode::Down | KeyCode::Tab => menu.down(),
-            KeyCode::PageUp => menu.page_up(),
-            KeyCode::PageDown => menu.page_down(),
-            KeyCode::Backspace => menu.pop_filter_char(),
-            KeyCode::Char(c) if !ctrl && !mods.contains(KeyModifiers::ALT) => menu.push_filter_char(c),
+            KeyCode::Tab => menu.down(),
+            KeyCode::BackTab => menu.up(),
             KeyCode::Enter => {
                 let Some(command) = menu.selected_value().cloned().filter(|_| !menu.filtered_indices().is_empty()) else {
                     self.overlay = Some(Overlay::Palette(menu));
                     return Flow::Continue;
                 };
                 if command.ends_with(' ') {
+                    if !self.input.is_empty() {
+                        if self.parked_prompt.is_some() {
+                            self.say(BackgroundNotice::fading(flashagent_tui::i18n::tr("Finish this draft first. Ctrl+G swaps it with the parked one."), 6).warning());
+                            return Flow::Continue;
+                        }
+                        self.parked_prompt = Some(self.input.take());
+                        self.say(BackgroundNotice::fading(flashagent_tui::i18n::tr("Draft parked · Ctrl+G brings it back"), 6));
+                    }
                     self.input.set(command);
                     return Flow::Continue;
                 }
@@ -1172,7 +1178,7 @@ impl App {
                 }
                 return flow;
             }
-            _ => {}
+            _ => navigate_menu(&mut menu, code, mods),
         }
         self.overlay = Some(Overlay::Palette(menu));
         Flow::Continue
@@ -1262,7 +1268,11 @@ impl App {
             return;
         }
         let mut menu = build_effort_menu(source, &self.effort_memory, &self.current_model);
-        menu.select_by_value(&self.current_effort);
+        if persistent::hosted(source) && self.persistent_enabled(source) {
+            menu.select_by_value(&"max".into());
+        } else {
+            menu.select_by_value(&self.current_effort);
+        }
         self.open_overlay(Overlay::Effort(menu));
     }
 
@@ -1291,6 +1301,12 @@ pub(crate) fn navigate_menu(menu: &mut SelectMenu<String>, code: KeyCode, mods: 
     match code {
         KeyCode::Up => menu.up(),
         KeyCode::Down => menu.down(),
+        KeyCode::Home => {
+            if let Some(&idx) = menu.filtered_indices().first() { menu.selected = idx; }
+        }
+        KeyCode::End => {
+            if let Some(&idx) = menu.filtered_indices().last() { menu.selected = idx; }
+        }
         KeyCode::PageUp => menu.page_up(),
         KeyCode::PageDown => menu.page_down(),
         KeyCode::Backspace => menu.pop_filter_char(),

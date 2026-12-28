@@ -385,7 +385,7 @@ pub fn style_span(line: &str, from: usize, to: usize, on: &str, off: &str) -> St
 
 /// Rows of at most `width` cells, split anywhere: for a column narrower than
 /// `wrap_styled` will work with. Escapes travel with their piece.
-pub(crate) fn split_cells_styled(text: &str, width: usize) -> Vec<String> {
+pub fn split_cells_styled(text: &str, width: usize) -> Vec<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let width = width.max(1);
     let mut out = Vec::new();

@@ -58,6 +58,7 @@ pub(crate) fn arguments(call: &ToolCallRecord) -> serde_json::Value {
 pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
     let text = |key: &str| parsed.get(key).and_then(|value| value.as_str());
     match name {
+        n if local_control(n, parsed) => text("next").unwrap_or_default().to_string(),
         "read" | "read_file" | "outline_file" => {
             let paths = call_paths(parsed);
             if paths.is_empty() { tr("file").to_string() } else { paths.join(", ") }
@@ -169,6 +170,11 @@ pub(crate) fn target(name: &str, parsed: &serde_json::Value) -> String {
     }
 }
 
+fn local_control(name: &str, args: &serde_json::Value) -> bool {
+    name.trim_end_matches('_') == "task_control"
+        && matches!(args["action"].as_str(), Some("clock" | "wait" | "checkpoint"))
+}
+
 fn action(name: &str, parsed: &serde_json::Value, state: CallState) -> String {
     if state == CallState::NotRun {
         return tr("Not run:").to_string();
@@ -183,6 +189,11 @@ fn action(name: &str, parsed: &serde_json::Value, state: CallState) -> String {
         };
     }
     let verbs = match name {
+        n if local_control(n, parsed) => match parsed["action"].as_str() {
+            Some("clock") => (tr("Checking time"), tr("Checked time"), tr("Failed")),
+            Some("wait") => (tr("Waiting"), tr("Resumed"), tr("Wait interrupted")),
+            _ => (tr("Saving checkpoint"), tr("Checkpoint saved"), tr("Checkpoint rejected")),
+        },
         "run_shell" => (tr("Running"), tr("Ran"), tr("Failed")),
         "read" => (tr("Reading"), tr("Read"), tr("Failed to read")),
         "search" => (tr("Searching"), tr("Searched"), tr("Failed to explore")),
@@ -376,6 +387,9 @@ fn outcome(call: &ToolCallRecord, parsed: &serde_json::Value) -> Option<Outcome>
     if call.is_error {
         return result.and_then(failure_reason).map(Outcome::Text);
     }
+    if local_control(&call.name, parsed) {
+        return None;
+    }
     if call.name == "run_shell" {
         // Shell output is not a list of lines to count; without an exit code
         // line there is nothing truthful to add to the row.
@@ -465,12 +479,18 @@ impl Summary {
 /// at a time and may not parse yet, so the one value worth showing (the path,
 /// the command, the pattern) is read out of the half-written JSON by hand: it
 /// is readable long before the closing brace, and it grows as the model types.
-pub(crate) fn preparing_row(name: &str, args: &str, width: usize) -> String {
+pub(crate) fn preparing_row(name: &str, args: &str, bytes: usize, width: usize) -> String {
+    let size = match bytes {
+        0 => None,
+        1..=1023 => Some(format!("{bytes} B")),
+        1024..=1_048_575 => Some(format!("{:.1} KiB", bytes as f64 / 1024.0)),
+        _ => Some(format!("{:.1} MiB", bytes as f64 / 1048576.0)),
+    };
     let summary = Summary {
         state: CallState::Running,
         action: preparing_action(name).to_string(),
         target: partial_target(args).to_string(),
-        outcome: None,
+        outcome: size.map(Outcome::Text),
         elapsed_ms: None,
     };
     summary.row(width, true)
@@ -651,6 +671,7 @@ impl ChatView {
         // batch is still being written or waiting its turn, and its rows are
         // what the person reads while the first one runs: clearing the map
         // made five prepared calls look like one.
+        self.preview = None;
         match self.drafts.iter().find(|(_, draft)| draft.name == name).map(|(index, _)| *index) {
             Some(index) => {
                 self.drafts.remove(&index);
@@ -774,15 +795,15 @@ mod tests {
     /// as the model types.
     #[test]
     fn a_call_being_written_says_what_it_is_preparing() {
-        let plain = crate::strip_ansi(&preparing_row("edit", "{\"path\": \"crates/tui/src/ma", 100));
+        let plain = crate::strip_ansi(&preparing_row("edit", "{\"path\": \"crates/tui/src/ma", 0, 100));
         assert!(plain.contains("Preparing edit"), "{plain}");
         assert!(plain.contains("crates/tui/src/ma"), "the file being prepared is not shown: {plain}");
 
-        let plain = crate::strip_ansi(&preparing_row("run_shell", "{\"command\":\"cargo te", 100));
+        let plain = crate::strip_ansi(&preparing_row("run_shell", "{\"command\":\"cargo te", 0, 100));
         assert!(plain.contains("Preparing command") && plain.contains("cargo te"), "{plain}");
 
         // A name that has not arrived yet still says something useful.
-        let plain = crate::strip_ansi(&preparing_row("", "{", 100));
+        let plain = crate::strip_ansi(&preparing_row("", "{", 0, 100));
         assert!(plain.contains("Preparing call"), "{plain}");
     }
 

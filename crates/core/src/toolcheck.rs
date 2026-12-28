@@ -675,10 +675,9 @@ fn picture(question: &str) -> ChatMessage {
     ChatMessage { images: vec![RED_PIXEL.to_string()], ..ChatMessage::user(question) }
 }
 
-/// `timeout` caps each turn, not the run.
-pub async fn check_model(llm: &dyn LlmSource, model: &str, timeout: Duration) -> CheckReport {
-    let mut results = Vec::new();
-
+/// The setup probe makes one request with a synthetic tool. No action
+/// is executed, and it does not run the full test suite behind the wizard.
+pub async fn check_single_call(llm: &dyn LlmSource, timeout: Duration) -> Outcome {
     // 1. A tool call at all.
     let turn = run_turn(
         llm,
@@ -689,12 +688,19 @@ pub async fn check_model(llm: &dyn LlmSource, model: &str, timeout: Duration) ->
         timeout,
     )
     .await;
-    results.push(("single_call".to_string(), judge_call(&turn, "report_status", |args| {
+    judge_call(&turn, "report_status", |args| {
         match args.get("code").and_then(|c| c.as_i64()) {
             Some(42) => Ok(()),
             other => Err(format!("code was {other:?}, expected 42")),
         }
-    })));
+    })
+}
+
+/// `timeout` caps each turn, not the run.
+pub async fn check_model(llm: &dyn LlmSource, model: &str, timeout: Duration) -> CheckReport {
+    let mut results = Vec::new();
+
+    results.push(("single_call".to_string(), check_single_call(llm, timeout).await));
 
     // 2. Two arguments of different types, both of which must survive.
     let turn = run_turn(

@@ -26,6 +26,7 @@ pub mod providers;
 pub mod rules_view;
 pub mod sampling;
 pub mod screen;
+mod panel;
 pub mod select;
 pub mod settings;
 pub mod session_store;
@@ -423,6 +424,7 @@ pub fn content_width(cols: usize) -> usize {
 /// enough to run: a long edit takes seconds, and silence reads as a stall.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDraft {
+    pub bytes: usize,
     pub name: String,
     pub args: String,
 }
@@ -432,6 +434,7 @@ pub struct ChatView {
     lines: Vec<ChatLine>,
     /// The calls being written right now, by the stream's own index.
     drafts: std::collections::BTreeMap<usize, ToolDraft>,
+    preview: Option<flashagent_llm::ToolPreview>,
     /// An approval or question card is up: the call in flight has not run.
     awaiting_user: bool,
     /// The assistant line being streamed.
@@ -710,6 +713,8 @@ impl ChatView {
     }
 
     pub fn clear(&mut self) {
+        self.drafts.clear();
+        self.preview = None;
         self.lines.clear();
         self.streaming = None;
         self.streaming_reasoning = None;
@@ -864,21 +869,15 @@ impl ChatView {
         }
     }
 
-    /// Keeps any notices after it.
+    /// The launcher belongs only to an empty session. Background discovery
+    /// and terminal resizes can arrive after the first user message.
     pub fn update_welcome_card(&mut self, new_card: crate::welcome::WelcomeRender) {
-        self.replace_welcome_card(new_card);
+        if !self.has_user_message() {
+            self.replace_welcome_card(new_card);
+        }
     }
 
-    /// The card at the top of a conversation that has already started: the
-    /// model, the provider or the level changed, and the card says what runs
-    /// now instead of what ran when the session started.
-    pub fn update_welcome_card_state(&mut self, new_card: crate::welcome::WelcomeRender) {
-        self.replace_welcome_card(new_card);
-    }
-
-    /// The card's lines become the new ones; everything after it stays. When
-    /// there is no card yet (a restored session), the card is put at the top
-    /// and every line already on screen comes after it.
+    /// Preserve notices and any open streaming indices after the launcher.
     fn replace_welcome_card(&mut self, new_card: crate::welcome::WelcomeRender) {
         *self.settled_cache.lock() = SettledRenderCache::default();
         let old_card = self.card_len;
@@ -1238,14 +1237,37 @@ impl ChatView {
         self.streaming = None;
         self.streaming_reasoning = None;
         self.open_tool = None;
-        // The welcome card stays above the conversation. It is the state of
-        // the session, not a splash screen: the first prompt does not make the
-        // model, provider or context disappear from the top of the screen.
+        // Home is a launcher, never a message in the conversation. Keep
+        // notices, and move all indices by the same amount as on resize.
+        if self.card_len != 0 {
+            self.replace_welcome_card(crate::welcome::WelcomeRender { lines: vec![], zones: vec![] });
+        }
         self.lines.push(ChatLine::new(LineKind::User, text.to_string()));
     }
 
+    fn finish_thought(&mut self) {
+        let started = self.reasoning_start.take();
+        if let Some(i) = self.streaming_reasoning.take() {
+            self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
+        }
+    }
+
     pub fn on_event(&mut self, ev: &LoopEvent) {
+        if matches!(ev, LoopEvent::StepStarted { .. } | LoopEvent::RoleSwitched { .. } | LoopEvent::Done(_)
+            | LoopEvent::SteeringInjected(_) | LoopEvent::CompactionStarted)
+        {
+            self.preview = None;
+            self.drafts.clear();
+        }
         match ev {
+            LoopEvent::Task(_) => {},
+            LoopEvent::ToolPreview(hint) => {
+                if hint.is_some() {
+                    self.finish_thought();
+                }
+                self.preview.clone_from(hint);
+                self.needs_reprint = true;
+            }
             // Said by the app itself, as a system line; nothing streams for the
             // half minute a running turn spends summarizing itself.
             LoopEvent::CompactionStarted => {}
@@ -1292,10 +1314,7 @@ impl ChatView {
             LoopEvent::SteeringInjected(directive) => {
                 self.streaming = None;
                 // Taken either way: left over, it would time the next thought from here.
-                let started = self.reasoning_start.take();
-                if let Some(i) = self.streaming_reasoning.take() {
-                    self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
-                }
+                self.finish_thought();
                 self.lines.push(ChatLine::new(LineKind::User, directive));
                 self.needs_reprint = true;
             }
@@ -1305,34 +1324,30 @@ impl ChatView {
                 // the block takes its time and stops spinning while the
                 // arguments stream. Left open, the screen said "Thinking…"
                 // while the model was already naming tools.
-                let started = self.reasoning_start.take();
-                if let Some(i) = self.streaming_reasoning.take() {
-                    self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
-                }
+                self.finish_thought();
+                self.preview = None;
                 let draft = self.drafts.entry(*index).or_default();
                 if !name.is_empty() {
                     draft.name = name.clone();
                 }
-                draft.args.push_str(args_delta);
+                draft.bytes = draft.bytes.saturating_add(args_delta.len());
+                // Retain a bounded prefix for the target, never a second copy of a large edit.
+                let mut end = args_delta.len().min(4096usize.saturating_sub(draft.args.len()));
+                while !args_delta.is_char_boundary(end) { end -= 1; }
+                draft.args.push_str(&args_delta[..end]);
                 self.needs_reprint = true;
             }
             LoopEvent::StepStarted { .. } | LoopEvent::ExecutorContext { .. } => {}
             LoopEvent::RoleSwitched { .. } => {
                 self.streaming = None;
-                let started = self.reasoning_start.take();
-                if let Some(i) = self.streaming_reasoning.take() {
-                    self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
-                }
+                self.finish_thought();
                 self.open_tool = None;
                 self.drafts.clear();
             }
             LoopEvent::Done(reason) => {
                 self.streaming = None;
                 // Taken either way: left over, it would time the next thought from here.
-                let started = self.reasoning_start.take();
-                if let Some(i) = self.streaming_reasoning.take() {
-                    self.lines[i].reasoning_secs.get_or_insert_with(|| thought_secs(started));
-                }
+                self.finish_thought();
                 self.open_tool = None;
                 self.drafts.clear();
                 let said = match reason {
@@ -2022,11 +2037,13 @@ impl ChatView {
         // What the model is writing right now. A tool's arguments arrive a
         // piece at a time, and the call's own card replaces these rows the
         // moment the call is whole: a draft answers no click.
-        if !self.drafts.is_empty() {
-            for draft in self.drafts.values() {
-                live.push((LineKind::Tool, tool_cards::preparing_row(&draft.name, &draft.args, width)));
-                live_owners.push(None);
-            }
+        for draft in self.drafts.values() {
+            live.push((LineKind::Tool, tool_cards::preparing_row(&draft.name, &draft.args, draft.bytes, width)));
+            live_owners.push(None);
+        }
+        if let Some(hint) = &self.preview {
+            live.push((LineKind::Tool, tool_cards::preparing_row(&hint.name, "", hint.bytes, width)));
+            live_owners.push(None);
         }
         let live_tool_zones = tool_zones.iter().filter(|(settled, _)| !settled).map(|(_, zone)| *zone).collect();
         let zones_of_settled = || tool_zones.iter().filter(|(settled, _)| *settled).map(|(_, zone)| *zone).collect::<Vec<_>>();
@@ -2465,11 +2482,13 @@ mod tests {
                 crate::welcome::WelcomeButton::Effort => "F4",
                 crate::welcome::WelcomeButton::Settings => "Tab",
                 crate::welcome::WelcomeButton::Palette => "Ctrl+K",
+                crate::welcome::WelcomeButton::Resume => "/resume",
                 crate::welcome::WelcomeButton::Regen => "Ctrl+R",
                 crate::welcome::WelcomeButton::PasteImage => "Ctrl+V",
                 crate::welcome::WelcomeButton::Help => "/help",
                 crate::welcome::WelcomeButton::Goal => "/goal",
                 crate::welcome::WelcomeButton::Model => "deepseek-v4.1-flash",
+                crate::welcome::WelcomeButton::Provider => "OpenCode Go",
                 crate::welcome::WelcomeButton::Orchestrator => "/orchestrator",
                 crate::welcome::WelcomeButton::Mascot => continue,
             };
@@ -2863,6 +2882,26 @@ mod tests {
         let dump: String = v.render(100).iter().map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
         assert!(dump.contains("Thought"), "{dump}");
         assert!(!dump.contains("Thinking"), "{dump}");
+    }
+
+    #[test]
+    fn preview_is_live_only_bounded_and_replaced_by_real_calls() {
+        let mut v = ChatView::default();
+        v.push_user("change");
+        let preview = LoopEvent::ToolPreview(Some(flashagent_llm::ToolPreview {name:"edit".into(), bytes:1536}));
+        v.on_event(&preview);
+        let dump = |v: &ChatView| v.render(90).iter().map(|(_, t)| strip_ansi(t)).collect::<Vec<_>>().join("\n");
+        assert!(dump(&v).contains("Preparing edit · 1.5 KiB"));
+        assert_eq!(v.lines.len(),1);
+        v.on_event(&LoopEvent::ToolPreparing {index:3, name:"edit".into(),args_delta:"漢".repeat(5000)});
+        assert_eq!(dump(&v).matches("Preparing edit").count(),1);
+        assert!(v.drafts[&3].args.len()<=4096);
+        assert_eq!(v.drafts[&3].bytes,15000);
+        v.clear();
+        assert!(!dump(&v).contains("Preparing"));
+        v.on_event(&preview);
+        v.on_event(&LoopEvent::Done(DoneReason::Cancelled));
+        assert!(!dump(&v).contains("Preparing"));
     }
 
     #[test]
@@ -3486,40 +3525,17 @@ hm".into()));
         // A later notice is preserved.
         assert_eq!(v.lines.last().unwrap().text, "[Verbose mode: last]");
 
-        // After a user message the card is still the first thing on screen,
-        // and a state change replaces it in place.
         v.push_user("hello");
         assert!(v.has_user_message());
-        let new_card_c = crate::welcome::WelcomeRender {
+        assert_eq!(v.card_len, 0);
+        assert!(v.welcome_zones.is_empty());
+        v.update_welcome_card(crate::welcome::WelcomeRender {
             lines: vec![(LineKind::System, "banner-v3".to_string())],
             zones: Vec::new(),
-        };
-        v.update_welcome_card(new_card_c);
-        assert!(v.lines.iter().any(|l| l.text.contains("banner-v3")));
-        assert!(!v.lines.iter().any(|l| l.text.contains("banner-v2")));
+        });
+        assert!(!v.lines.iter().any(|l| l.text.contains("banner-")));
         assert!(v.lines.iter().any(|l| l.text == "[Verbose mode: last]"));
-        assert_eq!(v.lines.last().unwrap().text, "hello", "the message stays after the card");
-    }
-
-    #[test]
-    fn the_welcome_card_stays_above_the_conversation() {
-        let mut v = ChatView::default();
-        v.update_welcome_card(crate::welcome::WelcomeRender {
-            lines: vec![(LineKind::System, "model-a".to_string())],
-            zones: Vec::new(),
-        });
-        v.push_user("hello");
-        // The card stays above the conversation, and a state change replaces
-        // its top rows instead of bringing a second card into the middle.
-        v.update_welcome_card_state(crate::welcome::WelcomeRender {
-            lines: vec![(LineKind::System, "model-b".to_string())],
-            zones: Vec::new(),
-        });
-        let cards = v.lines.iter().filter(|l| l.text.contains("model-")).count();
-        assert_eq!(cards, 1, "one card, not two");
-        assert!(v.lines.iter().any(|l| l.text.contains("model-b")), "the card says what runs now");
-        assert!(!v.lines.iter().any(|l| l.text.contains("model-a")), "the old state is gone");
-        assert!(v.lines.iter().any(|l| l.text.contains("hello")), "the conversation is still there");
+        assert_eq!(v.lines.last().unwrap().text, "hello");
     }
 
     #[test]

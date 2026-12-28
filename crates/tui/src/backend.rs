@@ -58,6 +58,7 @@ impl BackendSource {
 #[async_trait::async_trait]
 impl LlmSource for BackendSource {
     fn token_model(&self) -> String { self.0.model() }
+    fn flash_inference(&self) -> Option<flashagent_llm::FlashInference> { self.0.flash_inference() }
 
     async fn turn(
         &self,

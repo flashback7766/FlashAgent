@@ -80,6 +80,10 @@ impl ServerKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DiscoveredModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent: Option<crate::FlashInference>,
+    #[serde(default)]
+    pub tool_progress: bool,
     /// E.g. `gemma-4-e2b-it-qat@q4_k_xl`.
     pub id: String,
     pub display_name: Option<String>,
@@ -937,6 +941,7 @@ pub fn merge_server_models(mut primary: Vec<DiscoveredModel>, other: Vec<Discove
                     p.context_length = m.context_length.or(p.context_length);
                 }
                 p.supports_vision |= m.supports_vision;
+                p.persistent = p.persistent.or(m.persistent);
                 if p.thinking.is_unreported() && !m.thinking.is_unreported() {
                     p.thinking = m.thinking.clone();
                 }
@@ -1038,6 +1043,8 @@ pub fn parse_gemini_models(data: &serde_json::Value) -> Vec<DiscoveredModel> {
             let thinks = m.get("thinking").and_then(|t| t.as_bool()).unwrap_or(false);
             let context = m.get("inputTokenLimit").and_then(|v| v.as_u64()).map(|n| n as usize);
             Some(DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 display_name: m.get("displayName").and_then(|v| v.as_str()).map(str::to_string),
                 is_loaded: false,
                 context_length: context,
@@ -1149,6 +1156,8 @@ pub fn parse_server_models(data: &serde_json::Value) -> Vec<DiscoveredModel> {
             }
 
             discovered.push(DiscoveredModel {
+                persistent: crate::FlashInference::parse(m),
+                tool_progress: crate::FlashInference::tool_progress(m),
                 id: id.to_string(),
                 display_name,
                 is_loaded,
@@ -1354,6 +1363,8 @@ pub fn parse_server_models(data: &serde_json::Value) -> Vec<DiscoveredModel> {
             .is_some_and(|inputs| inputs.iter().any(|i| i.as_str().is_some_and(|s| s == "image" || s.starts_with("image/"))));
 
         discovered.push(DiscoveredModel {
+            persistent: crate::FlashInference::parse(m),
+            tool_progress: crate::FlashInference::tool_progress(m),
             id: id.to_string(),
             display_name,
             is_loaded,
@@ -1542,6 +1553,8 @@ mod tests {
         let listed = ServerDiscovery {
             base_url: "x".into(),
             models: vec![DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 id: "m".into(),
                 display_name: None,
                 is_loaded: false,
@@ -1563,6 +1576,8 @@ mod tests {
     #[test]
     fn a_loaded_model_left_out_of_the_list_is_still_found() {
         let model = |id: &str| DiscoveredModel {
+            persistent: None,
+            tool_progress: false,
             id: id.into(),
             display_name: None,
             is_loaded: false,
@@ -1582,6 +1597,8 @@ mod tests {
     #[test]
     fn a_model_is_listed_under_the_name_the_server_gave_it() {
         let model = DiscoveredModel {
+            persistent: None,
+            tool_progress: false,
             id: "models/gemini-3-flash".into(),
             display_name: Some("Gemini 3 Flash".into()),
             is_loaded: false,

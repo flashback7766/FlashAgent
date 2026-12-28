@@ -444,7 +444,7 @@ fn event_to_json(event: &flashagent_core::LoopEvent) -> serde_json::Value {
     match event {
         // The client draws a call from "tool_start"; what the model is still
         // writing is a local courtesy row, not something the room polls for.
-        LoopEvent::ToolPreparing { .. } => serde_json::Value::Null,
+        LoopEvent::ToolPreparing { .. } | LoopEvent::ToolPreview(_) | LoopEvent::Task(_) => serde_json::Value::Null,
         LoopEvent::TurnDelta(text) => serde_json::json!({"type": "text", "text": text}),
         LoopEvent::ReasoningDelta(_) => serde_json::json!({"type": "thinking"}),
         LoopEvent::ToolStarted { name, args_json, .. } => serde_json::json!({

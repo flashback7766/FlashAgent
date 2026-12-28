@@ -104,6 +104,10 @@ impl App {
         }
         self.cache_warm_key = Some(key);
         let mut opts = build_turn_options(&self.config, &self.current_effort);
+        opts.task = None;
+        if source.flash_inference().is_some() && opts.custom_effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("max")) {
+            flashagent_core::config::apply_effort(&mut opts, "high");
+        }
         opts.max_tokens = Some(1);
         // Under "auto" the thinking switch depends on the unwritten prompt, and some
         // templates put it in the system turn; the warm-up assumes a task.

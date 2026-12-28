@@ -174,6 +174,10 @@ pub struct SelectMenu<T> {
     shown: std::cell::Cell<usize>,
     /// What is typed can be chosen as it stands: a model the server did not list.
     pub custom_entry: bool,
+    /// Index of the first shortcut in help. Empty search browses only
+    /// the selected section. A query searches the entire reference.
+    pub shortcuts: Option<usize>,
+    detail_rows: std::cell::Cell<usize>,
 }
 
 impl<T> SelectMenu<T> {
@@ -188,6 +192,8 @@ impl<T> SelectMenu<T> {
             uncounted: 0,
             shown: std::cell::Cell::new(10),
             custom_entry: false,
+            shortcuts: None,
+            detail_rows: std::cell::Cell::new(1),
         }
     }
 
@@ -210,7 +216,12 @@ impl<T> SelectMenu<T> {
 
     pub fn filtered_indices(&self) -> Vec<usize> {
         if self.filter.is_empty() {
-            return (0..self.items.len()).collect();
+            let range = match self.shortcuts.map(|n| n.min(self.items.len())) {
+                Some(mid) if self.selected >= mid => mid..self.items.len(),
+                Some(mid) => 0..mid,
+                None => 0..self.items.len(),
+            };
+            return range.collect();
         }
         self.items
             .iter()
@@ -292,6 +303,23 @@ impl<T> SelectMenu<T> {
         true
     }
 
+    fn card_width(width: usize) -> usize {
+        width.min(100)
+    }
+
+    pub fn contains_column(width: usize, column: usize) -> bool {
+        let card = Self::card_width(width);
+        let left = (width - card) / 2;
+        column > left && column < (left + card).saturating_sub(1)
+    }
+
+    pub fn click_at(&mut self, line: usize, column: usize, width: usize) -> MenuClick {
+        if !Self::contains_column(width, column) {
+            return MenuClick::None;
+        }
+        self.click(line)
+    }
+
     /// Paging moves the list but must never confirm the item it reveals.
     pub fn click(&mut self, line: usize) -> MenuClick {
         // Line 0 is the title; below the items the border and hints sit.
@@ -323,8 +351,7 @@ impl<T> SelectMenu<T> {
             }
             row += 1;
         }
-        // The selected item's description is one reserved row under the list.
-        row += 1;
+        row += self.detail_rows.get();
         if end < matches.len() && line == row {
             self.page_down();
             return MenuClick::Page;
@@ -334,22 +361,38 @@ impl<T> SelectMenu<T> {
 
     pub fn push_filter_char(&mut self, c: char) {
         self.filter.push(c);
-        let matches = self.filtered_indices();
-        if !matches.is_empty() && !matches.contains(&self.selected) {
-            self.selected = matches[0];
-        }
+        self.ensure_selection();
+    }
+
+    /// One pass over the index for an entire paste. A session's searchable
+    /// text may include many long messages.
+    pub fn push_filter(&mut self, text: &str) {
+        self.filter.push_str(text);
+        self.ensure_selection();
     }
 
     pub fn pop_filter_char(&mut self) {
-        self.filter.pop();
+        use unicode_segmentation::UnicodeSegmentation;
+        if let Some((at, _)) = self.filter.grapheme_indices(true).next_back() {
+            self.filter.truncate(at);
+        }
+        self.ensure_selection();
+    }
+
+    fn ensure_selection(&mut self) {
         let matches = self.filtered_indices();
-        if !matches.is_empty() && !matches.contains(&self.selected) {
-            self.selected = matches[0];
+        if let Some(&first) = matches.first().filter(|_| !matches.contains(&self.selected)) {
+            self.selected = first;
         }
     }
 
     pub fn selected_value(&self) -> Option<&T> {
-        self.items.get(self.selected).map(|it| &it.value)
+        let item = self.items.get(self.selected)?;
+        if self.filter.is_empty() || self.filtered_indices().contains(&self.selected) {
+            Some(&item.value)
+        } else {
+            None
+        }
     }
 
     pub fn select_by_value(&mut self, val: &T)
@@ -368,7 +411,8 @@ impl<T> SelectMenu<T> {
     /// In at most `max_rows` rows, so the title and the selected item stay on
     /// a short screen: at 80x24 ten two-row items did not fit.
     pub fn render_in(&self, width: usize, max_rows: usize, hover: Option<usize>, flash: Option<usize>) -> Vec<RenderLine> {
-        let card_w = width.min(96);
+        let card_w = Self::card_width(width);
+        let indent = " ".repeat((width - card_w) / 2);
         let inner_w = card_w.saturating_sub(2);
         let border_color = "\x1b[38;2;95;90;85m";
         let reset = "\x1b[0m";
@@ -394,14 +438,26 @@ impl<T> SelectMenu<T> {
             }
         });
 
-        let counted = self.items.len().saturating_sub(self.uncounted);
+        let reference = self.shortcuts.is_some();
+        let title = match self.shortcuts {
+            Some(split) if self.filter.is_empty() => {
+                let section = if self.selected < split { "Commands" } else { "Keys" };
+                format!("{} · {}", self.title, crate::i18n::tr(section))
+            }
+            _ => self.title.clone(),
+        };
+        let counted = if reference && self.filter.is_empty() { total_matches } else { self.items.len().saturating_sub(self.uncounted) };
         let count_str = if self.filter.is_empty() {
             format!("({})", item_noun.counted(counted as u64))
         } else {
             format!("({}/{counted} · \"{}\")", matches.iter().filter(|&&i| i < counted).count(), self.filter)
         };
         let title_styled = crate::tool_views::clip_ellipsis(
-            &format!(" \x1b[1;38;2;225;175;95m{}\x1b[0m \x1b[38;2;160;155;145m{count_str}\x1b[0m ", self.title),
+            &if !self.filter.is_empty() && visible_width(&title) + visible_width(&count_str) + 6 > inner_w {
+                format!(" \x1b[1;38;2;225;175;95m{count_str}\x1b[0m ")
+            } else {
+                format!(" \x1b[1;38;2;225;175;95m{title}\x1b[0m \x1b[38;2;160;155;145m{count_str}\x1b[0m ")
+            },
             inner_w.saturating_sub(3),
         );
         let title_vis = visible_width(&title_styled);
@@ -435,8 +491,13 @@ impl<T> SelectMenu<T> {
             let cur_pos = matches.iter().position(|&idx| idx == self.selected).unwrap_or(0);
             // Title, the paging rows, the reserved description row and the
             // bottom border: the rest is one row per item.
-            let fit = max_rows.saturating_sub(6).max(1);
-            let page_size = self.page_size.min(fit);
+            // Long identifiers and hidden search matches get a second row
+            // when space allows. Reserve it for the whole list so moving
+            // the cursor does not shift the sheet.
+            let detail_rows = if max_rows >= 14 && (self.custom_entry || reference) { 2 } else { 1 };
+            self.detail_rows.set(detail_rows);
+            let fit = max_rows.saturating_sub(5 + detail_rows).max(1);
+            let page_size = self.page_size.max(1).min(fit);
             self.shown.set(page_size);
             let start = if cur_pos < page_size {
                 0
@@ -466,9 +527,14 @@ impl<T> SelectMenu<T> {
                 ));
             }
 
+            // Show what the other options mean before the user has to
+            // arrow through them. A tight pane still has a detail row.
+            let widest = matches[start..end].iter().map(|&i| visible_width(&self.items[i].label)).max().unwrap_or(0);
+            let max_column = if self.custom_entry { inner_w.saturating_sub(45).min(inner_w / 2) } else { inner_w / 2 };
+            let column = widest.clamp(9, max_column.max(9));
             for &idx in &matches[start..end] {
                 let item = &self.items[idx];
-                let is_cur = idx == self.selected;
+                let is_cur = idx == matches[cur_pos];
                 let item_line = lines.len();
                 let is_hover = !is_cur && hover == Some(item_line) && flash != Some(item_line);
                 let is_press = flash == Some(item_line);
@@ -479,31 +545,55 @@ impl<T> SelectMenu<T> {
                 } else {
                     ("  ", format!("\x1b[38;2;160;155;145m{}\x1b[0m", item.label))
                 };
-                let line = format!("{cursor} {label_styled}");
+                let line = if let Some(desc) = item.description.as_ref().filter(|_| {
+                    inner_w >= 44 && visible_width(&item.label) <= column
+                }) {
+                    let spaces = " ".repeat(column.saturating_sub(visible_width(&item.label)) + 3);
+                    let info = crate::tool_views::clip_ellipsis(desc, inner_w.saturating_sub(column + 7));
+                    let ink = if is_cur { "\x1b[38;2;158;203;230m" } else { "\x1b[38;2;135;130;125m" };
+                    format!("{cursor} {label_styled}{spaces}{ink}{info}{reset}")
+                } else {
+                    format!("{cursor} {label_styled}")
+                };
                 lines.push((
                     LineKind::System,
                     if is_cur { pad_row_bg(&line) } else { pad_row(&line) },
                 ));
             }
 
-            // The selected item's explanation, in one reserved row: the list
-            // stays a list, and the screen no longer pays two rows per item.
-            let described = self.items.get(self.selected).and_then(|item| {
-                let hidden = item.hidden_match(&self.filter.to_lowercase());
-                match (&item.description, hidden) {
-                    (Some(desc), Some(piece)) => Some(format!("{desc} · {piece}")),
-                    (Some(desc), None) => Some(desc.clone()),
-                    (None, Some(piece)) => Some(piece.to_string()),
-                    (None, None) => None,
+            let item = &self.items[matches[cur_pos]];
+            let hidden = if self.custom_entry { None } else { item.hidden_match(&self.filter.to_lowercase()) };
+            let details = match (&item.description, hidden) {
+                (Some(desc), Some(piece)) => format!("{piece} · {desc}"),
+                (_, Some(piece)) => piece.to_owned(),
+                (Some(desc), _) if self.custom_entry && item.search_text.is_some() => {
+                    let id = item.search_text.as_deref().unwrap_or_default();
+                    if inner_w < 44 || visible_width(&item.label) > column || visible_width(desc) + column + 7 > inner_w {
+                        format!("{id}  ·  {desc}")
+                    } else {
+                        id.to_owned()
+                    }
                 }
-            });
-            lines.push((
-                LineKind::System,
-                pad_row(&format!(
-                    "  \x1b[38;2;135;130;125m{}\x1b[0m",
-                    described.as_deref().unwrap_or("")
-                )),
-            ));
+                (Some(desc), _) if visible_width(&item.label) + 4 > inner_w => format!("{}  ·  {desc}", item.label),
+                (Some(desc), _) if visible_width(&item.label) > column => desc.clone(),
+                (Some(desc), _) if inner_w < 44 || visible_width(desc) + column + 7 > inner_w => desc.clone(),
+                _ => String::new(),
+            };
+            let wrapped = crate::wrap_styled(&details, inner_w.saturating_sub(4).max(1));
+            let detail_rows = if reference || self.custom_entry {
+                if details.is_empty() { 0 } else { detail_rows.min(wrapped.len()) }
+            } else {
+                detail_rows
+            };
+            self.detail_rows.set(detail_rows);
+            let mut detail = wrapped.into_iter();
+            for i in 0..detail_rows {
+                let mut part = detail.next().unwrap_or_default();
+                if i + 1 == detail_rows && detail.next().is_some() {
+                    part.push('…');
+                }
+                lines.push((LineKind::System, pad_row(&format!("  \x1b[38;2;160;155;145m{part}{reset}"))));
+            }
 
             if end < total_matches {
                 let ink = paging_ink(lines.len(), hover, flash);
@@ -521,17 +611,22 @@ impl<T> SelectMenu<T> {
             LineKind::System,
             format!("{border_color}╰{}╯{reset}", "─".repeat(inner_w)),
         ));
-        let mut hints = vec![
-            ("↑/↓", "move"),
-            ("Enter", "select"),
-            ("type", if self.custom_entry { "to filter or enter an id" } else { "to filter" }),
-        ];
+        let mut hints = if reference {
+            let target = if self.shortcuts.is_some_and(|mid| self.selected < mid) { "Keys" } else { "Commands" };
+            vec![("Tab", target), ("↑/↓", "move"), (crate::i18n::tr("type"), "to filter")]
+        } else {
+            vec![("↑/↓", "move"), ("Enter", "select"), (crate::i18n::tr("type"), if self.custom_entry { "to filter or enter an id" } else { "to filter" })]
+        };
         if total_matches > self.page() {
             hints.push(("PgUp/PgDn", "page"));
         }
-        hints.push(("Esc", "cancel"));
-        lines.push((LineKind::System, format!("  {}", crate::key_hints(&hints, width.saturating_sub(2)))));
-
+        hints.push(("Esc", if reference { "close" } else { "cancel" }));
+        lines.push((LineKind::System, format!("  {}", crate::key_hints(&hints, card_w.saturating_sub(2)))));
+        if !indent.is_empty() {
+            for (_, line) in &mut lines {
+                line.insert_str(0, &indent);
+            }
+        }
         lines
     }
 }

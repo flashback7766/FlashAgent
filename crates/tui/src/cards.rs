@@ -4,15 +4,19 @@ use flashagent_tui::WelcomeCard;
 impl App {
     /// Only while the conversation has not started.
     pub(crate) fn refresh_welcome(&mut self, source: &BackendSource, mood: MascotMood) {
+        self.sync_task_provider(source);
         self.animate_welcome(source, mood, None, None);
     }
 
-    /// The model, the provider or the level changed after the conversation
-    /// started: the card at the top says what runs now. Before the first
-    /// message it is the same card, drawn as usual.
+    /// After a prompt the dock owns live model and provider changes.
     pub(crate) fn refresh_welcome_state(&mut self, source: &BackendSource, mood: MascotMood) {
+        self.sync_task_provider(source);
+        if self.chat.has_user_message() {
+            self.renderer.mark_dirty();
+            return;
+        }
         let card = self.welcome_lines(source, mood, None, 1.0);
-        self.chat.update_welcome_card_state(card);
+        self.chat.update_welcome_card(card);
         self.renderer.mark_dirty();
     }
 
@@ -25,7 +29,7 @@ impl App {
         reveal: f32,
     ) -> flashagent_tui::WelcomeRender {
         let (w, h) = self.last_term_size;
-        let th_sum = thinking_summary_str(source, &self.current_effort);
+        let th_sum = thinking_summary_str(source, &self.dock_effort(source));
         let model_display = self.model_display(source, &self.current_model);
         let orch_label = self.config.active_orchestrator_preset().map(|p| {
             let pm = if p.planner.model.trim().is_empty() {
@@ -73,6 +77,54 @@ impl App {
         // Only the rows that changed are drawn; mark dirty so the next frame diffs them.
         self.chat.update_welcome_card(card);
         self.renderer.mark_dirty();
+    }
+}
+
+/// Local state of a single approval. A second request can have the exact
+/// same arguments: keep the viewport attached to the gate's sequence ID.
+#[derive(Default)]
+pub(crate) struct ApprovalReview {
+    pub(crate) id: Option<u64>,
+    pub(crate) open: bool,
+    offset: std::cell::Cell<usize>,
+    page: std::cell::Cell<usize>,
+    limit: std::cell::Cell<usize>,
+}
+
+impl ApprovalReview {
+    pub(crate) fn toggle(&mut self) {
+        self.open = !self.open;
+        self.offset.set(0);
+    }
+
+    pub(crate) fn viewport(&self, total: usize, slots: usize) -> std::ops::Range<usize> {
+        let limit = total.saturating_sub(slots);
+        self.limit.set(limit);
+        self.page.set(slots);
+        let from = self.offset.get().min(limit);
+        self.offset.set(from);
+        from..(from + slots).min(total)
+    }
+
+    pub(crate) fn scroll(&self, by: isize) {
+        self.offset.set(self.offset.get().saturating_add_signed(by).min(self.limit.get()));
+    }
+
+    pub(crate) fn navigate(&self, key: KeyCode) -> bool {
+        if !self.open {
+            return false;
+        }
+        let by = match key {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -(self.page.get() as isize),
+            KeyCode::PageDown => self.page.get() as isize,
+            KeyCode::Home => isize::MIN,
+            KeyCode::End => isize::MAX,
+            _ => return false,
+        };
+        self.scroll(by);
+        true
     }
 }
 

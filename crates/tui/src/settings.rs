@@ -2,7 +2,7 @@
 
 use flashagent_core::{AppConfig, PermissionMode, PersonalityTrait};
 use crossterm::event::{KeyCode, KeyModifiers};
-use crate::{LineKind, RenderLine};
+use crate::{i18n::tr, panel::{padded, window, Panel, ACCENT, KEY, MUTED, RESET, RULE, TEXT}, visible_width, RenderLine};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
@@ -146,8 +146,106 @@ fn role_short(spec: &flashagent_core::RoleModelSpec) -> String {
     }
 }
 
-/// The first item row of the card: title, tabs line and separator before it.
-const FIRST_ITEM_LINE: usize = 3;
+/// Measured once by the same code for drawing, hovering and activation.
+/// On a small pane, show named neighbouring tabs instead of bare numbers.
+struct SettingsLayout {
+    panel: Panel,
+    rail: usize,
+    tabs: Vec<(usize, usize, SettingsTab)>,
+    first_row: usize,
+    rows: usize,
+    range: std::ops::Range<usize>,
+    notes: usize,
+    label_width: usize,
+    value_width: usize,
+}
+
+impl SettingsLayout {
+    fn new(width: usize, height: usize, tab: SettingsTab, index: usize, items: &[(&str, String)]) -> Self {
+        let panel = Panel::new(width, 112);
+        let all = SettingsTab::all();
+        let longest = all.iter().map(|t| visible_width(t.label())).max().unwrap_or(0);
+        let rail = if panel.inner >= longest + 54 && height >= all.len() + 6 {
+            longest + 4
+        } else {
+            0
+        };
+        let mut tabs = Vec::new();
+        let first_row = if rail > 0 {
+            1
+        } else {
+            let active = all.iter().position(|&t| t == tab).unwrap_or(0);
+            let span = |i: usize| visible_width(all[i].label()) + 2;
+            let mut lo = active;
+            let mut hi = active + 1;
+            let mut used = span(active);
+            // Reserve cells for arrows at both ends. The range always contains the active tab.
+            while lo > 0 || hi < all.len() {
+                let left = lo > 0 && used + span(lo - 1) + 4 <= panel.inner;
+                let right = hi < all.len() && used + span(hi) + 4 <= panel.inner;
+                if left && (!right || active - lo < hi - active) {
+                    lo -= 1;
+                    used += span(lo);
+                } else if right {
+                    used += span(hi);
+                    hi += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut start = panel.x + 2;
+            for (i, &which) in all.iter().enumerate().take(hi).skip(lo) {
+                let end = start + span(i);
+                tabs.push((start, end, which));
+                start = end;
+            }
+            3
+        };
+        let available = height.saturating_sub(first_row + 2);
+        let notes = if available >= 5 { 2 } else { 0 };
+        let divider = usize::from(available >= 13);
+        let slots = available.saturating_sub(notes + divider).max(1);
+        let rows = if rail > 0 { slots.min(10).max(all.len()) } else { slots.min(10) };
+        let range = window(items.len(), index, rows);
+        let values = panel.inner.saturating_sub(if rail == 0 { 0 } else { rail + 2 });
+        let widest = items.iter().map(|(label, _)| visible_width(label)).max().unwrap_or(0);
+        let label_width = (widest + 1).min(values / 2).min(26);
+        let value_width = values.saturating_sub(label_width + 3);
+        Self { panel, rail, tabs, first_row, rows, range, notes, label_width, value_width }
+    }
+
+    fn tab_at(&self, row: usize, col: usize) -> Option<SettingsTab> {
+        if self.rail != 0 {
+            if !(self.panel.x..self.panel.x + self.rail).contains(&col) {
+                return None;
+            }
+            return SettingsTab::all().get(row.checked_sub(self.first_row)?).copied();
+        }
+        if row != 1 {
+            return None;
+        }
+        if let Some(&(from, _, first)) = self.tabs.first() {
+            if first != SettingsTab::General && (from.saturating_sub(2)..from).contains(&col) {
+                return Some(first.prev());
+            }
+        }
+        if let Some(&(_, to, last)) = self.tabs.last() {
+            if last != SettingsTab::Subagents && (to..to + 2).contains(&col) {
+                return Some(last.next());
+            }
+        }
+        self.tabs.iter().find(|(a, b, _)| (*a..*b).contains(&col)).map(|&(_, _, t)| t)
+    }
+
+    fn item_at(&self, row: usize, col: usize) -> Option<usize> {
+        let x = self.panel.x + if self.rail == 0 { 0 } else { self.rail + 2 };
+        if !(x..self.panel.x + self.panel.inner).contains(&col) {
+            return None;
+        }
+        let idx = self.range.start + row.checked_sub(self.first_row)?;
+        self.range.contains(&idx).then_some(idx)
+    }
+}
 
 pub struct SettingsView {
     pub config: AppConfig,
@@ -213,6 +311,17 @@ impl SettingsView {
         }
     }
 
+    fn persistent_enabled(&self) -> bool {
+        self.config.persistent_mode || (crate::autocomplete::flash_inference() && self.config.thinking_effort == "max")
+    }
+
+    fn toggle_persistent(&mut self) {
+        self.config.persistent_mode = !self.persistent_enabled();
+        if !self.config.persistent_mode && crate::autocomplete::flash_inference() && self.config.thinking_effort == "max" {
+            self.config.thinking_effort = "high".to_string();
+        }
+    }
+
     /// Drawing and selection both use this list, so every drawn row is reachable.
     fn items(&self) -> Vec<(&'static str, String)> {
     match self.active_tab {
@@ -244,10 +353,7 @@ impl SettingsView {
             } else { crate::i18n::tr("Off (nothing is written when the app falls over)").into() }),
             (crate::i18n::tr("Auto-save sessions"), if self.config.auto_save_sessions { crate::i18n::tr("Enabled (auto-resume)").into() } else { crate::i18n::tr("Disabled").into() }),
             (crate::i18n::tr("External editor"), self.config.external_editor.clone()),
-            // The language of what the user reads. It applies at once: the
-            // hints, /help and the tips speak it from the next frame. The
-            // Settings screen stays English for now: half of it in two
-            // languages is worse than all of it in one.
+            // The interface changes language on the next frame.
             (
                 crate::i18n::tr("Interface language"),
                 crate::i18n::Lang::from_code(&self.config.interface_language).label().to_string(),
@@ -272,7 +378,9 @@ impl SettingsView {
             }),
         ],
         SettingsTab::Reasoning => vec![
-            (crate::i18n::tr("Thinking effort"), self.config.thinking_effort.clone()),
+            (crate::i18n::tr("Thinking effort"), if self.persistent_enabled() && crate::autocomplete::flash_inference() {
+                "max".into()
+            } else { self.config.thinking_effort.clone() }),
             (crate::i18n::tr("Context alert"), if self.config.context_warn_threshold > 0 { crate::i18n::tr("Warn at {}%").replace("{}", &self.config.context_warn_threshold.to_string()) } else { crate::i18n::tr("Disabled").into() }),
             (crate::i18n::tr("Auto-compact history"), if self.config.auto_compact_context {
                 // Zero follows the window; "0%" would read as "always".
@@ -280,7 +388,7 @@ impl SettingsView {
                     0 => crate::i18n::tr("Enabled (auto: {}% for this window)").replace("{}", &flashagent_core::default_compact_threshold(self.context_capacity).to_string()),
                     pct => crate::i18n::tr("Enabled (at {pct}%)").replace("{pct}", &pct.to_string()),
                 }
-            } else { "Disabled".into() }),
+            } else { tr("Disabled").into() }),
             // Off by default: the warm-up is a request of its own, and only a
             // local server profits from it.
             (crate::i18n::tr("Context Auto Warm-up"), if self.config.auto_warm_prompt_cache {
@@ -310,6 +418,10 @@ impl SettingsView {
                     crate::i18n::tr("{} · temperature {:.2}").replace("{}", crate::i18n::tr(self.config.sampling_preset.label())).replace("{:.2}", &format!("{:.2}", self.config.temperature))
                 }
             }),
+            (tr("Persistent"), if self.persistent_enabled() {
+                if crate::autocomplete::flash_inference() { tr("Enabled · FlashInference Max").into() }
+                else { tr("Enabled · client").into() }
+            } else { tr("Disabled").into() }),
         ],
         SettingsTab::Goal => vec![
             (crate::i18n::tr("Step limit"), match self.config.goal_max_steps {
@@ -381,7 +493,18 @@ impl SettingsView {
     }
 
     pub fn handle_key(&mut self, code: KeyCode, _mods: KeyModifiers) -> SettingsAction {
+        if !matches!(code, KeyCode::Enter | KeyCode::Char(' ')) {
+            self.yolo_armed = false;
+        }
         match code {
+            KeyCode::Home | KeyCode::PageUp => {
+                self.selected_index = 0;
+                SettingsAction::None
+            }
+            KeyCode::End | KeyCode::PageDown => {
+                self.selected_index = self.total_items().saturating_sub(1);
+                SettingsAction::None
+            }
             // Saving is the caller's job: live mode and effort must not become defaults
             // unasked.
             KeyCode::Esc => SettingsAction::Close,
@@ -564,6 +687,10 @@ impl SettingsView {
                     SettingsAction::None
                 }
                 6 => SettingsAction::OpenSamplingMenu,
+                7 => {
+                    self.toggle_persistent();
+                    SettingsAction::None
+                }
                 _ => SettingsAction::None,
             },
             SettingsTab::Tools => match self.selected_index {
@@ -656,6 +783,7 @@ impl SettingsView {
                 4 => self.config.web_tools = !self.config.web_tools,
                 5 => self.cycle_network_retries(),
                 6 => self.cycle_sampling(),
+                7 => self.toggle_persistent(),
                 _ => {}
             },
             // Nothing on these tabs is a value: the rows open other screens.
@@ -777,6 +905,7 @@ impl SettingsView {
     /// stop at `high` and never reach the `xhigh` or `max` some models offer,
     /// and would offer levels the API refuses on a model that has fewer.
     fn cycle_effort(&mut self) {
+        if crate::autocomplete::flash_inference() { self.config.persistent_mode = false; }
         let presets: Vec<String> =
             if self.effort_choices.is_empty() { effort_choices_defaults() } else { self.effort_choices.clone() };
         let cur = self.config.thinking_effort.as_str();
@@ -828,6 +957,7 @@ impl SettingsView {
             return false;
         }
         let was = self.selected_index;
+        self.yolo_armed = false;
         self.selected_index = (self.selected_index as isize + dir as isize).clamp(0, total as isize - 1) as usize;
         self.selected_index != was
     }
@@ -838,212 +968,148 @@ impl SettingsView {
     /// selected acts, as Enter would. A click is a focus first, an action
     /// second, so a stray press on the way to another row changes nothing.
     pub fn click(&mut self, line: usize, column: usize, width: usize) -> SettingsAction {
-        if line == 1 {
-            if let Some(tab) = Self::tab_at(width, column, self.active_tab) {
-                if tab != self.active_tab {
-                    self.active_tab = tab;
-                    self.selected_index = 0;
-                }
-            }
-            return SettingsAction::None;
-        }
-        // The title, the tabs and the separator under them belong to the box;
-        // the first item is the fourth row of the card.
-        let Some(idx) = line.checked_sub(FIRST_ITEM_LINE) else { return SettingsAction::None };
-        if idx >= self.items().len() {
-            // The note, the hints and the border: part of the card, not of a row.
-            return SettingsAction::None;
-        }
-        if idx != self.selected_index {
-            self.selected_index = idx;
-            return SettingsAction::None;
-        }
-        self.trigger_action()
+        self.click_in(line, column, width, usize::MAX)
     }
 
-    /// Which tab a click on the tabs line landed on, if one. The line is
-    /// fitted and the labels measured the way `render` fits and measures
-    /// them, so a click means what the screen shows.
-    fn tab_at(width: usize, column: usize, active: SettingsTab) -> Option<SettingsTab> {
-        let box_w = width.saturating_sub(6).min(132);
-        let inner_text_w = box_w.saturating_sub(2);
-        let label_of = |tab: &SettingsTab, numbers_only: bool| -> (String, usize) {
-            let label = tab.label();
-            let shown = if numbers_only { label.split(' ').next().unwrap_or(label).to_string() } else { label.to_string() };
-            let cells = if *tab == active {
-                // The one in use sits in brackets, full label even when the
-                // others are their numbers.
-                label.chars().count() + 2
-            } else {
-                shown.chars().count() + 2
-            };
-            (shown, cells)
-        };
-        let fits = |gap: usize, numbers_only: bool| -> bool {
-            let gap_line = " ".repeat(gap);
-            let width = SettingsTab::all()
-                .iter()
-                .map(|tab| label_of(tab, numbers_only).1)
-                .sum::<usize>()
-                + gap_line.len() * (SettingsTab::all().len() - 1)
-                + 1;
-            width <= inner_text_w
-        };
-        let (gap, numbers_only) = [(2usize, false), (1, false), (0, false)]
-            .into_iter()
-            .find(|(gap, numbers_only)| fits(*gap, *numbers_only))
-            .unwrap_or((0, true));
-        // pad_row puts the content four cells in; the joined labels carry a
-        // leading space of their own.
-        let mut col = 5usize;
-        for (i, tab) in SettingsTab::all().iter().enumerate() {
-            let (_, cells) = label_of(tab, numbers_only);
-            if column >= col && column < col + cells {
-                return Some(*tab);
+    pub fn click_in(&mut self, line: usize, column: usize, width: usize, height: usize) -> SettingsAction {
+        let layout = SettingsLayout::new(width, height, self.active_tab, self.selected_index, &self.items());
+        if let Some(tab) = layout.tab_at(line, column) {
+            if tab != self.active_tab {
+                self.active_tab = tab;
+                self.selected_index = 0;
+                self.yolo_armed = false;
             }
-            col += cells;
-            if i + 1 < SettingsTab::all().len() {
-                col += gap;
+        } else if let Some(idx) = layout.item_at(line, column) {
+            if idx == self.selected_index {
+                return self.trigger_action();
             }
+            self.yolo_armed = false;
+            self.selected_index = idx;
         }
-        None
+        SettingsAction::None
     }
 
     pub fn render(&self, width: usize, hover: Option<(usize, u16)>, flash: Option<usize>) -> Vec<RenderLine> {
-        let mut lines = Vec::new();
-        let box_w = width.saturating_sub(6).min(132);
-        let inner_text_w = box_w.saturating_sub(2);
-        let border_color = "\x1b[38;2;160;155;145m";
-        let reset = "\x1b[0m";
+        self.render_in(width, usize::MAX, hover, flash)
+    }
 
-        let pad_row = |content: &str| -> String {
-            let clipped = crate::tool_views::clip_ellipsis(content, inner_text_w);
-            let clipped_vis = crate::visible_width(&clipped);
-            let pad = " ".repeat(inner_text_w.saturating_sub(clipped_vis));
-            format!("  {border_color}│{reset} {clipped}{pad} {border_color}│{reset}")
-        };
-
-        let title_styled = format!(" \x1b[1;38;2;225;175;95m{}\x1b[0m ", crate::i18n::tr("Settings"));
-        let title_vis = crate::visible_width(&title_styled);
-        let dashes = box_w.saturating_sub(title_vis + 1);
-        lines.push((
-            LineKind::System,
-            format!("  {border_color}╭─{title_styled}{border_color}{}╮{reset}", "─".repeat(dashes)),
-        ));
-
-        // Tighter as the window narrows; at the narrowest the other tabs are their numbers.
-        let tabs_line = |gap: usize, numbers_only: bool| -> String {
-            let tabs: Vec<String> = SettingsTab::all()
-                .iter()
-                .map(|tab| {
-                    let tab_lbl = tab.label();
-                    if *tab == self.active_tab {
-                        format!("\x1b[1;38;2;225;175;95m[{tab_lbl}]\x1b[0m")
-                    } else {
-                        let shown = if numbers_only { tab_lbl.split(' ').next().unwrap_or(tab_lbl) } else { tab_lbl };
-                        // The tab the pointer is over takes the colour of the
-                        // one in use, without its brackets: a hover says a
-                        // press would go there, not that it is there.
-                        let hovered =
-                            hover.is_some_and(|(line, col)| line == 1 && Self::tab_at(width, col as usize, self.active_tab) == Some(*tab));
-                        if hovered {
-                            format!("\x1b[38;2;185;150;90m {shown} \x1b[0m")
-                        } else {
-                            format!("\x1b[38;2;135;130;125m {shown} \x1b[0m")
-                        }
-                    }
-                })
-                .collect();
-            format!(" {}", tabs.join(&" ".repeat(gap)))
-        };
-        let tabs = [(2, false), (1, false), (0, false)]
-            .into_iter()
-            .map(|(gap, numbers_only)| tabs_line(gap, numbers_only))
-            .find(|line| crate::visible_width(line) <= inner_text_w)
-            .unwrap_or_else(|| tabs_line(0, true));
-        lines.push((LineKind::System, pad_row(&tabs)));
-        lines.push((
-            LineKind::System,
-            format!("  {border_color}├{}┤{reset}", "─".repeat(box_w)),
-        ));
-
+    pub fn render_in(&self, width: usize, height: usize, hover: Option<(usize, u16)>, flash: Option<usize>) -> Vec<RenderLine> {
         let items = self.items();
-        // Values get the room a narrow window leaves once labels are as long as they need.
-        let longest = items.iter().map(|(label, _)| label.chars().count()).max().unwrap_or(0);
-        let label_w = if inner_text_w < 60 { (longest + 1).min(24) } else { 24 };
-        let max_val_w = inner_text_w.saturating_sub(label_w + 4);
-
-        let hover_line = hover.map(|(l, _)| l);
-        for (idx, (label, val_raw)) in items.iter().enumerate() {
-            let card_line = FIRST_ITEM_LINE + idx;
-            let is_sel = idx == self.selected_index;
-            // The pointer is what a hover shows where nothing else moves; a
-            // click just made lights the whole row amber for a moment, so a
-            // press answers even where the state it changed does not show.
-            let is_hover = hover_line == Some(card_line) && !is_sel && flash != Some(card_line);
-            let is_press = flash == Some(card_line);
-            let ptr = if is_sel || is_press {
-                "\x1b[1;38;2;225;175;95m▸\x1b[0m"
-            } else if is_hover {
-                "\x1b[38;2;135;130;125m·\x1b[0m"
+        let layout = SettingsLayout::new(width, height, self.active_tab, self.selected_index, &items);
+        let panel = layout.panel;
+        let tab_hover = hover.and_then(|(row, col)| layout.tab_at(row, col as usize));
+        let row_hover = hover.and_then(|(row, col)| layout.item_at(row, col as usize));
+        let tab = |t: SettingsTab| {
+            let label = t.label();
+            if t == self.active_tab {
+                format!("{ACCENT}[{label}]{RESET}")
+            } else if Some(t) == tab_hover {
+                format!("{KEY} {label} {RESET}")
             } else {
-                " "
-            };
-            let val = crate::truncate_middle(val_raw, max_val_w);
-            let (label_styled, val_styled) = if is_press {
-                (
-                    format!("\x1b[1;38;2;225;175;95m{:<label_w$}\x1b[0m", label),
-                    format!("\x1b[1;38;2;225;175;95m{val}\x1b[0m"),
-                )
-            } else if is_sel {
-                (
-                    format!("\x1b[1;38;2;232;227;218m{:<label_w$}\x1b[0m", label),
-                    format!("\x1b[1;38;2;225;175;95m{val}\x1b[0m"),
-                )
-            } else if is_hover {
-                (
-                    format!("\x1b[38;2;232;227;218m{:<label_w$}\x1b[0m", label),
-                    format!("\x1b[38;2;232;227;218m{val}\x1b[0m"),
-                )
-            } else {
-                (
-                    format!("\x1b[38;2;160;155;145m{:<label_w$}\x1b[0m", label),
-                    format!("\x1b[38;2;232;227;218m{val}\x1b[0m"),
-                )
-            };
-            lines.push((LineKind::System, pad_row(&format!("{ptr} {label_styled} {val_styled}"))));
-        }
-
-        let note = match self.active_tab {
-            SettingsTab::Updates => format!("\x1b[38;2;225;175;95m{}\x1b[0m", crate::i18n::tr("* Takes effect after a restart")),
-            SettingsTab::General => format!(
-                "\x1b[38;2;135;130;125m{}\x1b[0m",
-                crate::i18n::tr("←/→ on Provider switches between the saved ones; Enter edits them.")
-            ),
-            SettingsTab::Style => {
-                format!(
-                    "\x1b[38;2;135;130;125m{}\x1b[0m",
-                    crate::i18n::tr("Tone only: tools and code are unaffected. Applies from your next message.")
-                )
+                format!("{MUTED} {label} {RESET}")
             }
-            _ => String::new(),
         };
-        for row in crate::wrap_styled(&note, inner_text_w.max(1)) {
-            lines.push((LineKind::System, pad_row(&row)));
+        let mut title = tr("Settings").to_string();
+        if layout.range.len() < items.len() {
+            title.push_str(&format!(" {MUTED}  {}/{}", self.selected_index + 1, items.len()));
         }
-        if note.is_empty() {
-            lines.push((LineKind::System, pad_row("")));
+        let mut lines = vec![panel.top(&title)];
+        if layout.rail == 0 {
+            let mut strip = if layout.tabs.first().is_some_and(|t| t.2 != SettingsTab::General) {
+                format!("{KEY}← {RESET}")
+            } else {
+                "  ".to_owned()
+            };
+            for &(_, _, t) in &layout.tabs {
+                strip.push_str(&tab(t));
+            }
+            if layout.tabs.last().is_some_and(|t| t.2 != SettingsTab::Subagents) {
+                strip.push_str(&format!("{KEY} →{RESET}"));
+            }
+            lines.push(panel.row(&strip));
+            lines.push(panel.divider());
         }
 
-        let hints: &[(&str, &str)] = &[("Tab/1-9", "switch tab"), ("↑/↓", "move"), ("Enter/←/→", "change"), ("Esc", "save and close")];
-        lines.push((LineKind::System, pad_row(&crate::key_hints(hints, inner_text_w.saturating_sub(1)))));
-
-        lines.push((
-            LineKind::System,
-            format!("  {border_color}╰{}╯{reset}", "─".repeat(box_w)),
-        ));
-
+        for row in 0..layout.rows {
+            let mut body = String::new();
+            if layout.rail != 0 {
+                let label = SettingsTab::all().get(row).copied().map(tab).unwrap_or_default();
+                let section = padded(&label, layout.rail);
+                body = format!("{section}{RULE}│{RESET} ");
+            }
+            let index = layout.range.start + row;
+            if let Some((label, value)) = items.get(index) {
+                let (ptr, key_color, val_color) = if index == self.selected_index {
+                    ("▸", "\x1b[1;38;2;232;227;218m", ACCENT)
+                } else if Some(index) == row_hover || (tab_hover.is_none() && flash == Some(layout.first_row + row)) {
+                    ("·", TEXT, KEY)
+                } else {
+                    (" ", MUTED, TEXT)
+                };
+                let label = padded(label, layout.label_width);
+                let short = self.short_value(index, value);
+                let value = crate::tool_views::clip_ellipsis(short, layout.value_width);
+                body.push_str(&format!("{ACCENT}{ptr}{RESET} {key_color}{label}{RESET} {val_color}{value}{RESET}"));
+            }
+            lines.push(panel.row(&body));
+        }
+        if height >= layout.first_row + 15 {
+            lines.push(panel.divider());
+        }
+        if layout.notes > 0 {
+            let note = self.note(&items, layout.value_width);
+            let color = if self.yolo_armed { ACCENT } else { MUTED };
+            let wrapped = crate::wrap_styled(&note, panel.inner.max(1));
+            for i in 0..layout.notes {
+                let row = wrapped.get(i).map_or("", String::as_str);
+                lines.push(panel.row(&format!("{color}{row}{RESET}")));
+            }
+        }
+        let keys: &[(&str, &str)] = if panel.inner >= 76 {
+            &[("Tab/1-9", "switch tab"), ("↑/↓", "move"), ("Enter/←/→", "change"), ("Esc", "save and close")]
+        } else {
+            &[("Tab/1-9", "tabs"), ("Enter", "change"), ("Esc", "save and close")]
+        };
+        lines.push(panel.row(&crate::key_hints(keys, panel.inner)));
+        lines.push(panel.bottom());
         lines
+    }
+
+    fn short_value<'a>(&self, idx: usize, value: &'a str) -> &'a str {
+        // Toggle explanations belong in the detail area. Never shorten a
+        // provider or model just because its name contains parentheses.
+        match (self.active_tab, idx) {
+            (SettingsTab::General, 0) => value.rsplit_once(" · ").map_or(value, |(name, _)| name),
+            (SettingsTab::General, 9) => tr("Add a provider"),
+            (SettingsTab::General, 3..=6) | (SettingsTab::Updates, 0) |
+            (SettingsTab::Aesthetics, 0..=4) | (SettingsTab::Reasoning, 3 | 4 | 7) => {
+                value.split_once(" (").map_or(value, |(on, _)| on.trim_end_matches('.'))
+            }
+            _ => value,
+        }
+    }
+
+    fn note(&self, items: &[(&str, String)], value_width: usize) -> String {
+        let Some((label, value)) = items.get(self.selected_index) else { return String::new() };
+        if self.active_tab == SettingsTab::General && self.selected_index == 0 {
+            let hint = tr("←/→ switch provider · Enter edit");
+            let endpoint = &self.config.active_profile().url;
+            return format!("{endpoint}\n{hint}");
+        }
+        if self.short_value(self.selected_index, value) != value || visible_width(value) > value_width {
+            return format!("{label}  ·  {value}");
+        }
+        match self.active_tab {
+            SettingsTab::Updates => tr("* Takes effect after a restart").to_owned(),
+            SettingsTab::Style => tr("Tone only: tools and code are unaffected. Applies from your next message.").to_owned(),
+            SettingsTab::General if self.selected_index == 1 => tr("Enter opens the model list").to_owned(),
+            SettingsTab::General if self.selected_index == 2 => tr("Shift+Tab cycles permission modes in the chat").to_owned(),
+            SettingsTab::General if self.selected_index == 8 => tr("The interface language changes immediately").to_owned(),
+            SettingsTab::Reasoning if self.selected_index == 0 => tr("F4 opens the same list in the chat").to_owned(),
+            SettingsTab::Reasoning if self.selected_index == 7 => tr("Up to 24h while connected · current permissions · limits in Settings → Goal").to_owned(),
+            SettingsTab::Goal => tr("Limits for /goal and Persistent tasks").to_owned(),
+            _ => String::new(),
+        }
     }
 }
 
@@ -1218,10 +1284,16 @@ mod tests {
         let cfg = AppConfig::default();
         let view = SettingsView::new(cfg, vec!["model-a".into()]);
 
-        for width in [44, 50, 60, 80, 100, 120] {
+        for width in [44, 50, 60, 70, 71, 72, 73, 74, 75, 80, 100, 120] {
             let rendered = view.render(width, None, None);
             let tabs = crate::strip_ansi(&rendered[1].1);
-            assert!(tabs.contains("[1 General]") && tabs.contains(" 7") && !tabs.contains('…'), "{width}: {tabs:?}");
+            let horizontal = tabs.contains("2 Updates");
+            assert!(tabs.contains("[1 General]"), "{width}: {tabs:?}");
+            if !horizontal {
+                for tab in SettingsTab::all() {
+                    assert!(rendered.iter().any(|(_, line)| line.contains(tab.label())), "missing {tab:?} at {width}");
+                }
+            }
             assert!(!rendered.is_empty());
             let expected_w = crate::visible_width(&rendered[0].1);
             assert!(expected_w <= width, "Row width {expected_w} exceeds terminal width {width}");
@@ -1329,7 +1401,9 @@ mod tests {
     fn the_provider_row_shows_the_one_in_use_and_the_arrows_go_through_the_saved_ones() {
         let mut view = SettingsView::new(with_providers(), vec!["model-a".into(), "model-b".into()]);
         let shown = |v: &SettingsView| v.render(120, None, None).iter().map(|(_, t)| crate::strip_ansi(t)).collect::<Vec<_>>().join("\n");
-        assert!(shown(&view).contains("Home · http://localhost:1234/v1"), "{}", shown(&view));
+        let screen = shown(&view);
+        assert!(screen.lines().any(|row| row.contains("Provider") && row.contains("Home")), "{screen}");
+        assert!(screen.contains("http://localhost:1234/v1"), "{screen}");
         assert!(!shown(&view).contains("restart"), "a provider applies at once: {}", shown(&view));
         view.handle_key(KeyCode::Right, KeyModifiers::empty());
         assert_eq!(view.config.active_profile().name, "Claude");
@@ -1392,13 +1466,13 @@ mod mouse_tests {
     fn a_click_selects_its_row_and_the_selected_row_acts() {
         let mut view = SettingsView::new(AppConfig::default(), Vec::new());
         // General tab: 0 provider, 1 model, 2 mode, 3 YOLO, 4 safe mode.
-        assert_eq!(view.click(FIRST_ITEM_LINE + 4, 10, 100), SettingsAction::None);
+        assert_eq!(view.click(1 + 4, 35, 100), SettingsAction::None);
         assert_eq!(view.selected_index, 4, "the first click only focuses the row");
         let before = view.config.safe_mode;
-        assert_eq!(view.click(FIRST_ITEM_LINE + 4, 10, 100), SettingsAction::None);
+        assert_eq!(view.click(1 + 4, 35, 100), SettingsAction::None);
         assert_eq!(view.config.safe_mode, !before, "the focused row acts, as Enter would");
         // The note, the hints and the border belong to the card, not to a row.
-        assert_eq!(view.click(FIRST_ITEM_LINE + 40, 10, 100), SettingsAction::None);
+        assert_eq!(view.click(1 + 40, 35, 100), SettingsAction::None);
         assert_eq!(view.selected_index, 4, "nothing below the rows moved the selection");
     }
 
@@ -1436,26 +1510,54 @@ mod mouse_tests {
 
     #[test]
     fn a_click_on_the_tabs_line_switches_to_the_label_it_landed_on() {
-        let mut view = SettingsView::new(AppConfig::default(), Vec::new());
-        // The span the Updates label takes, laid out the way render lays it out.
-        let mut first = None;
-        let mut last = None;
-        for column in 0..120 {
-            if SettingsView::tab_at(100, column, SettingsTab::General) == Some(SettingsTab::Updates) {
-                first.get_or_insert(column);
-                last = Some(column);
+        for (width, height) in [(100, 25), (80, 22), (55, 12), (44, 11)] {
+            let mut view = SettingsView::new(AppConfig::default(), Vec::new());
+            let rows = view.render_in(width, height, None, None);
+            let (row, col) = rows.iter().enumerate().find_map(|(i, (_, line))| {
+                let plain = crate::strip_ansi(line);
+                plain.find("2 Updates").map(|n| (i, crate::visible_width(&plain[..n])))
+            }).expect("Updates must be visible");
+            assert_eq!(view.click_in(row, col, width, height), SettingsAction::None);
+            assert_eq!(view.active_tab, SettingsTab::Updates);
+            assert_eq!(view.selected_index, 0);
+            view.click_in(row, width + 2, width, height);
+            assert_eq!(view.active_tab, SettingsTab::Updates);
+        }
+    }
+
+    #[test]
+    fn every_setting_and_its_heading_are_reachable_in_a_split_pane() {
+        for (w, h) in [(34, 9), (44, 12), (60, 12), (80, 22), (132, 32)] {
+            let mut view = SettingsView::new(AppConfig::default(), vec![]);
+            for &tab in SettingsTab::all() {
+                view.active_tab = tab;
+                for i in 0..view.total_items() {
+                    view.selected_index = i;
+                    let rows = view.render_in(w, h, None, None);
+                    assert!(rows.len() <= h);
+                    assert!(rows.iter().all(|(_, t)| crate::visible_width(t) <= w));
+                    assert!(rows.first().unwrap().1.contains("Settings"));
+                    assert!(rows.iter().any(|(_, row)| row.contains(tab.label())), "{w}x{h} {tab:?}");
+                    let (row, col) = rows.iter().enumerate().find_map(|(i, (_, text))| {
+                        let line = crate::strip_ansi(text);
+                        line.find('▸').map(|n| (i, crate::visible_width(&line[..n])))
+                    }).expect("the selected row");
+                    let layout = SettingsLayout::new(w, h, tab, i, &view.items());
+                    assert_eq!(layout.item_at(row, col), Some(i));
+                    assert!(layout.item_at(rows.len() - 1, col).is_none());
+                }
             }
         }
-        let first = first.expect("the Updates label sits somewhere on the tabs line");
-        let last = last.expect("and it ends");
-        for column in first..=last {
-            assert_eq!(SettingsView::tab_at(100, column, SettingsTab::General), Some(SettingsTab::Updates), "column {column}");
+    }
+
+    #[test]
+    fn leaving_the_yolo_row_cancels_the_pending_confirmation() {
+        let mut view = SettingsView::new(AppConfig::default(), vec![]);
+        view.selected_index = 3;
+        for key in [KeyCode::Enter, KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
+            view.handle_key(key, KeyModifiers::NONE);
         }
-        // The click does what the label says: the tab changes, its rows start over.
-        assert_eq!(view.click(1, first, 100), SettingsAction::None);
-        assert_eq!(view.active_tab, SettingsTab::Updates);
-        assert_eq!(view.selected_index, 0);
-        // Past the box's right border there is no label at all.
-        assert_eq!(SettingsView::tab_at(100, 130, SettingsTab::General), None);
+        assert!(!view.config.yolo_mode);
+        assert!(view.yolo_armed);
     }
 }

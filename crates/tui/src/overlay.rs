@@ -7,6 +7,7 @@ use flashagent_tui::memory_view::MemoryModal;
 /// one is open; opening another replaces it.
 pub(crate) enum Overlay {
     Effort(SelectMenu<String>),
+    Help(SelectMenu<String>),
     Theme(Box<ThemePicker>),
     Model(SelectMenu<String>),
     /// /provider: switch, add or edit.
@@ -46,7 +47,7 @@ impl Overlay {
     /// For mouse-wheel scrolling.
     pub(crate) fn select_menu_mut(&mut self) -> Option<&mut SelectMenu<String>> {
         match self {
-            Overlay::Effort(menu) | Overlay::Model(menu) | Overlay::Provider(menu) | Overlay::Sessions(menu) | Overlay::Palette(menu) => Some(menu),
+            Overlay::Help(menu) | Overlay::Effort(menu) | Overlay::Model(menu) | Overlay::Provider(menu) | Overlay::Sessions(menu) | Overlay::Palette(menu) => Some(menu),
             Overlay::Theme(picker) => Some(&mut picker.menu),
             _ => None,
         }
@@ -80,8 +81,9 @@ impl Overlay {
             Overlay::Notices(view) => view.wheel(dir),
             Overlay::Rules(view) => view.wheel(dir),
             Overlay::Usage(view) => view.wheel(dir),
-            Overlay::Context(_) | Overlay::Rewind(_) => false,
-            Overlay::Effort(_) | Overlay::Model(_) | Overlay::Provider(_) | Overlay::Sessions(_) | Overlay::Palette(_) => {
+            Overlay::Context(modal) => modal.scroll(dir.signum() as isize),
+            Overlay::Rewind(_) => false,
+            Overlay::Help(_) | Overlay::Effort(_) | Overlay::Model(_) | Overlay::Provider(_) | Overlay::Sessions(_) | Overlay::Palette(_) => {
                 self.select_menu_mut().is_some_and(|menu| menu.wheel(dir))
             }
         }
@@ -94,17 +96,17 @@ impl Overlay {
     /// the mouse mark the row a press would reach.
     pub(crate) fn render(&self, width: usize, height: usize, hover: Option<(usize, u16)>, flash: Option<usize>) -> Vec<RenderLine> {
         match self {
-            Overlay::Effort(menu) | Overlay::Model(menu) | Overlay::Provider(menu) | Overlay::Sessions(menu) | Overlay::Palette(menu) => {
-                menu.render_in(width, height.saturating_sub(MENU_FOOTER_ROWS), hover.map(|(line, _)| line), flash)
+            Overlay::Help(menu) | Overlay::Effort(menu) | Overlay::Model(menu) | Overlay::Provider(menu) | Overlay::Sessions(menu) | Overlay::Palette(menu) => {
+                menu.render_in(width, height.saturating_sub(MENU_FOOTER_ROWS), hover.filter(|&(_, x)| SelectMenu::<String>::contains_column(width, x as usize)).map(|(line, _)| line), flash)
             }
-            Overlay::Theme(picker) => picker.menu.render_in(width, height.saturating_sub(MENU_FOOTER_ROWS), hover.map(|(line, _)| line), flash),
+            Overlay::Theme(picker) => picker.menu.render_in(width, height.saturating_sub(MENU_FOOTER_ROWS), hover.filter(|&(_, x)| SelectMenu::<String>::contains_column(width, x as usize)).map(|(line, _)| line), flash),
             Overlay::Providers(view) => view.render(width),
             Overlay::Orchestrator(view) => view.render(width),
             Overlay::Subagents(view) => view.render(width),
             Overlay::Rewind(card) => card.render(width),
-            Overlay::Settings(view) => view.render(width, hover, flash),
+            Overlay::Settings(view) => view.render_in(width, height.saturating_sub(2), hover, flash),
             Overlay::Sampling(view) => view.render(width),
-            Overlay::Context(modal) => modal.render(width),
+            Overlay::Context(modal) => modal.render_in(width, height.saturating_sub(2)),
             Overlay::Memory(modal) => modal.render(width, height),
             Overlay::Agents(view) => view.render(width, height),
             Overlay::Mcp(modal) => modal.render(width),
@@ -139,7 +141,7 @@ impl App {
             Some(Overlay::Settings(mut view)) => {
                 let shown_mode = self.goal_state.as_ref().map_or(cx.perm.state().mode(), |g| g.mode);
                 let shown_effort = self.goal_state.as_ref().map_or(self.current_effort.clone(), |g| g.effort.clone());
-                let action = view.click(line, column, width);
+                let action = view.click_in(line, column, width, (self.last_term_size.1 as usize).saturating_sub(2));
                 self.process_settings_action(cx, view, action, shown_mode, &shown_effort).await;
                 true
             }
@@ -212,11 +214,11 @@ impl App {
                 // switches. A pending question outranks the menu, so the
                 // click only moves the selection and waits for the keys.
                 use flashagent_tui::select::MenuClick;
-                let action = other.select_menu_mut().map_or(MenuClick::None, |menu| menu.click(line));
+                let action = other.select_menu_mut().map_or(MenuClick::None, |menu| menu.click_at(line, column, width));
                 if let Overlay::Theme(picker) = &mut other {
                     picker.refresh_preview();
                 }
-                if action == MenuClick::Select && cx.gate.pending().is_none() && cx.question_gate.pending().is_none() {
+                if action == MenuClick::Select && !matches!(other, Overlay::Help(_)) && cx.gate.pending().is_none() && cx.question_gate.pending().is_none() {
                     self.overlay = Some(other);
                     self.handle_overlay_key(cx, KeyCode::Enter, KeyModifiers::NONE).await;
                     return true;

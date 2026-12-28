@@ -34,11 +34,23 @@ impl TuiGate {
         waiting.first().filter(|w| w.decision.is_none()).map(|w| w.request.clone())
     }
 
+    /// Stable identity of the head currently awaiting input.
+    pub fn pending_id(&self) -> Option<u64> {
+        self.waiting.lock().first().filter(|w| w.decision.is_none()).map(|w| w.id)
+    }
+
     /// No-op when nothing is pending.
     pub fn respond(&self, d: Decision) {
+        if let Some(id) = self.pending_id() {
+            self.respond_to(id, d);
+        }
+    }
+
+    /// A cancelled request must not pass its key or click to the next one.
+    pub fn respond_to(&self, id: u64, d: Decision) {
         {
             let mut waiting = self.waiting.lock();
-            if let Some(head) = waiting.first_mut().filter(|w| w.decision.is_none()) {
+            if let Some(head) = waiting.first_mut().filter(|w| w.id == id && w.decision.is_none()) {
                 head.decision = Some(d);
             }
         }

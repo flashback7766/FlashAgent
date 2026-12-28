@@ -52,6 +52,10 @@ pub struct SetupWizard {
     pub discovered_models: Vec<flashagent_llm::DiscoveredModel>,
     pub connection_status: Option<String>,
     pub sampling: crate::sampling::SamplingView,
+    /// Offered by the standalone wizard only, never persisted as a preference.
+    startup: bool,
+    probe_tools: bool,
+    connecting: bool,
     /// `None` until discovery has run, which is not "not LM Studio". Once it
     /// answers, its word beats the URL guess in `is_lm_studio`, even for "Other".
     discovered_kind: Option<flashagent_llm::thinking::ServerKind>,
@@ -92,6 +96,9 @@ impl SetupWizard {
             discovered_models: Vec::new(),
             connection_status: None,
             sampling,
+            startup: false,
+            probe_tools: true,
+            connecting: false,
             discovered_kind: None,
         }
     }
@@ -447,6 +454,17 @@ impl SetupWizard {
             return Some(false); // cancelled
         }
 
+        if self.startup && self.step == 0 && code == KeyCode::F(2) {
+            use crate::i18n::{self, Lang};
+            let lang = match Lang::from_code(&self.config.interface_language) {
+                Lang::Russian => Lang::English,
+                Lang::English => Lang::Russian,
+            };
+            self.config.interface_language = lang.code().to_owned();
+            i18n::set(lang);
+            return None;
+        }
+
         // Ctrl+V (the `m` key on a Russian layout) and Shift+Insert read the
         // clipboard here: the classic Windows console hands them over as keys
         // instead of pasting, so the API key could not be pasted at all.
@@ -714,6 +732,7 @@ impl SetupWizard {
             match code {
                 KeyCode::Esc => self.step = 3,
                 KeyCode::Enter => return self.finish(),
+                KeyCode::Char(' ') if self.startup && !self.is_cloud_backend() => self.probe_tools = !self.probe_tools,
                 KeyCode::Left | KeyCode::Right => {
                     self.sampling.selected_index = 0;
                     let _ = self.sampling.handle_key(code, mods);
@@ -834,33 +853,54 @@ impl SetupWizard {
             let Some(at) = lines.iter().rposition(|row| blank(row)) else { break };
             lines.remove(at);
         }
+        // On a split terminal prefer the selection, the live input and
+        // permission text over the general introduction. Leave the title,
+        // navigation hints and border in place.
+        while lines.len() > room && lines.len() > 5 {
+            let end = lines.len() - 2;
+            let remove = (2..end).find(|&idx| {
+                let row = &lines[idx];
+                !row.contains('›') && !row.contains('▸') && !row.contains("\x1b[7m")
+                    && (self.step != 3 || idx < self.permission_rows_start(&lines))
+            });
+            if let Some(at) = remove {
+                lines.remove(at);
+            } else {
+                break;
+            }
+        }
         lines
+    }
+
+    fn permission_rows_start(&self, rows: &[String]) -> usize {
+        rows.iter().position(|row| row.contains(crate::i18n::tr("1. Planning"))).unwrap_or(rows.len())
     }
 
     fn render_page(&self, width: usize, preset_window: usize, model_page: usize) -> Vec<String> {
         let mut lines = Vec::new();
-        let border_color = "\x1b[38;2;95;90;85m";
-        let reset = "\x1b[0m";
-        let inner_w = width.saturating_sub(6).min(110);
+        let panel = crate::panel::Panel::new(width, 96);
+        let inner_w = panel.inner + 2;
 
         let what = if self.provider_only { crate::i18n::tr("Add a provider") } else { crate::i18n::tr("FlashAgent setup") };
-        let title = format!(" {what} \u{b7} {}", crate::i18n::tr("step {n} of {total}").replace("{n}", &self.step_number(self.step).to_string()).replace("{total}", &self.total_steps().to_string()));
-        let dash_count = inner_w.saturating_sub(title.chars().count() + 1);
-        lines.push(format!("  {border_color}╭─\x1b[1;38;2;225;175;95m{title}{border_color}{}╮{reset}", "─".repeat(dash_count)));
-
-        let pad_row = |content: &str| -> String {
-            let max_w = inner_w.saturating_sub(2);
-            let vis = crate::visible_width(content);
-            let clipped = if vis > max_w {
-                crate::clip_ansi(content, max_w)
-            } else {
-                content.to_string()
+        let step = crate::i18n::tr("step {n} of {total}").replace("{n}", &self.step_number(self.step).to_string()).replace("{total}", &self.total_steps().to_string());
+        let language = if self.startup && self.step == 0 {
+            let other = match crate::i18n::current() {
+                crate::i18n::Lang::Russian => crate::i18n::Lang::English,
+                crate::i18n::Lang::English => crate::i18n::Lang::Russian,
             };
-            let clipped_vis = crate::visible_width(&clipped);
-            let pad = " ".repeat(max_w.saturating_sub(clipped_vis));
-            format!("  {border_color}│{reset} {clipped}{pad} {border_color}│{reset}")
+            format!("   F2 {}", other.label())
+        } else {
+            String::new()
         };
-        let heading = |step: usize, text: &str| format!("\x1b[1;38;2;232;227;218mStep {}: {text}\x1b[0m", self.step_number(step));
+        let full = format!("{what} · {step}{language}");
+        let title = if crate::visible_width(&full) <= panel.inner.saturating_sub(3) {
+            full
+        } else {
+            format!("{step}{language}")
+        };
+        lines.push(panel.top(&title).1);
+        let pad_row = |content: &str| panel.row(content).1;
+        let heading = |step: usize, text: &str| format!("\x1b[1;38;2;232;227;218m{} {}: {text}\x1b[0m", crate::i18n::tr("Step"), self.step_number(step));
         // A sentence goes on to the next row rather than lose its end.
         let prose = |lines: &mut Vec<String>, indent: &str, color: &str, text: &str| {
             for row in crate::wrap_styled(text, inner_w.saturating_sub(2 + indent.len())) {
@@ -879,7 +919,7 @@ impl SetupWizard {
                 let start = (self.preset_idx + 1).saturating_sub(preset_window).min(rows.saturating_sub(preset_window + 1));
                 let end = (start + preset_window).min(presets.len());
                 if start > 0 {
-                    lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m▲ {start} more above\x1b[0m")));
+                    lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m{}\x1b[0m", crate::i18n::tr_fill("▲ {n} more above", &[("n", &start.to_string())]))));
                 }
                 // Names in one column when the window has room for the longest; the
                 // address gives way, from its middle, to the "saved" mark.
@@ -890,9 +930,9 @@ impl SetupWizard {
                     let ptr = if is_sel { "\x1b[1;38;2;225;175;95m›\x1b[0m" } else { " " };
                     let key = Self::row_key(i).map_or_else(|| "  ".to_string(), |k| format!("{k}."));
                     let is_saved = self.is_saved(&ProviderProfile::from_preset(p));
-                    let saved = if is_saved { "  \x1b[38;2;135;130;125msaved\x1b[0m" } else { "" };
+                    let saved = if is_saved { format!("  \x1b[38;2;135;130;125m{}\x1b[0m", crate::i18n::tr("saved")) } else { String::new() };
                     let url_room = inner_w
-                        .saturating_sub(2 + 5 + name_w.max(p.name.chars().count()) + 1 + if is_saved { 7 } else { 0 })
+                        .saturating_sub(2 + 5 + name_w.max(p.name.chars().count()) + 1 + crate::visible_width(&saved))
                         .max(12);
                     let url = crate::truncate_middle(p.url, url_room);
                     let row = if is_sel {
@@ -903,7 +943,7 @@ impl SetupWizard {
                     lines.push(pad_row(&row));
                 }
                 if end < presets.len() {
-                    lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m▼ {} more below\x1b[0m", presets.len() - end)));
+                    lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m{}\x1b[0m", crate::i18n::tr_fill("▼ {n} more below", &[("n", &(presets.len() - end).to_string())]))));
                 }
 
                 // Custom backend, with an editable field and a dim placeholder.
@@ -918,16 +958,15 @@ impl SetupWizard {
                         format!("{ptr} \x1b[38;2;160;155;145mc. {:<name_w$}\x1b[0m {placeholder_color}{placeholder_text}\x1b[0m", crate::i18n::tr("Custom"))
                     }
                 } else if is_custom_sel {
-                    let (before, at_and_after) = if self.custom_cursor < self.custom_url.len() {
-                        let before = &self.custom_url[..self.custom_cursor];
-                        let mut rest_chars = self.custom_url[self.custom_cursor..].chars();
-                        let cur_char = rest_chars.next().unwrap_or(' ');
-                        let after = rest_chars.as_str();
-                        (before, format!("\x1b[7m{cur_char}\x1b[27m{after}"))
+                    let name = crate::i18n::tr("Custom");
+                    let field = if panel.inner < 56 {
+                        format!("{ptr} c. {name}  ")
                     } else {
-                        (&self.custom_url[..], "\x1b[7m \x1b[27m".to_string())
+                        format!("{ptr} \x1b[1;38;2;232;227;218mc. {name:<name_w$}\x1b[0m ")
                     };
-                    format!("{ptr} \x1b[1;38;2;232;227;218mc. {:<name_w$}\x1b[0m \x1b[1;38;2;225;175;95m{before}{at_and_after}\x1b[0m", crate::i18n::tr("Custom"))
+                    let room = panel.inner.saturating_sub(crate::visible_width(&field));
+                    let address = crate::panel::input_view(&self.custom_url, self.custom_cursor, room);
+                    format!("{field}\x1b[1;38;2;225;175;95m{address}\x1b[0m")
                 } else {
                     format!("{ptr} \x1b[38;2;160;155;145mc. {:<name_w$}\x1b[0m \x1b[38;2;135;130;125m{}\x1b[0m", crate::i18n::tr("Custom"), self.custom_url)
                 };
@@ -1013,12 +1052,12 @@ impl SetupWizard {
                 let total_matches = filtered.len();
 
                 lines.push(pad_row(&heading(2, crate::i18n::tr("Choose the model"))));
-                let count_info = if self.is_lm_studio() && self.discovered_models.iter().any(|m| m.is_loaded) {
+                let count_info = if self.model_search.is_empty() && self.is_lm_studio() && self.discovered_models.iter().any(|m| m.is_loaded) {
                     crate::i18n::tr("({total_models} loaded in LM Studio)").replace("{total_models}", &total_models.to_string())
                 } else if self.model_search.is_empty() {
                     crate::i18n::tr("({total_models} on the server)").replace("{total_models}", &total_models.to_string())
                 } else {
-                    format!("({total_matches}/{total_models} · filter: \"{}\")", self.model_search)
+                    format!("({total_matches}/{total_models} · {} \"{}\")", crate::i18n::tr("filter:"), self.model_search)
                 };
                 lines.push(pad_row(&format!(
                     "\x1b[38;2;160;155;145m{} \x1b[38;2;160;155;145m{count_info}\x1b[0m:\x1b[0m",
@@ -1030,12 +1069,12 @@ impl SetupWizard {
                     // Said plainly: a missing server is the usual first-run problem.
                     let url = self.profile.url.trim_end_matches('/');
                     let (said, next) = match self.connection_status.as_deref() {
-                        Some(status) if status.starts_with("Connecting") => (status.to_string(), String::new()),
-                        Some(status) if !status.starts_with("Connected") && self.is_cloud_backend() => (
+                        Some(status) if self.connecting => (status.to_string(), String::new()),
+                        Some(_) if self.discovered_kind.is_none() && self.is_cloud_backend() => (
                             crate::i18n::tr("Could not get the model list from {url}.").replace("{url}", url),
                             crate::i18n::tr("Esc tries again. Or type a model id and press Enter, or Enter alone to pick one later with F3.").to_string(),
                         ),
-                        Some(status) if !status.starts_with("Connected") => (
+                        Some(_) if self.discovered_kind.is_none() => (
                             crate::i18n::tr("No server answered at {url}.").replace("{url}", url),
                             crate::i18n::tr("Start it and press Esc to try again, or Enter to go on and pick a model later with F3.").to_string(),
                         ),
@@ -1062,7 +1101,7 @@ impl SetupWizard {
                     let end = (start + page_size).min(total_matches);
 
                     if start > 0 {
-                        lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m▲ {start} more above\x1b[0m")));
+                        lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m{}\x1b[0m", crate::i18n::tr_fill("▲ {n} more above", &[("n", &start.to_string())]))));
                     }
 
                     for &orig_idx in &filtered[start..end] {
@@ -1094,7 +1133,7 @@ impl SetupWizard {
                     }
 
                     if end < total_matches {
-                        lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m▼ {} more below\x1b[0m", total_matches - end)));
+                        lines.push(pad_row(&format!("  \x1b[38;2;135;130;125m{}\x1b[0m", crate::i18n::tr_fill("▼ {n} more below", &[("n", &(total_matches - end).to_string())]))));
                     }
                 }
             }
@@ -1108,8 +1147,12 @@ impl SetupWizard {
                     (PermissionMode::AcceptEdits, crate::i18n::tr("3. Accept Edits"), crate::i18n::tr("edits files, asks before commands (default)")),
                     (PermissionMode::Bypass, crate::i18n::tr("4. Accept All"), crate::i18n::tr("edits and runs commands without asking")),
                 ];
+                let stacked = modes.iter().any(|(_, label, desc)| crate::visible_width(label).max(16) + 3 + crate::visible_width(desc) > panel.inner);
+                let mut selected_help = "";
                 for (m, label, desc) in modes {
                     let is_sel = self.config.permission_mode == m;
+                    if is_sel { selected_help = desc; }
+                    let desc = if stacked { "" } else { desc };
                     let ptr = if is_sel { "\x1b[1;38;2;225;175;95m›\x1b[0m" } else { " " };
                     let styled = if is_sel {
                         format!("{ptr} \x1b[1;38;2;232;227;218m{:<16}\x1b[0m \x1b[38;2;225;175;95m{desc}\x1b[0m", label)
@@ -1117,6 +1160,9 @@ impl SetupWizard {
                         format!("{ptr} \x1b[38;2;160;155;145m{:<16}\x1b[0m \x1b[38;2;135;130;125m{desc}\x1b[0m", label)
                     };
                     lines.push(pad_row(&styled));
+                }
+                if stacked {
+                    prose(&mut lines, "  ", "\x1b[38;2;225;175;95m", selected_help);
                 }
             }
             4 => {
@@ -1126,13 +1172,17 @@ impl SetupWizard {
 
                 let preset_val = format!("[ {} ]", self.sampling.preset.label());
                 lines.push(pad_row(&format!(
-                    "\x1b[1;38;2;225;175;95m\u{25b8}\x1b[0m \x1b[1;38;2;232;227;218m{:<18}\x1b[0m \x1b[1;38;2;225;175;95m{:<22}\x1b[0m",
+                    "\x1b[1;38;2;225;175;95m\u{25b8}\x1b[0m \x1b[1;38;2;232;227;218m{:<10}\x1b[0m \x1b[1;38;2;225;175;95m{}\x1b[0m",
                     crate::i18n::tr("Preset"),
                     preset_val
                 )));
 
                 lines.push(pad_row(""));
-                lines.push(pad_row(&format!(" \x1b[1;38;2;25;30;22;48;2;145;205;140m {} \x1b[0m", crate::i18n::tr("Save and launch"))));
+                if self.startup && !self.is_cloud_backend() {
+                    let enabled = crate::i18n::tr(if self.probe_tools { "On" } else { "Off" });
+                    lines.push(pad_row(&format!("  {} \x1b[38;2;138;180;248m{enabled}\x1b[0m · {}", crate::i18n::tr("Quick tool check"), crate::i18n::tr("Space to toggle"))));
+                }
+                lines.push(pad_row(&format!(" \x1b[1;38;2;145;205;140mEnter  {}\x1b[0m", crate::i18n::tr("Save and launch"))));
             }
             _ => {}
         }
@@ -1141,22 +1191,41 @@ impl SetupWizard {
         let hint_w = inner_w.saturating_sub(2);
         let model_enter = if self.provider_only { "save" } else { "choose" };
         let hints: Vec<(&str, &str)> = match self.step {
-            0 if self.is_custom() => vec![("type", "the URL"), ("Tab", "protocol"), ("\u{2191}/\u{2193}", "presets"), ("Enter", "next"), ("Esc", if self.provider_only { "clear or close" } else { "clear or quit" })],
+            0 if self.is_custom() => vec![(crate::i18n::tr("type"), "the URL"), ("Tab", "protocol"), ("\u{2191}/\u{2193}", "presets"), ("Enter", "next"), ("Esc", if self.provider_only { "clear or close" } else { "clear or quit" })],
             0 => vec![("\u{2191}/\u{2193}", "move"), ("0-9 c", "pick"), ("Tab", "protocol"), ("Enter", "next"), ("Esc", if self.provider_only { "close" } else { "quit" })],
-            1 if self.key_required() => vec![("paste", "the key"), ("Enter", "check it"), ("Esc", "clear or back")],
+            1 if self.key_required() => vec![(crate::i18n::tr("paste"), "the key"), ("Enter", "check it"), ("Esc", "clear or back")],
             1 => vec![("Enter", "skip"), ("Esc", "back")],
-            2 => vec![("\u{2191}/\u{2193}", "move"), ("type", "to filter"), ("Enter", model_enter), ("Esc", "clear or back")],
+            2 => vec![("\u{2191}/\u{2193}", "move"), (crate::i18n::tr("type"), "to filter"), ("Enter", model_enter), ("Esc", "clear or back")],
             3 => vec![("\u{2191}/\u{2193}", "move"), ("1-4", "pick"), ("Enter", "next"), ("Esc", "back")],
             4 => vec![("\u{2190}/\u{2192}", "preset"), ("Enter", "launch"), ("Esc", "back")],
             _ => Vec::new(),
+        };
+        let hints = if hint_w < 59 {
+            match self.step {
+                0 => vec![("Enter", "next"), ("Tab", "protocol"), ("Esc", if self.provider_only { "close" } else { "quit" })],
+                1 if self.key_required() => vec![("Enter", "check it"), ("Esc", "back")],
+                2 => vec![("Enter", model_enter), ("↑/↓", "move"), ("Esc", "back")],
+                3 => vec![("Enter", "next"), ("↑/↓", "move"), ("Esc", "back")],
+                _ => hints,
+            }
+        } else {
+            hints
         };
         if !hints.is_empty() {
             lines.push(pad_row(&crate::key_hints(&hints, hint_w)));
         }
 
-        lines.push(format!("  {border_color}╰{}╯{reset}", "─".repeat(inner_w)));
+        lines.push(panel.bottom().1);
         lines
     }
+}
+
+fn paint_wizard(painter: &mut crate::screen::Screen, wizard: &SetupWizard) {
+    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+    let mut rows = wizard.render_in(width as usize, height as usize);
+    let pad = (height as usize).saturating_sub(rows.len()) / 2;
+    rows.splice(..0, std::iter::repeat_n(String::new(), pad));
+    crate::screen::paint_page(painter, &rows, false);
 }
 
 /// Discovery with the provider as set up so far: its address, protocol and
@@ -1177,10 +1246,13 @@ async fn probe_server(wizard: &mut SetupWizard) {
 async fn after_key(wizard: &mut SetupWizard, prev_step: usize, painter: &mut crate::screen::Screen) {
     if prev_step < 2 && wizard.step == 2 {
         wizard.available_models.clear();
+        wizard.discovered_models.clear();
+        wizard.discovered_kind = None;
+        wizard.connecting = true;
         wizard.connection_status = Some(crate::i18n::tr("Connecting to {url}\u{2026}").replace("{url}", wizard.profile.url.trim_end_matches('/')));
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-        crate::screen::paint_page(painter, &wizard.render_in(term_w as usize, term_h as usize), true);
+        paint_wizard(painter, wizard);
         probe_server(wizard).await;
+        wizard.connecting = false;
     }
 }
 
@@ -1203,17 +1275,9 @@ pub async fn run_wizard_channel(
     let _ = execute!(stdout, cursor::Hide);
 
     let mut wizard = if adding { SetupWizard::adding(config.clone()) } else { SetupWizard::new(config.clone()) };
-    if !adding {
-        let backend = flashagent_llm::Client::new(wizard.profile.endpoint(), "");
-        if let Some(disc) = backend.discover_server().await {
-            wizard.apply_discovered_models(disc);
-        }
-    }
-
     let mut painter = crate::screen::Screen::new();
     let completed = loop {
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-        crate::screen::paint_page(&mut painter, &wizard.render_in(term_w as usize, term_h as usize), true);
+        paint_wizard(&mut painter, &wizard);
 
         tokio::select! {
             Some(ev) = rx.recv() => {
@@ -1247,6 +1311,11 @@ pub async fn run_wizard_channel(
 
 /// For the standalone startup flow.
 pub async fn run_wizard(config: &mut AppConfig) -> anyhow::Result<bool> {
+    Ok(run_startup_wizard(config).await?.is_some())
+}
+
+/// None cancels. A successful result carries the one-time local probe choice.
+pub async fn run_startup_wizard(config: &mut AppConfig) -> anyhow::Result<Option<bool>> {
     use crossterm::{
         cursor,
         execute,
@@ -1255,19 +1324,22 @@ pub async fn run_wizard(config: &mut AppConfig) -> anyhow::Result<bool> {
 
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    let _ = execute!(stdout, EnterAlternateScreen, cursor::Hide);
+    let _ = execute!(stdout, EnterAlternateScreen, crossterm::event::EnableBracketedPaste, cursor::Hide);
+    struct RestoreTerminal;
+    impl Drop for RestoreTerminal {
+        fn drop(&mut self) {
+            let _ = execute!(std::io::stdout(), cursor::Show, crossterm::event::DisableBracketedPaste, LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+        }
+    }
+    let _restore = RestoreTerminal;
 
     let mut wizard = SetupWizard::new(config.clone());
-
-    let backend = flashagent_llm::Client::new(wizard.profile.endpoint(), "");
-    if let Some(disc) = backend.discover_server().await {
-        wizard.apply_discovered_models(disc);
-    }
-
+    wizard.startup = true;
+    // No network activity until the user has chosen a server and a key.
     let mut painter = crate::screen::Screen::new();
     let completed = loop {
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-        crate::screen::paint_page(&mut painter, &wizard.render_in(term_w as usize, term_h as usize), true);
+        paint_wizard(&mut painter, &wizard);
 
         if crossterm::event::poll(std::time::Duration::from_millis(50))? {
             match crossterm::event::read()? {
@@ -1287,13 +1359,13 @@ pub async fn run_wizard(config: &mut AppConfig) -> anyhow::Result<bool> {
     };
 
     if completed {
+        let probe = wizard.probe_tools && !wizard.is_cloud_backend();
         *config = wizard.config;
+        Ok(Some(probe))
+    } else {
+        crate::i18n::set(crate::i18n::Lang::from_code(&config.interface_language));
+        Ok(None)
     }
-
-    let _ = execute!(stdout, cursor::Show, LeaveAlternateScreen);
-    disable_raw_mode()?;
-
-    Ok(completed)
 }
 
 #[cfg(test)]
@@ -1752,6 +1824,8 @@ mod tests {
 
         let models = vec![
             flashagent_llm::DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 id: "qwen2.5-7b-instruct".to_string(),
                 display_name: None,
                 is_loaded: false,
@@ -1763,6 +1837,8 @@ mod tests {
                 limits: Default::default(),
             },
             flashagent_llm::DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 id: "deepseek-r1-distill-qwen-14b".to_string(),
                 display_name: None,
                 is_loaded: true,
@@ -1779,6 +1855,8 @@ mod tests {
                 limits: Default::default(),
             },
             flashagent_llm::DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 id: "llama-3.2-3b-instruct".to_string(),
                 display_name: None,
                 is_loaded: false,
@@ -1817,6 +1895,8 @@ mod tests {
         wizard.apply_discovered_models(flashagent_llm::ServerDiscovery {
             base_url: wizard.profile.url.clone(),
             models: vec![flashagent_llm::DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 id: "models/gemini-3-flash".to_string(),
                 display_name: Some("Gemini 3 Flash".to_string()),
                 is_loaded: true,

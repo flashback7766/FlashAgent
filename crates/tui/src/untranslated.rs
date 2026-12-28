@@ -118,10 +118,6 @@ const ENGLISH_ON_PURPOSE: &[(&str, &str)] = &[
         "\u{2190}/\u{2192}, Home/End, Ctrl+A/E, Ctrl+W, Ctrl+U, Alt+K",
         "the names of the keys",
     ),
-    (
-        "\nA model that fails these will talk about doing the work instead of doing it.\nYou can re-run this any time with `flashagent --tool-test`, or compare models\nwith `flashagent --tool-test --all-models`.",
-        "the report of the tool test, for the developer who ran it",
-    ),
     // --- The prompts the app sends to the model ---
     (
         "Summarize the conversation above for the same assistant to continue the task.",

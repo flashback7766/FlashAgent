@@ -201,8 +201,25 @@ pub(crate) fn refresh_prompt_tier(&mut self, cx: &LoopCtx<'_>) {
         }
     }
 
-pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
+    pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
+        self.begin_run(cx, budgets, false, false);
+    }
+
+    pub(crate) fn begin_run(&mut self, cx: &LoopCtx<'_>, mut budgets: GoalBudgets, once: bool, retry: bool) {
         if self.running || self.compacting { return; }
+        self.sync_task_provider(cx.source);
+        if !retry {
+            self.persistent_run = if once || (self.goal_state.is_none() && self.persistent_enabled(cx.source)) {
+                let mut limits = GoalBudgets::from_config(&self.config);
+                if !once {
+                    limits.steps = limits.steps.into_iter().chain(budgets.steps).min();
+                }
+                Some(persistent::Run::new(persistent::hosted(cx.source), &self.current_effort, limits))
+            } else { None };
+        }
+        if let Some(run) = &self.persistent_run {
+            budgets = run.remaining();
+        }
         self.refresh_prompt_tier(cx);
         self.sync_system_prompt(OfferedTools::from_specs(&cx.perm.specs()));
         // Here, not only for typed prompts: a /goal, a skill or Ctrl+R measured
@@ -232,7 +249,10 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         cx.source.set_model(&self.current_model);
         cx.source.set_effort_bias(self.effort_memory.steps(&self.current_model));
         cx.tools_arc.set_vision_supported(model_sees_images(cx.source, &self.current_model));
-        let turn_opts = build_turn_options(&self.config, &self.current_effort);
+        let task = self.persistent_run.as_ref().map(|run| run.window);
+        let effort = self.persistent_run.as_ref().map_or(self.current_effort.as_str(), |run| &run.effort);
+        let mut turn_opts = build_turn_options(&self.config, effort);
+        turn_opts.task = task;
         self.turn_counter += 1;
         self.turn_outcome = flashagent_core::TurnOutcome::default();
         self.turn_flash = None;
@@ -358,7 +378,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                         .with_personality(&self.config.personality)
                         .with_goal_mode(self.goal_active)
                         .with_orchestrator_role(Some(flashagent_core::OrchestratorPromptRole::Planner)),
-                    turn_options: build_turn_options(&self.config, &preset.planner.thinking_effort),
+                    turn_options: flashagent_llm::TurnOptions { task, ..build_turn_options(&self.config, &preset.planner.thinking_effort) },
                     compactor: planner_compactor,
                 },
                 executor: flashagent_core::OrchestratorRoleConfig {
@@ -369,7 +389,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                     context_capacity: exec_cap,
                     supports_vision: exec_vision,
                     prompt_config: exec_prompt_cfg,
-                    turn_options: build_turn_options(&self.config, &preset.executor.thinking_effort),
+                    turn_options: flashagent_llm::TurnOptions { task, ..build_turn_options(&self.config, &preset.executor.thinking_effort) },
                     compactor: exec_compactor,
                 },
                 default_mode: preset.default_mode,
@@ -448,7 +468,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         self.flush_switch_notice(cx.source);
         self.renderer.scroll_to_bottom();
         self.last_expanded = false;
-        self.start_turn(cx, GoalBudgets::steps_only(self.max_steps));
+        self.begin_run(cx, GoalBudgets::steps_only(self.max_steps), false, true);
         true
     }
 
@@ -553,6 +573,20 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
     ///
     /// False when no goal was running.
     pub(crate) fn end_goal(&mut self, cx: &LoopCtx<'_>, reason: DoneReason) -> bool {
+        if let Some(run) = &mut self.persistent_run {
+            if let Some(ledger) = run.report_ledger.take() {
+                if reason == DoneReason::Completed && ledger.read_only_success() {
+                    let steps = flashagent_tui::text::plural(run.steps as usize, "step", "steps");
+                    let duration = flashagent_tui::goal::human_duration(ledger.elapsed());
+                    let tag = if run.server { "FlashInference" } else { tr("Client") };
+                    let stats = format!("Persistent · {tag} · {steps} · {duration}");
+                    self.chat.push_system(&tr_fill("Goal report: {task}", &[("task", &stats)]));
+                } else {
+                    push_goal_report(&mut self.chat, &ledger, reason);
+                }
+            }
+            return false;
+        }
         let Some(saved) = self.take_goal() else {
             return false;
         };
@@ -633,7 +667,7 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
         if grown > 0 {
             self.last_turn_growth = grown.max(self.last_turn_growth / 2);
         }
-        if self.goal_state.is_none() {
+        if self.goal_state.is_none() && self.persistent_run.is_none() {
             // How long this turn took, and what it generated: the only way to
             // tell a model that is overthinking from one that is right on time.
             self.turn_outcome.secs = self.turn_elapsed;
@@ -653,7 +687,9 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
             Ok((_, reason)) => *reason,
             Err(_) => DoneReason::Failed,
         };
-        self.end_goal(cx, goal_reason);
+        if self.persistent_run.is_none() || res.is_ok() {
+            self.end_goal(cx, goal_reason);
+        }
 
         match res {
             Ok((h, reason)) => {
@@ -758,6 +794,9 @@ pub(crate) fn start_turn(&mut self, cx: &LoopCtx<'_>, budgets: GoalBudgets) {
                 }
                 self.reconnecting = None;
                 self.auto_retry_attempt = 0;
+                if self.persistent_run.is_some() {
+                    self.end_goal(cx, DoneReason::Failed);
+                }
                 // Plain explanation first, the raw text underneath. A connection that
                 // dropped is told apart from a server that refused: only the first one
                 // can leave a half-written answer on screen, and that is what the user

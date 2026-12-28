@@ -61,7 +61,7 @@ pub(crate) async fn stream(client: &Client, messages: &[ChatMessage], tools: &[T
         let response = client.post(&url, &headers, &request).await?;
         if response.status().is_success() {
             learned.merge_responses(&mut client.learned.write());
-            return Ok(pump(response, busy, Decoder::default()));
+            return Ok(pump(response, busy, Decoder::default(), options));
         }
         let status = response.status().as_u16();
         let text = response.text().await.unwrap_or_default();

@@ -32,10 +32,7 @@ async fn load_model(source: &BackendSource) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(600), answer).await;
 }
 
-/// Once, right after setup.
-/// How long a model may take for one scenario. The setup run and the CLI
-/// ask the same thing; one timeout means the same numbers, not one that
-/// decided alone.
+/// The full, explicit diagnostic allows slow models two minutes per turn.
 pub(crate) const TOOL_TEST_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The wizard's own rule for "cloud": a preset that wants a key, or an
@@ -53,61 +50,30 @@ fn is_cloud_backend(config: &AppConfig) -> bool {
     }
 }
 
+/// A bounded single-call probe. The server list has already been fetched
+/// by the model picker. A timeout or a cold model is not a failed test.
 pub(crate) async fn first_run_tool_check(config: &AppConfig) -> Option<String> {
-    let model = config.active_profile().model.as_str();
+    use flashagent_core::toolcheck::{check_single_call, Outcome};
+    use flashagent_tui::i18n::tr;
+    use std::time::Duration;
     if is_cloud_backend(config) {
-        return Some(format!(
-            "Tool-calling check skipped: {model} is a cloud API. Run `flashagent --tool-test` \
-             (or Settings → Run tool test) when you want it."
-        ));
+        return Some(tr("Tool-calling check skipped for a cloud API · flashagent --tool-test").to_owned());
     }
-    // Without a server every probe fails, and the verdict would blame the model.
-    // The look is bounded: a first-run check must never hold the prompt on a
-    // server that answers slowly or not at all.
-    let endpoint = config.endpoint();
-    let url = endpoint.url.as_str();
-    let probe = flashagent_llm::Client::new(endpoint.clone(), "");
-    let listed = tokio::time::timeout(std::time::Duration::from_secs(5), probe.discover_server())
-        .await
-        .ok()
-        .flatten();
-    if model.trim().is_empty() || listed.is_none() {
-        return Some(format!(
-            "Tool-calling check skipped: {url} did not list any models. Run `flashagent --tool-test` once it does."
-        ));
+    let model = config.active_profile().model.as_str();
+    if model.trim().is_empty() {
+        return None;
     }
-    println!("\nChecking whether {model} can drive tools…");
-    let source = client_for(&endpoint, model).await;
-    println!("  running the scenarios, each is one small task for the model…");
-    // Every scenario, delegation included: the check exists to say what the
-    // model can do, and the five delegation scenarios were listed but never
-    // run.
-    let report = flashagent_core::toolcheck::check_scenarios(
-        &source,
-        model,
-        TOOL_TEST_TURN_TIMEOUT,
-        &[],
-    )
-    .await;
-    for line in report.lines() {
-        println!("{line}");
-    }
-    let (passed, total) = report.score();
-    if passed < total {
-        println!(
-            "\nA model that fails these will talk about doing the work instead of doing it.\n\
-             You can re-run this any time with `flashagent --tool-test`, or compare models\n\
-             with `flashagent --tool-test --all-models`."
-        );
-    }
-    println!();
-
-    // Printed output was cleared by the app starting; the verdict goes into the
-    // conversation instead.
-    Some(format!(
-        "Tool-calling check: {passed}/{total} — {}. Re-run with `flashagent --tool-test`.",
-        report.verdict()
-    ))
+    println!("{}", tr("Checking one tool call (up to 12 seconds)…"));
+    let source = BackendSource(flashagent_llm::Client::new(config.endpoint(), model));
+    source.0.set_max_retries(0);
+    let budget = Duration::from_secs(12);
+    let outcome = tokio::time::timeout(budget, check_single_call(&source, budget)).await;
+    let message = match outcome {
+        Ok(Outcome::Pass { .. }) => "Tool-calling check: test call received",
+        Ok(Outcome::Unavailable { .. }) | Err(_) => "Tool-calling check: unavailable · retry with flashagent --tool-test",
+        Ok(_) => "Tool-calling check: unexpected reply · try flashagent --tool-test",
+    };
+    Some(tr(message).to_owned())
 }
 
 /// `--tool-test`, for the configured model or every listed one. Exits non-zero

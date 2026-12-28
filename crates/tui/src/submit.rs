@@ -2,7 +2,8 @@ use super::*;
 use flashagent_tui::i18n::{tr, tr_fill};
 
 const HELP_COMMANDS: &[(&str, &str)] = &[
-    ("/goal <task>", "an autonomous run; its limits are in Settings \u{2192} Goal"),
+    ("/goal <task>", "Persistent on FlashInference · autonomous run on other providers"),
+    ("/persistent", "one task or on, off, status · keeps current permissions"),
     ("/continue", "continue from where the last stopped or failed turn left off"),
     ("/find <query>", "search messages and tool outputs in the current chat"),
     ("/resume", "pick a saved session from this folder and continue it"),
@@ -55,48 +56,21 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("Esc", "close, dismiss or interrupt; it never quits"),
 ];
 
-/// Two sections of key and meaning, the meanings in one column and wrapped
-/// under themselves.
-fn help_text(width: usize) -> String {
-    const HEAD: &str = "\x1b[1;38;2;225;175;95m";
-    const KEY: &str = "\x1b[38;2;160;155;145m";
-    const WHAT: &str = "\x1b[38;2;160;155;145m";
-    const OFF: &str = "\x1b[0m";
-    let width = width.max(30);
-    let key_w = (width / 3).clamp(12, 26).min(width);
-    let what_w = width.saturating_sub(key_w + 4).max(16);
-    let mut out = Vec::new();
-    for (title, rows) in [
-        (
-            tr("Commands and skills \u{b7} Tab completes them, Ctrl+K searches everything"),
-            HELP_COMMANDS,
-        ),
-        (tr("Keys"), HELP_KEYS),
-    ] {
-        if !out.is_empty() {
-            out.push(String::new());
-        }
-        out.push(format!("{HEAD}{title}{OFF}"));
-        for (key, what) in rows {
-            // The meaning follows the language of the interface; the command
-            // and the key stay as the terminal spells them.
-            let what = tr(what);
-            let wrapped = wrap_plain(what, what_w);
-            let key_cells = visible_width(key);
-            // A key too long for its column gets a line of its own.
-            let mut first = if key_cells > key_w {
-                out.push(format!("  {KEY}{key}{OFF}"));
-                None
-            } else {
-                Some(format!("  {KEY}{key}{OFF}{}", " ".repeat(key_w - key_cells + 2)))
-            };
-            for row in wrapped {
-                let lead = first.take().unwrap_or_else(|| " ".repeat(key_w + 4));
-                out.push(format!("{lead}{WHAT}{row}{OFF}"));
-            }
-        }
-    }
-    out.join("\n")
+/// A searchable reference, separate from the transcript and from the
+/// command palette. No key or mouse action here executes a command.
+fn help_menu(query: &str) -> SelectMenu<String> {
+    let title = tr("Help");
+    let items = HELP_COMMANDS.iter().chain(HELP_KEYS).map(|&(label, description)| {
+        let label = match label {
+            "Click" | "Ctrl+D, Ctrl+C twice" => tr(label),
+            _ => label,
+        };
+        SelectItem::with_description(label, tr(description), label.to_owned())
+    }).collect();
+    let mut menu = SelectMenu::new(title, items);
+    menu.shortcuts = Some(HELP_COMMANDS.len());
+    menu.push_filter(query);
+    menu
 }
 
 /// `/name arg` as (name, arg); the line starts with a slash.
@@ -142,7 +116,7 @@ enum WhileRunning {
 
 fn while_running(name: &str) -> WhileRunning {
     match name {
-        "help" | "?" | "whatsnew" | "changelog" | "agents" | "memory" | "memories" | "context" | "verbose" | "expand" | "think"
+        "persistent" | "help" | "?" | "whatsnew" | "changelog" | "agents" | "memory" | "memories" | "context" | "verbose" | "expand" | "think"
         | "o" | "diff" | "commit" | "settings" | "config" | "sampling" | "params" | "effort" | "thinking" | "t"
         | "model" | "models" | "m" | "mode" | "prompt" | "skills" | "tools" | "notices" | "log" | "safe" | "rules" | "usage" | "theme" | "find" | "orchestrator" | "orch" => {
             WhileRunning::Now
@@ -211,6 +185,7 @@ fn export_target(path: &str, default_name: &str) -> String {
 /// nothing.
 fn starts_a_turn(name: &str, arg: &str) -> bool {
     (name == "goal" && !arg.is_empty())
+        || (name == "persistent" && !matches!(arg.trim().to_ascii_lowercase().as_str(), "" | "on" | "off" | "status"))
         || matches!(name, "regenerate" | "retry" | "continue")
         || name.starts_with("skill:")
         || skill_text(name).is_some()
@@ -366,8 +341,27 @@ impl App {
         self.autocomplete_idx = 0;
         match name {
             "help" | "?" => {
-                let (w, _) = crossterm::terminal::size().unwrap_or((100, 24));
-                self.chat.push_system(&help_text(w as usize));
+                self.open_overlay(Overlay::Help(help_menu(arg)));
+            }
+            "persistent" => self.persistent_command(cx, arg),
+            "goal" if persistent::hosted(cx.source) || (cx.source.0.protocol() == flashagent_llm::ApiProtocol::OpenAi
+                && cx.source.discovery().is_none_or(|d| d.reachable_without_listing || d.model(&self.current_model).is_none())) => {
+                // An unknown OpenAI endpoint must never enable Accept All while discovery is pending.
+                if arg.is_empty() {
+                    self.persistent_command(cx, "");
+                } else {
+                    match flashagent_tui::goal::parse_goal_task(arg) {
+                        Ok(task) => {
+                            self.start_persistent(cx, &task);
+                            // Report only. This ledger never enters the autonomous
+                            // goal path, including its milestone commits.
+                            if let Some(run) = &mut self.persistent_run {
+                                run.report_ledger = Some(GoalLedger::new(task, run.budgets.clone()));
+                            }
+                        }
+                        Err(message) => self.notice(&message),
+                    }
+                }
             }
             "goal" if arg.is_empty() => self.show_goal_usage(),
             "goal" => self.start_goal(cx, arg),
@@ -518,6 +512,16 @@ impl App {
     }
 
     fn send_prompt(&mut self, cx: &LoopCtx<'_>) {
+        self.send_task(cx, false);
+    }
+
+    pub(crate) fn start_persistent(&mut self, cx: &LoopCtx<'_>, text: &str) {
+        if self.running || self.compacting || text.trim().is_empty() { return; }
+        self.input.set(text.trim().to_string());
+        self.send_task(cx, true);
+    }
+
+    fn send_task(&mut self, cx: &LoopCtx<'_>, once: bool) {
         // A new message is a new intent: a reconnect timer from the failed
         // turn must not fire into it.
         self.retry_after_error = false;
@@ -582,7 +586,7 @@ impl App {
         self.history.push(user_msg);
         self.bump_history_epoch();
         self.begin_snapshot_turn(cx);
-        self.start_turn(cx, GoalBudgets::steps_only(self.max_steps));
+        self.begin_run(cx, GoalBudgets::steps_only(self.max_steps), once, false);
     }
 
     /// Before the message just pushed onto the history.
@@ -848,13 +852,16 @@ impl App {
         if let Some(p) = cx.source.profile() {
             known.extend(p.presets.iter().filter(|p| !known.contains(p)).cloned().collect::<Vec<_>>());
         }
+        if persistent::hosted(cx.source) {
+            known = effort_choices(cx.source);
+        }
         if !known.contains(&wanted) {
             self.notice(tr_fill("Unknown effort '{wanted}' · try {known}", &[("wanted", &wanted), ("known", &known.join(", "))]));
             return;
         }
         let changed = self.current_effort != wanted;
         self.current_effort = wanted;
-        self.save_live_effort();
+        self.save_selected_effort(cx.source);
         self.refresh_welcome_state(cx.source, cx.mascot_mood);
         if changed {
             self.remember_effort_switch();
@@ -1311,7 +1318,7 @@ impl App {
             used: e.used,
             capacity: e.capacity,
         });
-        self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone()).with_executor(exec)));
+        self.open_overlay(Overlay::Context(ContextModal::new(self.context_usage.clone()).with_known_limit(self.current_context.is_some()).with_executor(exec)));
     }
 
     /// `/notices`: what the app said, newest first. A notice fades and is

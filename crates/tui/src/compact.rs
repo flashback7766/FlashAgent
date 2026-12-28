@@ -602,6 +602,9 @@ async fn summarize_before(
         None => (history[0].content.clone(), None),
     };
 
+    let (thinking, custom_effort) = if source.flash_inference().is_some() && custom_effort.is_some_and(|e| e.eq_ignore_ascii_case("max")) {
+        (flashagent_llm::ThinkingEffort::High, Some("high"))
+    } else { (thinking, custom_effort) };
     let opts = flashagent_llm::TurnOptions {
         thinking,
         custom_effort: custom_effort.map(str::to_string),

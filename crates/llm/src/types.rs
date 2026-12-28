@@ -207,8 +207,17 @@ pub enum FinishReason {
     Length,
 }
 
+/// Display-only progress. It deliberately carries no call ID or arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPreview {
+    pub name: String,
+    pub bytes: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmEvent {
+    Task(crate::TaskEvent),
+    ToolPreview(Option<ToolPreview>),
     TextDelta(String),
     ReasoningDelta(String),
     /// Concatenate `args_delta` per `index`.
@@ -258,6 +267,8 @@ pub enum ThinkingEffort {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnOptions {
+    /// Set only for foreground work. The deadline survives multiple requests.
+    pub task: Option<crate::TaskWindow>,
     pub thinking: ThinkingEffort,
     /// Explicit preset name from the API ("xhigh", "on", "low").
     pub custom_effort: Option<String>,

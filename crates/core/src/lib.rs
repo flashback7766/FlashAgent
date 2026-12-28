@@ -14,6 +14,7 @@ pub mod plan;
 pub mod memory_store;
 pub mod paths;
 pub mod permissions;
+mod persistent;
 pub mod personality;
 pub mod prompt;
 pub mod registry;

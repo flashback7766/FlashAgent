@@ -92,13 +92,26 @@ pub(crate) fn build_model_menu(source: &BackendSource, provider: &str) -> Select
 
     let mut items = Vec::new();
     for m in models {
-        let summary = m.capabilities_summary();
-        let load_tag = if m.is_loaded { "● loaded" } else { flashagent_tui::i18n::tr("○ available") };
-        // The label is the name in prose, the description keeps the id the
-        // API answers to — a name alone cannot be typed back anywhere.
-        let label = m.display_name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| flashagent_tui::prettify_model_id(&m.id));
-        let desc = format!("{load_tag} · {} · {summary}", m.id);
-        items.push(SelectItem::with_description(label, desc, m.id.clone()));
+        use flashagent_tui::i18n::tr;
+        let label = flashagent_tui::providers::model_display_name(m)
+            .map(str::to_owned)
+            .unwrap_or_else(|| flashagent_tui::prettify_model_id(&m.id));
+        let mut tags = vec![tr(if m.is_loaded { "● loaded" } else { "○ available" }).to_owned()];
+        if let Some(tokens) = m.prompt_budget() {
+            tags.push(flashagent_llm::thinking::token_count_label(tokens));
+        }
+        if m.supports_tools {
+            tags.push(tr("tools").to_owned());
+        }
+        if m.supports_vision {
+            tags.push(tr("vision").to_owned());
+        }
+        if m.thinking.supported {
+            tags.push(tr("reasoning").to_owned());
+        }
+        // The exact wire ID stays searchable and is shown for the selected
+        // row without displacing capabilities in the other rows.
+        items.push(SelectItem::with_description(label, tags.join(" · "), m.id.clone()).with_search_text(m.id.clone()));
     }
     SelectMenu::new(title, items).with_noun(flashagent_tui::select::Noun::MODELS).with_custom_entry()
 }
@@ -138,6 +151,9 @@ pub(crate) fn build_model_menu_with_orchestrators(source: &BackendSource, config
 /// Settings row and `/effort` all read, so they cannot disagree about what the
 /// model takes.
 pub(crate) fn effort_choices(source: &BackendSource) -> Vec<String> {
+    if persistent::hosted(source) {
+        return persistent::LEVELS.into_iter().map(str::to_owned).collect();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut push = |value: &str| {
         if !out.iter().any(|seen| seen.eq_ignore_ascii_case(value)) {
@@ -174,6 +190,18 @@ pub(crate) fn build_effort_menu(
     model: &str,
 ) -> SelectMenu<String> {
     let mut items = Vec::new();
+    if persistent::hosted(source) {
+        use flashagent_tui::i18n::tr;
+        for (slug, summary) in [
+            ("low", tr("Native Low · no looping")),
+            ("high", tr("Native High · adaptive looping")),
+            ("xhigh", tr("Native XHigh · adaptive looping")),
+            ("max", tr("Persistent · model picks Low, High or XHigh each step")),
+        ] {
+            items.push(SelectItem::with_description(persistent::title(slug), summary, slug.to_owned()));
+        }
+        return SelectMenu::new(tr("Thinking effort"), items).with_noun(flashagent_tui::select::Noun::OPTIONS);
+    }
     // Auto changes behind the user's back, so it says what it decided. An empty
     // profile means "cannot reason" or "not discovered yet"; only discovery can
     // tell them apart, and only the server saying so counts as "cannot".

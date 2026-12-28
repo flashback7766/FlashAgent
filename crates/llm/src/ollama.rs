@@ -82,7 +82,7 @@ pub(crate) async fn stream(
         let status = resp.status().as_u16();
         return Err(LlmError::Status { status, body: resp.text().await.unwrap_or_default() });
     }
-    Ok(pump(resp, busy, Decoder::default()))
+    Ok(pump(resp, busy, Decoder::default(), options))
 }
 
 fn no_thinking() -> ThinkingProfile {
@@ -602,6 +602,8 @@ pub(crate) async fn discover(client: &Client, generation: u64) -> Option<ServerD
             let loaded_ctx = loaded.get(&name);
             let context = choose_num_ctx(wanted, earlier_ctx(&name), loaded_ctx.copied().flatten(), shown.modelfile_num_ctx, shown.max_context);
             Some(DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 is_loaded: loaded_ctx.is_some(),
                 context_length: Some(context),
                 max_context_length: shown.max_context,
@@ -640,6 +642,8 @@ mod tests {
 
     fn model(id: &str, context: usize) -> DiscoveredModel {
         DiscoveredModel {
+            persistent: None,
+            tool_progress: false,
             id: id.into(),
             display_name: None,
             is_loaded: true,

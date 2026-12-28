@@ -84,6 +84,7 @@ pub(crate) enum TurnPhase {
     Waiting,
     Thinking,
     Writing,
+    Preparing,
     /// What it does is on the transcript line above, so the composer does not
     /// repeat it.
     Tool,
@@ -98,6 +99,7 @@ impl TurnPhase {
             Self::Waiting => flashagent_tui::i18n::tr("Waiting for the model").to_string(),
             Self::Thinking => flashagent_tui::i18n::tr("Thinking").to_string(),
             Self::Writing => flashagent_tui::i18n::tr("Writing the answer").to_string(),
+            Self::Preparing => flashagent_tui::i18n::tr("Preparing tool call").to_string(),
             Self::Tool => flashagent_tui::i18n::tr("Running a tool").to_string(),
             Self::AfterTool => flashagent_tui::i18n::tr("Reading the result").to_string(),
             Self::Stopping => flashagent_tui::i18n::tr("Stopping").to_string(),
@@ -343,6 +345,7 @@ mod phrase_tests {
             (TurnPhase::Waiting, "Waiting for the model"),
             (TurnPhase::Thinking, "Thinking"),
             (TurnPhase::Writing, "Writing the answer"),
+            (TurnPhase::Preparing, "Preparing tool call"),
             (TurnPhase::Tool, "Running a tool"),
             (TurnPhase::AfterTool, "Reading the result"),
             (TurnPhase::Stopping, "Stopping"),

@@ -123,7 +123,7 @@ pub(crate) async fn stream(
         }
         return Err(LlmError::Status { status, body: text });
     };
-    Ok(pump(resp, busy, Decoder::default()))
+    Ok(pump(resp, busy, Decoder::default(), options))
 }
 
 /// For a model that refuses a system instruction: the instructions open the

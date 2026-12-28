@@ -203,6 +203,17 @@ impl MockServer {
         self.replies.lock().unwrap().len()
     }
 
+    pub fn report_flash_inference(&self) {
+        self.report_reasoning(&["low", "high", "xhigh", "max"], "high");
+        let mut models = self.v1_models.lock().unwrap();
+        let caps = &mut models.as_mut().unwrap()["models"][0]["capabilities"];
+        caps["persistent"] = serde_json::json!({
+            "provider":"flashinference","version":1,"supported":true,
+            "remaining_ms":true,"model_selects_effort":true
+        });
+        caps["tool_progress"] = serde_json::json!({"provider":"flashinference","version":1,"supported":true});
+    }
+
     /// In LM Studio's native `capabilities.reasoning` shape, for scenarios where
     /// the server lists the model's reasoning settings.
     pub fn report_reasoning(&self, presets: &[&str], default: &str) {

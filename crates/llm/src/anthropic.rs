@@ -357,7 +357,7 @@ pub(crate) async fn stream(
         let body = body(&model, messages, tools, options, &plan);
         let resp = client.post(&url, &headers(client), &body).await?;
         if resp.status().is_success() {
-            return Ok(pump(resp, busy, Decoder::default()));
+            return Ok(pump(resp, busy, Decoder::default(), options));
         }
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
@@ -1053,6 +1053,8 @@ fn listed_model(v: &Value) -> Option<DiscoveredModel> {
         }
     }
     Some(DiscoveredModel {
+        persistent: None,
+        tool_progress: false,
         display_name: v["display_name"].as_str().map(str::to_string),
         is_loaded: false,
         context_length: context,

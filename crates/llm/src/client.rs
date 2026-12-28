@@ -379,6 +379,28 @@ impl Client {
         self
     }
 
+    /// Only a matching model at this Chat Completions endpoint opts in.
+    /// A name, an address or a provider-specific "max" alone is insufficient.
+    pub fn flash_inference(&self) -> Option<crate::FlashInference> {
+        self.chat_capability(|m| m.persistent)
+    }
+
+    pub(crate) fn tool_progress(&self) -> bool {
+        self.chat_capability(|m| Some(m.tool_progress)).unwrap_or(false)
+    }
+
+    fn chat_capability<T>(&self, get: impl FnOnce(&crate::DiscoveredModel) -> Option<T>) -> Option<T> {
+        if self.protocol() != ApiProtocol::OpenAi || self.base_url().ends_with("/responses") || self.learned.read().responses {
+            return None;
+        }
+        let model = self.model();
+        let base = self.base_url();
+        let disc = self.discovery.read();
+        let disc = disc.as_ref()?;
+        if disc.base_url.trim_end_matches('/') != base.trim_end_matches('/') { return None; }
+        get(disc.model(&model)?)
+    }
+
     pub fn profile(&self) -> Option<ThinkingProfile> {
         self.profile.read().clone()
     }
@@ -475,12 +497,17 @@ impl Client {
                 return Some(effort.clone());
             }
         }
-        match options.thinking {
+        let resolved = match options.thinking {
             ThinkingEffort::Off => Some(profile.resolve_effort(options.thinking).unwrap_or("off").to_string()),
             ThinkingEffort::Auto => profile.resolve_dynamic_biased(messages, self.effort_bias()).map(String::from),
             ThinkingEffort::TgbotAuto => profile.resolve_tgbot_biased(messages, self.effort_bias()).map(String::from),
             ThinkingEffort::Default => profile.default_preset.clone(),
             _ => profile.resolve_effort(options.thinking).map(String::from),
+        };
+        if resolved.as_deref() == Some("max") && self.flash_inference().is_some() {
+            Some("xhigh".into())
+        } else {
+            resolved
         }
     }
 
@@ -498,10 +525,32 @@ impl Client {
         headers: &reqwest::header::HeaderMap,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, LlmError> {
+        self.post_with_clock(url, headers, body, None).await
+    }
+
+    pub(crate) async fn post_with_clock(
+        &self,
+        url: &str,
+        headers: &reqwest::header::HeaderMap,
+        body: &serde_json::Value,
+        window: Option<crate::TaskWindow>,
+    ) -> Result<reqwest::Response, LlmError> {
         let retries = self.max_retries.load(Ordering::Relaxed);
         let mut attempt = 0usize;
         loop {
-            let req = self.http.post(url).headers(headers.clone()).json(body);
+            let mut retry;
+            let payload = if let Some(clock) = window.filter(|_| attempt > 0) {
+                let ms = clock.remaining_ms();
+                if ms == 0 { return Err(LlmError::Stream("reasoning_deadline_exceeded".to_string())); }
+                retry = body.clone();
+                if let Some(remaining) = retry.pointer_mut("/reasoning/experimental/persistent/remaining_ms") {
+                    *remaining = ms.into();
+                }
+                &retry
+            } else {
+                body
+            };
+            let req = self.http.post(url).headers(headers.clone()).json(payload);
             match req.send().await {
                 // Nothing was generated: rate limits and an overloaded gateway
                 // are worth waiting for, as long as the server's wait is short.
@@ -678,15 +727,22 @@ fn jitter(bound: u64) -> u64 {
 /// How long one whole response may take, bytes or not. Generous: a slow local
 /// model streams for many minutes. `FLASHAGENT_STREAM_DEADLINE_SECS` overrides
 /// it, and a test uses [`pump_within`] directly.
-fn stream_deadline() -> Duration {
-    static DEADLINE: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+fn stream_deadline(task: Option<crate::TaskWindow>) -> Duration {
+    static DEADLINE: std::sync::LazyLock<Option<Duration>> = std::sync::LazyLock::new(|| {
         std::env::var("FLASHAGENT_STREAM_DEADLINE_SECS")
             .ok()
             .and_then(|v| Duration::try_from_secs_f64(v.trim().parse().ok()?).ok())
             .filter(|d| !d.is_zero())
-            .unwrap_or(Duration::from_secs(3600))
     });
-    *DEADLINE
+    match task {
+        // The agent loop handles expiry and preserves partial output. Give
+        // it priority over a simultaneous transport timeout.
+        Some(window) => {
+            let bound = window.remaining() + Duration::from_secs(1);
+            DEADLINE.map_or(bound, |explicit| explicit.min(bound))
+        }
+        None => DEADLINE.unwrap_or(Duration::from_secs(3600)),
+    }
 }
 
 /// Streams a successful response through `decoder`. The request counts as
@@ -699,8 +755,8 @@ fn stream_deadline() -> Duration {
 /// trickles bytes (Anthropic's `ping` during a long thinking block, any gateway
 /// that keeps an SSE comment alive) resets it forever, and the turn never ends.
 /// So the whole read is under one deadline here.
-pub(crate) fn pump(resp: reqwest::Response, busy: Busy, decoder: impl WireDecoder) -> EventStream {
-    pump_within(resp, busy, decoder, stream_deadline())
+pub(crate) fn pump(resp: reqwest::Response, busy: Busy, decoder: impl WireDecoder, options: &TurnOptions) -> EventStream {
+    pump_within(resp, busy, decoder, stream_deadline(options.task))
 }
 
 /// Brief drain window for trailing usage frames after a decoder emits `Done`
@@ -1261,6 +1317,8 @@ mod tests {
     #[test]
     fn a_model_a_keyed_server_does_not_list_is_never_swapped_for_another() {
         let listed = |id: &str| DiscoveredModel {
+            persistent: None,
+            tool_progress: false,
             id: id.into(),
             display_name: None,
             is_loaded: false,
@@ -1308,6 +1366,8 @@ mod tests {
         llm.settle_discovery(
             0,
             vec![DiscoveredModel {
+                persistent: None,
+                tool_progress: false,
                 id: "m".into(),
                 display_name: None,
                 is_loaded: true,

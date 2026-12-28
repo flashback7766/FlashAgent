@@ -625,6 +625,8 @@ mod tests {
 
     fn model(id: &str, loaded: bool) -> DiscoveredModel {
         DiscoveredModel {
+            persistent: None,
+            tool_progress: false,
             id: id.into(),
             display_name: None,
             is_loaded: loaded,

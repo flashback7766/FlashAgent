@@ -239,7 +239,7 @@ impl App {
                 .unwrap_or_else(|| self.current_model.clone());
             self.cost.record_usage_for_role(flashagent_core::UsageRole::Subagent, &provider, &model, usage);
             self.record_usage_history(&provider, &model, usage);
-            if let Some(ledger) = self.goal_ledger.as_mut() {
+            if let Some(ledger) = self.goal_ledger.as_mut().or_else(|| self.persistent_run.as_mut()?.report_ledger.as_mut()) {
                 ledger.record_cost(&provider, usage.cost);
             }
         }

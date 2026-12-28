@@ -173,28 +173,24 @@ impl App {
     }
 
     /// An unreachable server is announced once, and taken back when it answers.
-    pub(crate) fn announce_mood(&mut self, mood: MascotMood, source: &BackendSource) {
+    pub(crate) fn announce_mood(&mut self, mood: MascotMood, _source: &BackendSource) {
         if mood == self.announced_mood {
             return;
         }
         let previous = std::mem::replace(&mut self.announced_mood, mood);
         match mood {
             MascotMood::Offline => {
-                let url = source.0.base_url();
-                // What actually happened is that the server did not say what it
-                // runs. Saying "no answer" and telling someone to start a server
-                // that is already answering their questions is worse than saying
-                // nothing was learned: reported live against OpenRouter, which
-                // lists models fine but answers nothing to a name it is not given.
-                self.say(BackgroundNotice::fading(
-                    format!(
-                        "{} · {} {url} · {}",
-                        offline_notice(),
-                        flashagent_tui::i18n::tr("could not read the model list from"),
-                        flashagent_tui::i18n::tr("/provider picks another")
-                    ),
-                    8,
-                ));
+                let width = self.last_term_size.0 as usize;
+                let action = tr("/provider picks another");
+                let head = offline_notice();
+                let room = width.saturating_sub(visible_width(head) + visible_width(action) + 7);
+                let provider = flashagent_tui::truncate_middle(&self.config.active_profile().name, room);
+                let text = if room >= 5 {
+                    format!("{head} {provider} · {action}")
+                } else {
+                    format!("{} · /provider", tr("No model list"))
+                };
+                self.say(BackgroundNotice::fading(text, 8).warning());
             }
             MascotMood::Happy => {
                 // The server answered: the "no answer" notice is no longer true,
@@ -297,14 +293,7 @@ impl App {
         let term_resized = (cols, rows) != self.last_term_size;
         self.last_term_size = (cols, rows);
         if term_resized {
-            if self.chat.has_user_message() {
-                // The card is part of the transcript once the conversation
-                // started: its buttons moved with the width, and the rows
-                // recorded at the old one no longer match.
-                self.refresh_welcome_state(source, mascot_mood);
-            } else {
-                self.animate_welcome(source, mascot_mood, Some(cols as usize), None);
-            }
+            self.animate_welcome(source, mascot_mood, Some(cols as usize), None);
         }
         self.renderer.request_reprint();
     }
@@ -537,6 +526,7 @@ impl App {
             self.suggested_prompt = None;
             self.renderer.mark_dirty();
         }
+        self.sync_task_provider(cx.source);
         // A cloud listing names no active model, but it does name the one in use.
         let resolved = Self::resolve_discovered_model(&disc, &self.current_model);
         if let Some(active) = resolved {
@@ -693,6 +683,7 @@ impl App {
         if !matches!(
             e,
             LoopEvent::TurnDelta(_) | LoopEvent::ReasoningDelta(_) | LoopEvent::ToolPreparing { .. }
+                | LoopEvent::ToolPreview(_) | LoopEvent::Task(_)
         ) {
             update_context_usage(&self.current_model, &mut self.context_usage, &self.history, &self.memory_block, &self.chat, cx.perm);
         }
@@ -701,6 +692,7 @@ impl App {
     /// The live phase, the token rate and what the turn did, for the status
     /// line and the effort memory.
     fn track_turn(&mut self, e: &LoopEvent) {
+        if let Some(run) = &mut self.persistent_run { run.track(e); }
         match e {
             LoopEvent::TurnDelta(text) => {
                 let added = self.token_tracker.on_delta(text);
@@ -714,7 +706,11 @@ impl App {
                 self.turn_outcome.reasoning_chars += text.chars().count();
                 self.turn_phase = TurnPhase::Thinking;
             }
-            LoopEvent::ToolPreparing { .. } => {
+            LoopEvent::ToolPreview(None) => {
+                if self.turn_phase == TurnPhase::Preparing { self.turn_phase = TurnPhase::Waiting; }
+            }
+            LoopEvent::ToolPreparing { .. } | LoopEvent::ToolPreview(Some(_)) => {
+                self.turn_phase = TurnPhase::Preparing;
                 // The server is writing the call's arguments: the prompt was
                 // read and the answer has begun.
                 self.token_tracker.on_first_output();
@@ -824,7 +820,7 @@ impl App {
                     .unwrap_or_else(|| self.current_model.clone());
                 self.cost.record_usage_for_role(self.active_usage_role, &provider, &model, u);
                 self.record_usage_history(&provider, &model, u);
-                if let Some(ledger) = self.goal_ledger.as_mut() {
+                if let Some(ledger) = self.goal_ledger.as_mut().or_else(|| self.persistent_run.as_mut()?.report_ledger.as_mut()) {
                     ledger.record_cost(&provider, u.cost);
                 }
             }
@@ -906,6 +902,7 @@ impl App {
             WelcomeButton::Mascot | WelcomeButton::Settings => self.open_settings(cx),
             WelcomeButton::Orchestrator => self.open_orchestrator_view(cx),
             WelcomeButton::Model | WelcomeButton::ModelKey => self.open_model_menu(cx.source),
+            WelcomeButton::Provider => self.open_overlay(Overlay::Provider(flashagent_tui::providers::provider_menu(&self.config))),
             WelcomeButton::Effort => self.open_effort_menu(cx.source),
             WelcomeButton::Palette => self.open_palette(),
             WelcomeButton::Context => {
@@ -922,6 +919,7 @@ impl App {
                     self.copy_toast = Some((tr("No previous turn to regenerate").to_string(), std::time::Instant::now()));
                 }
             }
+            WelcomeButton::Resume => self.open_session_picker(cx.cwd_display, cx.session_id),
             WelcomeButton::Goal => self.type_command("/goal "),
             WelcomeButton::Help => self.type_command("/help"),
         }
@@ -1129,7 +1127,7 @@ impl App {
         if self.renderer.status_model_press(m.row, m.column) {
             return Some(HoverTarget::Model);
         }
-        if (m.row as usize) < self.renderer.chat_rows_on_screen {
+        if self.renderer.chat_row_at(m.row).is_some() {
             if let Some(row) = self.renderer.chat_row_at(m.row) {
                 // A thought or tool call lights its row; a welcome-card
                 // button lights its own cells.
@@ -1148,6 +1146,11 @@ impl App {
     /// pass the wheel through to the conversation behind it.
     fn wheel_at(&mut self, cx: &LoopCtx<'_>, dir: i32) {
         if self.renderer.scrollbar_drag.is_some() {
+            return;
+        }
+        if cx.gate.pending_id().is_some() && self.approval_review.open {
+            self.approval_review.scroll(dir as isize * 3);
+            self.renderer.mark_dirty();
             return;
         }
         // Safety cards own input even when a picker remains underneath.
@@ -1188,7 +1191,7 @@ impl App {
                 return;
             }
             if let Some(line) = self.renderer.card_line(m.row) {
-                if self.overlay.is_some() {
+                if self.overlay.is_some() && cx.gate.pending_id().is_none() && cx.question_gate.pending().is_none() {
                     // The card's own ✕ closes what Esc closes.
                     if self.renderer.overlay_close_hit(m.row, m.column) {
                         self.handle_overlay_key(cx, KeyCode::Esc, KeyModifiers::NONE).await;
@@ -1213,7 +1216,11 @@ impl App {
         // The composer's own rows take the press as text, not as a selection.
         // The caret goes where the hand does once it can be placed; until
         // then the press stays out of the transcript.
-        if self.renderer.card_line(m.row).is_some() {
+        if let Some(line) = self.renderer.card_line(m.row) {
+            if let Some(CardHit::Effort) = self.renderer.card_hit(line, m.column as usize) {
+                self.open_effort_menu(cx.source);
+                self.renderer.mark_dirty();
+            }
             return;
         }
         // The permission-mode label cycles the mode, as Shift+Tab does.
@@ -1324,7 +1331,7 @@ impl App {
             if let Some(rows) = self.renderer.popup_rows.as_ref() {
                 if let Some(popup_row) = rows.row_at(m.row) {
                     if let Some(popup) = self.command_popup() {
-                        if let Some(at) = popup.click_item(popup_row) {
+                        if let Some(at) = popup.click_item_in(popup_row, rows.height()) {
                             if let Some(item) = popup.items.get(at) {
                                 self.input.set(format!("{} ", item.trigger));
                                 self.autocomplete_idx = 0;
@@ -1364,6 +1371,8 @@ impl App {
     /// click and a key cannot answer differently.
     fn card_click(&mut self, cx: &LoopCtx<'_>, hit: CardHit) {
         match hit {
+            CardHit::Effort => self.open_effort_menu(cx.source),
+            CardHit::Review => self.approval_key(cx, KeyCode::Char('v'), KeyModifiers::NONE),
             CardHit::Confirm(choice) => {
                 self.confirm_select.selected = choice;
                 self.approval_key(cx, KeyCode::Enter, KeyModifiers::NONE);
@@ -1458,9 +1467,7 @@ impl App {
             view.handle_paste(pasted);
         } else if let Some(menu) = self.overlay.as_mut().and_then(Overlay::select_menu_mut) {
             // A menu's filter (F3, Ctrl+K) takes the paste as typing.
-            for ch in one_line().chars() {
-                menu.push_filter_char(ch);
-            }
+            menu.push_filter(&one_line());
             if let Some(Overlay::Theme(picker)) = self.overlay.as_mut() {
                 picker.refresh_preview();
             }
@@ -1654,6 +1661,8 @@ mod tests {
         // the 128k fallback was only corrected when the server named an active
         // model, and a cloud list never does.
         let listed = flashagent_llm::DiscoveredModel {
+            persistent: None,
+            tool_progress: false,
             id: "stealth/space-bunny-alpha".into(),
             display_name: None,
             is_loaded: false,

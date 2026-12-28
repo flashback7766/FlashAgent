@@ -23,6 +23,40 @@ use crate::ToolError;
 /// Per background task.
 const BUFFER_CAP: usize = 200_000;
 
+// Strip numeric SGR sequences only. Keep literal escapes and other control sequences intact.
+fn plain_output(input: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let mut clean = String::new();
+    let mut start = 0;
+    for (pos, _) in input.match_indices("\x1b[") {
+        let mut end = pos + 2;
+        while matches!(bytes.get(end), Some(b'0'..=b'9' | b';' | b':')) {
+            end += 1;
+        }
+        if bytes.get(end) == Some(&b'm') {
+            clean.push_str(&input[start..pos]);
+            start = end + 1;
+        }
+    }
+    if start == 0 {
+        return input.into();
+    }
+    clean.push_str(&input[start..]);
+    clean.into()
+}
+
+fn shell_feedback(input: &str) -> &'static str {
+    for line in input.lines().map(str::trim_start) {
+        if line.starts_with("fish: Missing end to balance this for loop") {
+            return "\n[fish reported an incomplete loop. Check partial results even on exit 0. Use for ...; ...; end in fish or select the intended shell explicitly.]";
+        }
+        if line.starts_with("fish: No matches for wildcard") {
+            return "\n[fish reported an unmatched wildcard. Even on exit 0, check which commands ran and verify the path before retrying.]";
+        }
+    }
+    ""
+}
+
 /// The tail, with a line saying the start was dropped: 3,000 lines that begin
 /// at line 1401 must not look like the whole output.
 fn tail_noted(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
@@ -514,15 +548,17 @@ async fn run_in(cwd: &std::path::Path, cmd: &str, timeout: Duration, registry: O
 
     let complete = drain_pumps(&mut p1, &mut p2).await;
     let out = buffer.lock();
-    let out = tail_noted(&out, 16_000);
+    let plain = plain_output(&out);
+    let feedback = shell_feedback(&plain);
+    let out = tail_noted(&plain, 16_000);
     let silence = out.trim().is_empty();
     let out = if silence { "(no output)" } else { &out };
     let note = if complete { "" } else { "\n[a background process still holds the output pipe; later output is not captured]" };
     if status.success() {
-        Ok(format!("exit code: {}\noutput:\n{out}{note}", status.code().unwrap_or(0)))
+        Ok(format!("exit code: {}\noutput:\n{out}{note}{feedback}", status.code().unwrap_or(0)))
     } else {
         Err(ToolError::Other(format!(
-            "exit code: {}\noutput:\n{out}{note}",
+            "exit code: {}\noutput:\n{out}{note}{feedback}",
             status.code().unwrap_or(-1)
         )))
     }
@@ -1039,6 +1075,17 @@ impl ShellRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_color_and_partial_failure() {
+        let out = super::plain_output("память\x1b[1;32m✓\x1b[m\n \x1b[31mfish: No matches for wildcard '*'\x1b[0m\nok");
+        assert_eq!(out, "память✓\n fish: No matches for wildcard '*'\nok");
+        assert!(super::shell_feedback(&out).contains("exit 0"));
+        assert!(super::shell_feedback("fish: Missing end to balance this for loop\nok").contains("incomplete loop"));
+        let raw = "literal \\x1b[31m\x1b[2K\x1b[34";
+        assert_eq!(super::plain_output(raw), raw);
+        assert_eq!(super::shell_feedback("echo fish: No matches for wildcard"), "");
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_bare_program_name_is_found_with_its_windows_extension() {

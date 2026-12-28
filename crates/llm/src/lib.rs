@@ -6,6 +6,8 @@
 pub mod encoding;
 pub mod limits;
 pub mod protocol;
+mod persistent;
+pub use persistent::{FlashInference, TaskEvent, TaskWindow};
 pub mod repair;
 pub mod types;
 pub mod thinking;
@@ -29,7 +31,7 @@ pub use thinking::{DiscoveredModel, ModelLimits, ServerDiscovery, ThinkingProfil
 pub use tokenizer::{
     count_tokens, load_measurements, measurement_of, measurements_path, note_measured, save_measurements,
 };
-pub use types::{ChatMessage, CompletionMeasurement, FinishReason, LlmError, LlmEvent, MtpStats, Role, ThinkingEffort, ToolCall, ToolSpec, TurnOptions, Usage};
+pub use types::{ChatMessage, CompletionMeasurement, FinishReason, LlmError, LlmEvent, MtpStats, Role, ThinkingEffort, ToolCall, ToolPreview, ToolSpec, TurnOptions, Usage};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;

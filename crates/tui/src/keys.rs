@@ -22,6 +22,16 @@ impl App {
         }
     }
 
+    pub(crate) fn save_selected_effort(&mut self, source: &BackendSource) {
+        if persistent::hosted(source) && self.config.persistent_mode {
+            self.config.persistent_mode = false;
+            self.config.thinking_effort = self.current_effort.clone();
+            self.save_config();
+        } else {
+            self.save_live_effort();
+        }
+    }
+
     /// Keeps the chosen effort across a restart. Without this the level lived
     /// only in the running session, and the next launch silently went back to
     /// whatever the config last held, which looked like the setting not

@@ -17,7 +17,7 @@ const PROMPT: &str = "Ask FlashAgent to do anything";
 /// The hint line under an approval card, whatever the call.
 const APPROVAL: &str = "Esc deny";
 /// What the mascot says when it thinks nothing is listening.
-const OFFLINE_NOTICE: &str = "No answer from";
+const OFFLINE_NOTICE: &str = "No model list from";
 
 /// Set up against `server`, past the trust question, ready for input.
 fn ready(home: &Home, server: &MockServer) -> Term {
@@ -534,7 +534,15 @@ fn enter_runs_the_command_the_popup_highlights() {
     let term = ready(&home, &server);
     term.type_text("/hel");
     term.send(ENTER);
+    term.wait_for("Help · Commands", WAIT);
+    term.send("\t");
+    term.wait_for("Help · Keys", WAIT);
+    term.send("\x1b[F");
     term.wait_for("it never quits", WAIT);
+    term.send(ESC);
+    term.wait_for(PROMPT, WAIT);
+    assert!(!term.screen().contains("it never quits"), "help leaked into the transcript");
+    assert!(server.turns().is_empty());
     assert!(!term.screen().contains("Unknown command"), "{}", term.screen());
 }
 
@@ -1070,9 +1078,7 @@ const SCREENS: &[(&str, &str, &str)] = &[
     ("/mcp", "MCP", "Esc close"),
     ("/tasks", "Background tasks", "Esc close"),
     ("/provider", "Switch provider", "Esc cancel"),
-    // Printed into the transcript, so the marker is its last line; the first has
-    // scrolled away in a short terminal.
-    ("/help", "/uninstall", "Esc"),
+    ("/help", "Help · Commands", "Esc close"),
 ];
 
 fn lines_of(term: &Term) -> Vec<String> {
@@ -1305,12 +1311,18 @@ fn a_long_change_can_be_read_whole_before_it_is_approved() {
     assert!(screen.contains("+ line20"), "a 40-row window has room for more than six lines:\n{screen}");
     assert!(!screen.contains("+ line40"), "{screen}");
     term.send("v");
-    // Above the card, which still waits; a 40-line change fills the screen.
+    // The diff has its own scroll area, including in a pane too small to
+    // leave any history visible above the approval.
+    term.wait_for("v collapse", WAIT);
+    term.send("\x1b[F");
     let screen = term.wait_for("+ line40", WAIT);
     assert!(screen.contains("Always allow"), "the card went away:\n{screen}");
+    assert_eq!(screen.matches("+ line40").count(), 1, "{screen}");
+    term.send("\x1b[H");
+    term.wait_for("+ line01", WAIT);
     term.send("v");
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(term.screen().matches("+ line40").count(), 1, "shown twice:\n{}", term.screen());
+    term.wait_for("v shows the whole change", WAIT);
+    assert!(!term.screen().contains("+ line40"), "review leaked into the chat");
     term.send(ESC);
     term.wait_for("Written.", WAIT);
     assert!(!home.work().join("long.txt").exists());
@@ -1374,7 +1386,7 @@ fn ctrl_g_keeps_a_written_prompt_through_a_command_that_replaces_it() {
     term.wait_for("Prompt parked", WAIT);
     term.type_text("/help");
     term.send(ENTER);
-    term.wait_for("/compact", WAIT);
+    term.wait_for("Help · Commands", WAIT);
     term.send("\x07"); // Ctrl+G brings it back
     term.wait_for("rewrite the whole loader", WAIT);
     assert!(term.screen().contains("Prompt back"), "the screen does not say it came back:\n{}", term.screen());
@@ -2796,9 +2808,12 @@ fn a_command_that_only_reads_runs_at_once_while_the_model_works() {
     term.wait_for("word2", WAIT);
     term.type_text("/help");
     term.send(ENTER);
-    // The help is longer than the window and the view keeps its end, so the
-    // check is on a row that is on screen.
+    term.wait_for("Help · Commands", WAIT);
+    term.type_text("/exit");
     term.wait_for("save the session and quit", WAIT);
+    term.send(ENTER); // This is a reference, Enter must not run /exit.
+    term.send(ESC);
+    term.wait_gone("save the session and quit", WAIT);
     server.release();
     term.wait_for("word3", WAIT);
     assert_eq!(server.turns().len(), 1, "/help reached the model");
@@ -3994,12 +4009,16 @@ fn the_interface_speaks_the_language_the_config_names() {
     term.send(ESC);
     term.wait_gone("Настройки", WAIT);
 
-    // /help is in Russian too. The list is longer than the window, so the
-    // check is on what is on screen: the keys section and a command row.
     term.type_text("/help");
     term.send(ENTER);
-    let help = term.wait_for("Клавиши", WAIT);
-    assert!(help.contains("сохранить сессию и выйти"), "the help is not in Russian:\n{help}");
+    term.wait_for("Справка · Команды", WAIT);
+    term.send("\t");
+    term.wait_for("Справка · Клавиши", WAIT);
+    // Both sections are searchable from either one.
+    term.type_text("/exit");
+    term.wait_for("сохранить сессию и выйти", WAIT);
+    term.send(ESC);
+    term.wait_gone("Справка ·", WAIT);
 
     // The model is still asked in English.
     ask(&term, "hello", "Hello.");
@@ -4407,10 +4426,15 @@ fn the_plan_shows_as_a_box_in_the_corner_and_leaves_when_it_is_done() {
     term.wait_for("Plan · 1/2", WAIT);
     let screen = term.screen();
     assert!(screen.contains("read the notes") && screen.contains("fix the bug"), "the checklist is in the box:\n{screen}");
-    // The card keeps the top of the screen: the box stands under it.
-    let (card_row, _) = term.find_on_screen("the coding agent for local models").expect("the welcome card is on screen");
+    // The launcher is gone once the conversation starts. The plan can
+    // occupy spare columns, never the prompt or the pinned editor.
+    assert!(!screen.contains(">_ FlashAgent"), "{screen}");
+    for part in ["please plan this", "step by step", "right now"] {
+        assert!(screen.contains(part), "the plan hid a prompt row: {screen}");
+    }
     let (box_row, _) = term.find_on_screen("Plan · 1/2").expect("the box header is on screen");
-    assert!(box_row > card_row, "the box covers the welcome card:\n{screen}");
+    let (input_row, _) = term.find_on_screen("Send a clarification").expect("the composer is on screen");
+    assert!(box_row < input_row, "the box covers the composer:\n{screen}");
     assert!(screen.contains("plan:"), "the transcript names the plan:\n{screen}");
     assert!(screen.contains("2 step(s)"), "the transcript keeps a short line while the box shows:\n{screen}");
 
@@ -4473,3 +4497,87 @@ fn esc_sends_the_plan_box_away_and_the_next_call_brings_it_back() {
     quit(&mut term);
 }
 
+
+#[test]
+fn persistent_goal_keeps_permissions_and_hands_back_effort() {
+    let server = MockServer::start(vec![
+        shell_call("touch forbidden.txt"), Reply::Text("Denied as requested.".into()),
+        Reply::Text("Second answer.".into()),
+    ]);
+    server.report_flash_inference();
+    let home = Home::new();
+    let term = ready_with(&home, &server, serde_json::json!({
+        "thinking_effort":"high", "goal_max_minutes":2, "goal_max_output_tokens":512
+    }));
+    term.type_text("/goal leave a marker");
+    term.send(ENTER);
+    let approval = term.wait_for(APPROVAL, WAIT);
+    assert!(!approval.contains("Autonomous"));
+    term.send(ESC);
+    term.wait_for("Denied as requested.", WAIT);
+    term.wait_for("Goal report:", WAIT);
+    term.wait_for("F4 High", WAIT);
+    assert!(!home.work().join("forbidden.txt").exists());
+    ask(&term, "A separate request", "Second answer.");
+    let turns = server.turns();
+    assert_eq!(turns.len(), 3);
+    let mut previous = 120_001;
+    for (i, turn) in turns[..2].iter().enumerate() {
+        let control = &turn.body["reasoning"]["experimental"]["persistent"];
+        assert_eq!(control["deadline"], "24h");
+        assert_eq!(control["renew"].as_bool().unwrap_or(false), i == 0);
+        let remaining = control["remaining_ms"].as_u64().unwrap();
+        assert!(remaining > 0 && remaining < previous);
+        previous = remaining;
+        assert_eq!(turn.body["flashinference_tool_progress"], true);
+        assert!(!sent(turn).contains("AUTONOMOUS GOAL DIRECTIVE"));
+        assert!(!turn.body["tools"].to_string().contains("task_control"));
+        assert!(turn.body["reasoning"]["effort"].is_null());
+        assert!(turn.body["reasoning_effort"].is_null());
+    }
+    assert!(turns[2].body.pointer("/reasoning/experimental").is_none());
+    assert_ne!(turns[2].body["reasoning_effort"],"max");
+}
+
+#[test]
+fn persistent_client_checkpoint_stays_with_its_own_task() {
+    let server = MockServer::start(vec![
+        Reply::ToolCall {name:"task_control".into(), arguments:serde_json::json!({"action":"checkpoint","progress":"unit tests","next":"verify"})},
+        Reply::Text("Verified the result.".into()), Reply::Text("Independent reply.".into()),
+    ]);
+    let home=Home::new();
+    let term=ready(&home,&server);
+    ask(&term,"/persistent track this","Verified the result.");
+    assert!(term.screen().contains("Checkpoint saved"));
+    assert!(!term.screen().contains("utc_ms"));
+    ask(&term,"Another question", "Independent reply.");
+    let turns=server.turns();
+    assert_eq!(turns.len(),3);
+    for (i,turn) in turns.iter().enumerate() {
+        assert!(turn.body.pointer("/reasoning/experimental").is_none());
+        assert!(turn.body.get("flashinference_tool_progress").is_none());
+        assert_eq!(turn.body["tools"].to_string().contains("task_control"),i<2);
+        assert_eq!(sent(turn).contains("Persistent task."),i<2);
+    }
+}
+
+#[test]
+fn preparing_tool_call_is_visible_while_arguments_are_held_and_esc_clears_it() {
+    let server = MockServer::start(vec![Reply::Held {
+        before:r#"<tool_call>{"name":"run_shell","arguments":{"command":"touch "#.into(),
+        after:r#"forbidden.txt"}}</tool_call>"#.into(),
+    }]);
+    let home = Home::new();
+    let term = ready(&home,&server);
+    term.type_text("a long command");
+    term.send(ENTER);
+    let screen = term.wait_for("Preparing tool call",WAIT);
+    assert!(screen.contains("Preparing command"),"{screen}");
+    assert!(!screen.contains("Esc deny"));
+    term.send(ESC);
+    term.wait_for("Request interrupted by user",WAIT);
+    server.release();
+    term.wait_gone("Preparing tool call",WAIT);
+    assert!(!home.work().join("forbidden.txt").exists());
+    assert_eq!(server.turns().len(),1);
+}

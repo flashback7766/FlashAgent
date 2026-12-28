@@ -193,6 +193,10 @@ pub(crate) async fn stream(
     tools: &[ToolSpec],
     options: &TurnOptions,
 ) -> Result<EventStream, LlmError> {
+    let capability = client.flash_inference();
+    if options.task.is_some_and(|w| w.hosted() == Some(true)) && capability.is_none() {
+        return Err(LlmError::Stream("FlashInference Persistent capability changed during the task".into()));
+    }
     let use_responses = client.learned.read().responses || client.base_url().ends_with("/responses");
     if use_responses {
         return crate::responses::stream(client, messages, tools, options).await;
@@ -207,9 +211,35 @@ pub(crate) async fn stream(
     let known = learned.clone();
     let mut fields = learned.fields.unwrap_or(Fields::All);
     let mut adaptive_retries = 0u8;
+    let hosted = options.task.filter(|w| w.hosted() != Some(false)).zip(capability);
+    let progress = !tools.is_empty() && client.tool_progress();
     let resp = loop {
-        let body = body_at(client, messages, tools, options, fields, &learned);
-        let resp = client.post(&url, &headers, &body).await?;
+        let mut body = body_at(client, messages, tools, options, fields, &learned);
+        if progress {
+            body["flashinference_tool_progress"] = true.into();
+        }
+        if let Some((window, caps)) = hosted {
+            // The server chooses the native effort after each tool result.
+            // Remove every representation of a fixed level, including Off.
+            for key in ["reasoning", "reasoning_effort", "enable_thinking", "chat_template_kwargs", "chat_template_config", "thinking"] {
+                body.as_object_mut().unwrap().remove(key);
+            }
+            let remaining = window.remaining_ms();
+            if remaining == 0 { return Err(LlmError::Stream("reasoning_deadline_exceeded".into())); }
+            if caps.remaining_ms {
+                body["reasoning"] = serde_json::json!({"experimental":{"persistent":{
+                    "deadline":"24h", "remaining_ms":remaining
+                }}});
+                if window.fresh() {
+                    // A new prompt after a cancelled tool round must not
+                    // inherit an already expired deadline from its tool ID.
+                    body["reasoning"]["experimental"]["persistent"]["renew"] = true.into();
+                }
+            } else {
+                body["reasoning_effort"] = serde_json::json!("max");
+            }
+        }
+        let resp = client.post_with_clock(&url, &headers, &body, hosted.map(|(window, _)| window)).await?;
         if resp.status().is_success() {
             // Kept only once a request without those fields went through: a
             // context overflow names no field and must not strip every request.
@@ -220,10 +250,15 @@ pub(crate) async fn stream(
         }
         let status = resp.status().as_u16();
         let body_text = resp.text().await.unwrap_or_default();
+        if hosted.is_some() && (body_text.contains("reasoning_deadline_exceeded")
+            || body_text.to_ascii_lowercase().contains("persistent"))
+        {
+            return Err(LlmError::Status { status, body: body_text });
+        }
         // A refused request generated nothing, so switching the wire format
         // here cannot repeat a streamed tool call. Never infer this from a
         // model name, a 5xx, or an answer that was already accepted.
-        if matches!(status, 400 | 404 | 405 | 422) && crate::responses::required_by(&body_text) {
+        if hosted.is_none() && matches!(status, 400 | 404 | 405 | 422) && crate::responses::required_by(&body_text) {
             {
                 let mut current = client.learned.write();
                 if current.generation == learned.generation {
@@ -258,11 +293,14 @@ pub(crate) async fn stream(
             }
         }
     };
-    Ok(pump(resp, busy, Decoder::default()))
+    let preview_tools = if progress { tools.iter().map(|s| s.name.clone()).collect() } else { Vec::new() };
+    Ok(pump(resp, busy, Decoder { hosted: hosted.is_some(), preview_tools, ..Default::default() }, options))
 }
 
 #[derive(Default)]
 struct Decoder {
+    preview_tools: Vec<String>,
+    hosted: bool,
     usage: Option<crate::types::Usage>,
     sse: SseDecoder,
     parser: ChunkParser,
@@ -311,6 +349,24 @@ impl Decoder {
                 let mut out: Vec<_> = events.into_iter().map(Ok).collect();
                 out.push(Err(LlmError::Stream(msg)));
                 return out;
+            }
+            if !self.preview_tools.is_empty() {
+                if let Some(frame) = chunk.pointer("/flashinference/tool_progress") {
+                    if frame.is_null() {
+                        events.push(LlmEvent::ToolPreview(None));
+                    } else if let (Some(name), Some(bytes)) = (frame["name"].as_str(), frame["bytes"].as_u64()) {
+                        if name.len() <= 128 && self.preview_tools.iter().any(|known| known == name) {
+                            events.push(LlmEvent::ToolPreview(Some(crate::ToolPreview {
+                                name: name.to_owned(), bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
+                            })));
+                        }
+                    }
+                }
+            }
+            if self.hosted {
+                if let Some(update) = crate::TaskEvent::from_chunk(&chunk) {
+                    events.push(LlmEvent::Task(update));
+                }
             }
             // Tool calls written as text are caught by the loop's scanner, not here.
             self.parser.feed_value(chunk, &mut events);
@@ -874,6 +930,90 @@ mod tests {
     use crate::LlmBackend;
     use futures::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn discover_tasks(llm: &Client, url: &str, owner: &str, version: u8) {
+        let caps = serde_json::json!({"provider":owner,"version":version,"supported":true,"remaining_ms":true,"model_selects_effort":true});
+        let models = crate::thinking::parse_server_models(&serde_json::json!({"data":[
+            {"id":"q","capabilities":{"persistent":caps,"tool_progress":caps}},
+            {"id":"q-extra"}
+        ]}));
+        llm.adopt_discovery(&ServerDiscovery { base_url:url.into(),models,..Default::default() });
+    }
+
+    #[test]
+    fn task_discovery_requires_endpoint_model_provider_and_version() {
+        let url = "http://localhost:1234/v1";
+        let llm = client(url,"q");
+        for (base,owner,version) in [(url,"other",1),(url,"flashinference",2),("http://localhost:1234/ru/v1","flashinference",1)] {
+            discover_tasks(&llm,base,owner,version);
+            assert!(llm.flash_inference().is_none());
+            assert!(!llm.tool_progress());
+        }
+        discover_tasks(&llm,url,"flashinference",1);
+        assert!(llm.flash_inference().unwrap().model_selects_effort);
+        assert!(llm.tool_progress());
+        llm.set_model("q-extra");
+        assert!(llm.flash_inference().is_none());
+        assert!(!llm.tool_progress());
+        llm.set_model("q");
+        assert!(llm.tool_progress());
+        let url = "http://localhost:1234/v1/responses";
+        let other = client(url,"q");
+        discover_tasks(&other,url,"flashinference",1);
+        assert!(!other.tool_progress());
+        assert!(other.flash_inference().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_negotiated_tasks_send_clock_and_read_progress() {
+        let (url, seen) = test_server::serve(|_| {
+            let mut s = String::new();
+            for value in [
+                serde_json::json!({"persistent":{"phase":"started","data":{"stream_key":"secret","remaining_ms":4000}}}),
+                serde_json::json!({"persistent":{"phase":"effort","data":{"source":"model","level":"xhigh","selector_ms":11.5}}}),
+                serde_json::json!({"persistent":{"phase":"effort","data":{"source":"model","level":"malicious"}}}),
+                serde_json::json!({"flashinference":{"tool_progress":{"name":"unknown","bytes":8000}}}),
+                serde_json::json!({"flashinference":{"tool_progress":{"name":"read","bytes":1024}}}),
+                serde_json::json!({"flashinference":{"tool_progress":null}}),
+            ] {
+                let mut chunk = value;
+                chunk["choices"] = serde_json::json!([{"index":0,"delta":{},"finish_reason":null}]);
+                s.push_str(&format!("data: {chunk}\n\n"));
+            }
+            s.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+            ("200 OK","text/event-stream",s)
+        }).await;
+        let llm=client(&url,"q");
+        let opts=TurnOptions {task:Some(crate::TaskWindow::new(Some(Duration::from_secs(60)))),
+            custom_effort:Some("low".into()),thinking:crate::ThinkingEffort::Off,..Default::default()};
+        let tools=[ToolSpec{name:"read".into(),description:"read".into(),parameters_json:"{}".into()}];
+        let msgs=[ChatMessage::user("check")];
+        let plain=collect(stream(&llm,&msgs,&tools,&opts).await.unwrap()).await;
+        assert!(!plain.iter().any(|ev|matches!(ev,LlmEvent::Task(_)|LlmEvent::ToolPreview(_))));
+        discover_tasks(&llm,&url,"flashinference",1);
+        let events=collect(stream(&llm,&msgs,&tools,&opts).await.unwrap()).await;
+        assert!(!format!("{events:?}").contains("secret"));
+        assert_eq!(events.iter().filter(|e|matches!(e,LlmEvent::Task(_))).count(),2);
+        assert!(events.contains(&LlmEvent::Task(crate::TaskEvent::Effort{level:"xhigh",selector_ms:12})));
+        assert!(events.contains(&LlmEvent::ToolPreview(Some(crate::ToolPreview{name:"read".into(),bytes:1024}))));
+        assert_eq!(events.iter().filter(|e|matches!(e,LlmEvent::ToolPreview(_))).count(),2);
+        assert!(!events.iter().any(|e|matches!(e,LlmEvent::ToolCallDelta{..})));
+        let _ = collect(stream(&llm,&msgs,&[],&TurnOptions::default()).await.unwrap()).await;
+        let requests=seen.lock().unwrap();
+        assert_eq!(requests.len(),3);
+        let plain=requests[0].json();
+        assert!(plain.pointer("/reasoning/experimental").is_none());
+        assert!(plain.get("flashinference_tool_progress").is_none());
+        let hosted=requests[1].json();
+        assert_eq!(hosted["flashinference_tool_progress"],true);
+        assert!(hosted.get("reasoning_effort").is_none() && hosted["reasoning"].get("effort").is_none());
+        assert!(hosted.get("enable_thinking").is_none());
+        let p=&hosted["reasoning"]["experimental"]["persistent"];
+        assert_eq!(p["deadline"],"24h");
+        assert!((1..=60000).contains(&p["remaining_ms"].as_u64().unwrap()));
+        assert!(requests[2].json().get("flashinference_tool_progress").is_none());
+        assert!(requests[2].json().pointer("/reasoning/experimental").is_none());
+    }
 
     #[test]
     fn a_documented_opencode_base_still_finds_the_catalog() {

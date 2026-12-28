@@ -59,7 +59,6 @@ impl Default for WelcomeCard<'_> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn pad_cell(s: &str, width: usize) -> String {
     let vis = visible_width(s);
     if vis >= width {
@@ -88,7 +87,6 @@ pub(crate) const M3_PRI: &str = "\x1b[38;2;160;155;145m";
 pub(crate) const M3_LGT: &str = "\x1b[38;2;160;155;145m";
 #[allow(dead_code)]
 pub(crate) const M3_LGT_B: &str = "\x1b[1;38;2;160;155;145m";
-pub(crate) const M3_ICE: &str = "\x1b[38;2;160;155;145m";
 pub(crate) const M3_BRD: &str = "\x1b[38;2;95;90;85m";
 pub(crate) const M3_MUT: &str = "\x1b[38;2;135;130;125m";
 #[allow(dead_code)]
@@ -239,11 +237,6 @@ pub fn mascot_swift_lines_reveal(tick_n: usize, mood: MascotMood, reveal: f32) -
         out.push(line);
     }
     out.try_into().expect("12 pixel rows make exactly 6 terminal rows")
-}
-
-/// Centers Swift cleanly without stray asymmetrical sparkle glyphs.
-fn decorate_mascot_row(core: &str, _row: usize, _tick_n: usize, _mood: MascotMood, width: usize) -> String {
-    center_cell(core, width)
 }
 
 /// Drops whole parts instead of clipping mid-word. Parts are `(plain,
@@ -417,28 +410,6 @@ pub fn key_hint_zones(pairs: &[(&str, &str)], width: usize) -> Vec<Option<(usize
 /// Composer (3), hint line, tip and status line. The card gets the rest.
 const CHROME_ROWS: usize = 7;
 
-/// Shapes are tried richest first; a short window gets a smaller card rather
-/// than one whose top scrolled away.
-#[derive(Debug, Clone, Copy)]
-struct Shape {
-    /// Needs width as well as height.
-    two_column: bool,
-    /// All six, the head, or none.
-    mascot_rows: usize,
-    /// Or a single line of hints.
-    quick_commands: bool,
-}
-
-impl Shape {
-    const ALL: [Shape; 5] = [
-        Shape { two_column: true, mascot_rows: 6, quick_commands: true },
-        Shape { two_column: false, mascot_rows: 6, quick_commands: true },
-        Shape { two_column: false, mascot_rows: 3, quick_commands: true },
-        Shape { two_column: false, mascot_rows: 0, quick_commands: true },
-        Shape { two_column: false, mascot_rows: 0, quick_commands: false },
-    ];
-}
-
 /// A stable tag carries build metadata (v1.0.0+b610), and the release builds
 /// compile the test suite with the same version in the environment: the
 /// header must fit its column whatever the tag says. The metadata goes
@@ -459,6 +430,7 @@ pub(crate) fn fit_version(ver: &str, budget: usize) -> String {
 pub enum WelcomeButton {
     Mascot,
     Model,
+    Provider,
     Effort,
     Orchestrator,
     Goal,
@@ -469,6 +441,7 @@ pub enum WelcomeButton {
     Settings,
     PasteImage,
     Regen,
+    Resume,
     Help,
 }
 
@@ -487,250 +460,151 @@ fn span_of(line: &str, needle: &str) -> Option<(usize, usize)> {
     Some((from, from + visible_width(needle)))
 }
 
+/// Keep the first screen useful even before discovery has finished. Only
+/// complete rows of the mascot are shown. In split panes the controls take
+/// precedence over decoration.
 pub fn welcome_card(card: &WelcomeCard<'_>) -> WelcomeRender {
-    let budget = card.height.saturating_sub(CHROME_ROWS);
-    for shape in Shape::ALL {
-        if shape.two_column && card.width < 56 {
-            continue;
+    use crate::i18n::tr;
+    use WelcomeButton as Action;
+
+    const ACCENT: &str = "\x1b[1;38;2;225;175;95m";
+    const KEY: &str = "\x1b[38;2;138;180;248m";
+    const SPRITE: usize = 16;
+    const GAP: usize = 4;
+    let mut out = WelcomeRender { lines: vec![], zones: vec![] };
+    let room = card.height.saturating_sub(CHROME_ROWS);
+    let width = card.width;
+    if room == 0 || width < 2 {
+        return out;
+    }
+
+    let side = card.show_mascot && width >= 60 && room >= 6;
+    let stack = card.show_mascot && !side && room >= 12 && width >= SPRITE;
+    let usable = width.saturating_sub(2 + if side { SPRITE + GAP } else { 0 });
+    let text_width = usable.min(54);
+    let raw_ver = flashagent_svc::updater::current_version();
+    let ver = if raw_ver.starts_with(['v', 'b']) { raw_ver.to_string() } else { format!("v{raw_ver}") };
+    let ver = fit_version(&ver, text_width.saturating_sub(15));
+    let brand = format!("{ACCENT}>_ FlashAgent{RESET} {M3_MUT}{ver}{RESET}");
+    let cwd = if card.cwd.starts_with('~') && !card.cwd.starts_with("~/") && card.cwd.len() > 1 {
+        format!("~/{}", &card.cwd[1..])
+    } else {
+        card.cwd.to_string()
+    };
+    let cwd = truncate_middle(&terminal_safe(&cwd), text_width);
+    let project = format!("{M3_PRI_B}{cwd}{RESET}");
+    if room <= 2 {
+        let line = if room == 1 { format!("{brand}  {project}") } else { brand };
+        out.push(center_cell(&line, width), &[]);
+        if room == 2 {
+            out.push(center_cell(&project, width), &[]);
         }
-        let rendered = build_card(card, shape);
-        if rendered.lines.len() <= budget {
-            let mut rendered = rendered;
-            if rendered.lines.len() < budget {
-                rendered.lines.push((LineKind::System, " ".to_string()));
-            }
-            return rendered;
+        return out;
+    }
+
+    let thinking = card.thinking.unwrap_or("auto").split_whitespace().next().unwrap_or("auto");
+    let effort = format!("{KEY}F4{RESET} {M3_TXT_B}{}{RESET}", truncate_middle(&terminal_safe(thinking), 10));
+    let choose = format!("{KEY}F3{RESET}");
+    let orchestrator = card.orchestrator.filter(|name| !name.trim().is_empty());
+    let model = orchestrator.unwrap_or_else(|| if card.model.trim().is_empty() { tr("none yet") } else { card.model });
+    let lead = if orchestrator.is_some() { format!("{KEY}/orchestrator{RESET}") } else { choose.clone() };
+    let model_room = text_width.saturating_sub(visible_width(&lead) + 1);
+    let mut hits = vec![];
+    let mut meta = format!("{lead} ");
+    let mut remaining = model_room;
+    if let Some(provider) = card.provider.filter(|s| !s.is_empty() && orchestrator.is_none() && model_room >= 20) {
+        let provider = truncate_middle(&terminal_safe(provider), (model_room / 3).min(18));
+        remaining = remaining.saturating_sub(visible_width(&provider) + 3);
+        let token = format!("{M3_LGT}{provider}{RESET}");
+        meta.push_str(&format!("{token} {M3_BRD}·{RESET} "));
+        hits.push((token, Action::Provider));
+    }
+    let name = format!("{M3_TXT_B}{}{RESET}", truncate_middle(&terminal_safe(model), remaining));
+    meta.push_str(&name);
+    if orchestrator.is_some() {
+        hits.push((meta.clone(), Action::Orchestrator));
+    } else {
+        hits.push((choose, Action::ModelKey));
+        hits.push((name, Action::Model));
+    }
+    let mut details = vec![(strip_ansi(&effort), effort.clone())];
+    let mut detail_hits = vec![(effort, Action::Effort)];
+    if let Some(ctx) = card.context_window.filter(|s| !s.is_empty()) {
+        detail_hits.push((format!("{KEY}F1{RESET}"), Action::Context));
+        let label = format!("F1 {ctx}");
+        details.push((label, format!("{KEY}F1{RESET} {M3_LGT}{ctx}{RESET}")));
+    }
+    if card.memory_docs > 0 {
+        let rules = plural(card.memory_docs, "rule file", "rule files");
+        details.push((rules.clone(), format!("{M3_MUT}{rules}{RESET}")));
+    }
+    let detail = fit_parts(&details, &format!(" {M3_BRD}·{RESET} "), text_width);
+    let mut body = vec![(brand, vec![]), (project, vec![])];
+    if side || room >= 8 {
+        body.push((String::new(), vec![]));
+    }
+    body.push((meta, hits));
+    if !detail.is_empty() && body.len() < room {
+        body.push((detail, detail_hits));
+    }
+    let sprite = (side || stack).then(|| mascot_swift_lines_reveal(card.tick, card.mood, card.reveal));
+    if let Some(sprite) = sprite.as_ref().filter(|_| stack) {
+        for art in sprite {
+            out.push(center_cell(art, width), &[(art.clone(), Action::Mascot)]);
         }
-    }
-    // Nothing fits: one line saying what this is and where it runs.
-    let single = format!(
-        "{M3_PRI_B}>_ FlashAgent{RESET} {M3_MUT}{}{RESET}",
-        truncate_middle(card.cwd, card.width.saturating_sub(16).max(8))
-    );
-    if budget == 0 {
-        WelcomeRender { lines: Vec::new(), zones: Vec::new() }
-    } else {
-        WelcomeRender { lines: vec![(LineKind::System, single)], zones: Vec::new() }
-    }
-}
-
-/// The keys each Quick Commands row offers, in the order they are laid out.
-/// Each is styled the same way wherever it is drawn, so its position in the
-/// finished row is found by looking for the styled token.
-#[allow(dead_code)]
-fn quick_buttons(row: usize) -> &'static [(&'static str, WelcomeButton)] {
-    match row {
-        0 => &[("/goal <task>", WelcomeButton::Goal)],
-        1 => &[("Ctrl+K", WelcomeButton::Palette)],
-        2 => &[("F1", WelcomeButton::Context), ("F2", WelcomeButton::Verbose), ("F3", WelcomeButton::ModelKey)],
-        3 => &[("F4", WelcomeButton::Effort), ("Tab", WelcomeButton::Settings), ("Ctrl+V", WelcomeButton::PasteImage)],
-        _ => &[("Ctrl+R", WelcomeButton::Regen), ("/help", WelcomeButton::Help)],
-    }
-}
-
-/// A key's styled form as the card paints it.
-fn styled_key(key: &str) -> String {
-    if key.starts_with('/') {
-        format!("{M3_PRI_B}{key}{RESET}")
-    } else {
-        format!("{M3_ICE}{key}{RESET}")
-    }
-}
-
-fn build_card(card: &WelcomeCard<'_>, shape: Shape) -> WelcomeRender {
-    let mut zones: Vec<(usize, usize, usize, WelcomeButton)> = Vec::new();
-    let &WelcomeCard {
-        model,
-        provider,
-        cwd,
-        memory_docs,
-        thinking,
-        context_window,
-        width,
-        height,
-        tick: tick_n,
-        show_mascot,
-        mood,
-        orchestrator,
-        reveal,
-    } = card;
-    let mut lines: Vec<RenderLine> = Vec::new();
-
-    let card_w = width.max(width.min(20));
-    let th_str = thinking.unwrap_or("auto");
-    let th_short = th_str.split_once(' ').map(|(first, _)| first).unwrap_or(th_str);
-    let model = if model.trim().is_empty() { crate::i18n::tr("none yet (F3)") } else { model };
-    let ctx_short = context_window.unwrap_or("");
-    let mascot = if show_mascot {
-        mascot_swift_lines_reveal(tick_n, mood, reveal)
-    } else {
-        [
-            "".to_string(),
-            "".to_string(),
-            format!("{M3_PRI_B}FlashAgent{RESET}"),
-            "".to_string(),
-            "".to_string(),
-            "".to_string(),
-        ]
-    };
-
-    let cwd_clean = if cwd.starts_with('~') && !cwd.starts_with("~/") && cwd.len() > 1 {
-        format!("~/{}", &cwd[1..])
-    } else {
-        cwd.to_string()
-    };
-
-    let cur_ver = flashagent_svc::updater::current_version();
-    let ver_disp = if cur_ver.starts_with('v') || cur_ver.starts_with('b') {
-        cur_ver.to_string()
-    } else {
-        format!("v{cur_ver}")
-    };
-    let ver_shown = fit_version(&ver_disp, card_w.saturating_sub(18).max(4));
-
-    // OpenCode-inspired airy start screen: no heavy outer box, generous breathing
-    // room, animated mascot hero, crisp wordmark shimmer, 1-line clickable meta & hints.
-    let generous_top = shape.two_column && height >= 26;
-    if generous_top {
-        lines.push((LineKind::System, " ".to_string()));
-    }
-
-    // Compact cwd label gently above the mascot.
-    let cwd_line = format!("{M3_MUT}{}{RESET}", truncate_middle(&cwd_clean, card_w.saturating_sub(4).max(8)));
-    lines.push((LineKind::System, center_cell(&cwd_line, card_w)));
-
-    // Animated pixel mascot hero (clickable → Settings).
-    if show_mascot && shape.mascot_rows > 0 {
-        let m_rows = shape.mascot_rows.min(6);
-        for (idx, row_art) in mascot.iter().take(m_rows).enumerate() {
-            let row = lines.len();
-            let line = decorate_mascot_row(row_art, idx, tick_n, mood, card_w);
-            lines.push((LineKind::System, line));
-            // Click zone sits squarely over the centered mascot sprite (16..24 cols wide).
-            let sprite_w = 18.min(card_w);
-            let start_col = card_w.saturating_sub(sprite_w) / 2;
-            zones.push((row, start_col, (start_col + sprite_w).min(card_w), WelcomeButton::Mascot));
+        if out.lines.len() + body.len() < room {
+            out.push(" ".into(), &[]);
         }
     }
-
-    if shape.two_column {
-        lines.push((LineKind::System, " ".to_string()));
-    }
-
-    // Wordmark line with smooth golden shimmer on startup / checking.
-    let brand = concat!(">_ ", "FlashAgent");
-    let title_styled = if crate::anim::enabled() && (reveal < 0.999 || mood == MascotMood::Checking) {
-        let base = crate::anim::Rgb(232, 227, 218);
-        let glow = crate::anim::Rgb(225, 175, 95);
-        let t_ms = if reveal < 0.999 { (reveal * 1400.0) as u64 } else { (tick_n as u64) * 80 };
-        format!(
-            "{} {M3_MUT}{ver_shown}{RESET}",
-            crate::anim::shimmer(brand, t_ms, 1800, base, glow)
-        )
-    } else {
-        format!("{M3_PRI_B}{brand}{RESET} {M3_MUT}{ver_shown}{RESET}")
-    };
-    lines.push((LineKind::System, center_cell(&title_styled, card_w)));
-
-    // Subtle subtitle (kept for identity & continuity above the conversation).
-    let tagline = format!("{M3_MUT}{}{RESET}", crate::i18n::tr("the coding agent for local models"));
-    lines.push((LineKind::System, center_cell(&tagline, card_w)));
-
-    // Clean 1-line clickable status strip (model · provider · ctx · effort · rules).
-    let show_meta = reveal >= 0.45 || !crate::anim::enabled();
-    if show_meta {
-        let dot = format!(" {M3_BRD}·{RESET} ");
-        let model_shown = truncate_middle(model, (card_w / 2).clamp(16, 38));
-        let model_token = format!("{M3_TXT_B}{model_shown}{RESET}");
-        let mut meta_parts: Vec<(String, String)> = Vec::new();
-        if let Some(orch) = orchestrator.filter(|s| !s.trim().is_empty()) {
-            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).clamp(18, 40));
-            meta_parts.push((orch_clean.clone(), format!("\x1b[1;38;2;225;175;95m{orch_clean}{RESET}")));
+    let column = body.iter().map(|(s, _)| visible_width(s)).max().unwrap_or(0).min(text_width);
+    for i in 0..if side { 6 } else { body.len() } {
+        let (line, mut hits) = body.get(i).cloned().unwrap_or_default();
+        let row = if let Some(sprite) = sprite.as_ref().filter(|_| side) {
+            hits.push((sprite[i].clone(), Action::Mascot));
+            format!("{}{}{text}", sprite[i], " ".repeat(GAP), text = pad_cell(&line, column))
         } else {
-            meta_parts.push((model_shown.clone(), model_token.clone()));
-            if let Some(prov) = provider.filter(|p| !p.trim().is_empty()) {
-                let p_clean = truncate_middle(prov.trim(), 20);
-                meta_parts.push((p_clean.clone(), format!("{M3_MUT}{p_clean}{RESET}")));
-            }
-        }
-        if !ctx_short.is_empty() {
-            meta_parts.push((ctx_short.to_string(), format!("{M3_ICE}{ctx_short}{RESET}")));
-        }
-        let effort_plain = format!("{th_short} (F4)");
-        let effort_token = format!("{M3_LGT}{th_short}{RESET} {M3_MUT}(F4){RESET}");
-        meta_parts.push((effort_plain, effort_token.clone()));
-        if memory_docs > 0 && shape.two_column {
-            let mem_plain = if memory_docs == 1 {
-                format!("1 {}", crate::i18n::tr("rule file"))
-            } else {
-                format!("{memory_docs} {}", crate::i18n::tr("rule files"))
-            };
-            meta_parts.push((mem_plain.clone(), format!("{M3_MUT}{mem_plain}{RESET}")));
-        }
-        let meta_joined = fit_parts(&meta_parts, &dot, card_w.saturating_sub(2).max(8));
-        let meta_line = center_cell(&meta_joined, card_w);
-        let meta_row = lines.len();
-        lines.push((LineKind::System, meta_line.clone()));
-
-        if let Some(orch) = orchestrator.filter(|s| !s.trim().is_empty()) {
-            let orch_clean = truncate_middle(orch.trim(), (card_w / 2).clamp(18, 40));
-            let orch_token = format!("\x1b[1;38;2;225;175;95m{orch_clean}{RESET}");
-            if let Some((from, to)) = span_of(&meta_line, &orch_token) {
-                zones.push((meta_row, from, to, WelcomeButton::Orchestrator));
-            }
-        } else if let Some((from, to)) = span_of(&meta_line, &model_token) {
-            zones.push((meta_row, from, to, WelcomeButton::Model));
-        }
-        if let Some((from, to)) = span_of(&meta_line, &effort_token) {
-            zones.push((meta_row, from, to, WelcomeButton::Effort));
-        }
-    } else {
-        lines.push((LineKind::System, " ".to_string()));
+            line
+        };
+        out.push(center_cell(&row, width), &hits);
     }
-
-    // Minimal airy 1-line Quick Actions strip (instead of a heavy 5-row F-key table).
-    if shape.quick_commands {
-        let sep = format!("  {M3_BRD}·{RESET}  ");
-        let show_hints = reveal >= 0.72 || !crate::anim::enabled();
-        if show_hints {
-            let goal_tok = styled_key("/goal");
-            let orch_tok = styled_key("/orchestrator");
-            let cmd_tok = styled_key("Ctrl+K");
-            let tab_tok = styled_key("Tab");
-            let help_tok = styled_key("/help");
-            let hint_parts = [
-                ("/goal".to_string(), format!("{goal_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("autonomy"))),
-                ("/orchestrator".to_string(), format!("{orch_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("roles"))),
-                ("Ctrl+K".to_string(), format!("{cmd_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("commands"))),
-                ("Tab".to_string(), format!("{tab_tok} {M3_MUT}{}{RESET}", crate::i18n::tr("settings"))),
-                ("/help".to_string(), help_tok.clone()),
-            ];
-            let hint_plain_pairs: Vec<(String, String)> = hint_parts
-                .iter()
-                .map(|(_, styled)| (strip_ansi(styled), styled.clone()))
-                .collect();
-            let hints_line = center_cell(&fit_parts(&hint_plain_pairs, &sep, card_w.saturating_sub(2).max(8)), card_w);
-            let hints_row = lines.len();
-            lines.push((LineKind::System, " ".to_string()));
-            lines.push((LineKind::System, hints_line.clone()));
-            for (token, btn) in [
-                (&goal_tok, WelcomeButton::Goal),
-                (&orch_tok, WelcomeButton::Orchestrator),
-                (&cmd_tok, WelcomeButton::Palette),
-                (&tab_tok, WelcomeButton::Settings),
-                (&help_tok, WelcomeButton::Help),
-            ] {
-                if let Some((from, to)) = span_of(&hints_line, token) {
-                    zones.push((hints_row + 1, from, to, btn));
-                }
+    if room > out.lines.len() {
+        let mut actions = String::new();
+        let mut hits = vec![];
+        for (key, what, button) in [
+            ("/resume", "sessions", Action::Resume),
+            ("Tab", "settings", Action::Settings),
+            ("/goal", if crate::autocomplete::flash_inference() { "Persistent" } else { "autonomy" }, Action::Goal),
+            ("/orchestrator", "roles", Action::Orchestrator),
+        ] {
+            let token = format!("{KEY}{key}{RESET} {M3_LGT}{}{RESET}", tr(what));
+            let gap = if actions.is_empty() { "" } else { "    " };
+            if visible_width(&actions) + gap.len() + visible_width(&token) <= width.saturating_sub(2) {
+                actions.push_str(gap);
+                actions.push_str(&token);
+                hits.push((token, button));
             }
-        } else {
-            lines.push((LineKind::System, " ".to_string()));
-            lines.push((LineKind::System, " ".to_string()));
+        }
+        if !actions.is_empty() {
+            if out.lines.len() + 1 < room {
+                out.push(" ".into(), &[]);
+            }
+            out.push(center_cell(&actions, width), &hits);
         }
     }
+    out
+}
 
-    WelcomeRender { lines, zones }
+impl WelcomeRender {
+    /// Derive hit boxes from the final text, including centring, clipping
+    /// and double-width characters. A hidden action has no hit box.
+    fn push(&mut self, line: String, buttons: &[(String, WelcomeButton)]) {
+        for (token, action) in buttons {
+            if let Some((from, to)) = span_of(&line, token).filter(|(a, b)| a < b) {
+                self.zones.push((self.lines.len(), from, to, *action));
+            }
+        }
+        self.lines.push((LineKind::System, line));
+    }
 }
 
 pub fn render_session_saved_card(session_id: &str, width: usize) -> Vec<String> {

@@ -107,6 +107,9 @@ impl Term {
         cmd.env("USERPROFILE", home.path());
         cmd.env("FLASHAGENT_CONFIG_PATH", home.config_path());
         cmd.env("TERM", "xterm-256color");
+        // A parent shell may suppress crossterm colours. These PTYs model
+        // a colour-capable terminal, including assertions about RGB cells.
+        cmd.env_remove("NO_COLOR");
         cmd.env_remove("FLASHAGENT_API_KEY");
         cmd.env_remove("FLASHAGENT_TRUST_DIR");
         for (key, value) in env {

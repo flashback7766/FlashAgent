@@ -130,6 +130,7 @@ impl AgentTree {
         child.chat.trim_to_last(400);
         let chat_changed = child.chat.line_count() != before_lines;
         match &event.event {
+            LoopEvent::Task(_) | LoopEvent::ToolPreview(_) => {},
             LoopEvent::TurnDelta(text) => {
                 let said = last_line(text);
                 if !said.is_empty() {

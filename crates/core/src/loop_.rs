@@ -24,6 +24,7 @@ pub trait LlmSource: Send + Sync {
     ) -> Result<BoxStream<'static, Result<LlmEvent, LlmError>>, LlmError>;
 
     fn token_model(&self) -> String { String::new() }
+    fn flash_inference(&self) -> Option<flashagent_llm::FlashInference> { None }
 
     async fn turn_with_options(
         &self,
@@ -109,6 +110,8 @@ pub struct LoopConfig {
 /// The UI contract.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
+    Task(flashagent_llm::TaskEvent),
+    ToolPreview(Option<flashagent_llm::ToolPreview>),
     TurnDelta(String),
     ReasoningDelta(String),
     /// The model is writing a tool call: its arguments arrive a piece at a
@@ -410,6 +413,19 @@ async fn wait_cancel(cancel: &Arc<AtomicBool>) {
     }
 }
 
+async fn stopped(cancel: &Arc<AtomicBool>, task: Option<flashagent_llm::TaskWindow>) -> DoneReason {
+    if let Some(task) = task {
+        tokio::select! {
+            biased;
+            _ = wait_cancel(cancel) => DoneReason::Cancelled,
+            _ = task.expired() => DoneReason::TimeLimit,
+        }
+    } else {
+        wait_cancel(cancel).await;
+        DoneReason::Cancelled
+    }
+}
+
 fn try_recv_steer(rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Steer>>) -> Option<Steer> {
     match rx {
         Some(r) => r.try_recv().ok(),
@@ -484,6 +500,18 @@ impl AgentLoop {
     ) -> Result<(SharedHistory, DoneReason), LoopError> {
         let mut history = GrowingHistory::new(shared);
         let mut specs = tools.specs();
+        use flashagent_llm::{TaskEvent, TaskWindow};
+        let hosted = llm.flash_inference().is_some();
+        let base = &self.config.base_turn_options;
+        let max = base.custom_effort.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("max"));
+        let mut task = base.task.or_else(|| (hosted && max).then(|| TaskWindow::new(None)));
+        if let Some(window) = task {
+            let window = self.config.time_budget.map_or(window, |limit| window.limited_to(limit));
+            task = Some(window);
+            events(LoopEvent::Task(TaskEvent::Started { server: hosted, remaining_ms: window.remaining_ms() }));
+        }
+        let mut local = task.filter(|_| !hosted).map(|w| crate::persistent::LocalTask::new(w, &mut specs));
+        let mut restore_checkpoint = false;
         // Deterministic tool order keeps the provider's prompt prefix cache warm.
         crate::registry::ordered_specs(&mut specs);
         let token_model = llm.token_model();
@@ -532,6 +560,11 @@ impl AgentLoop {
                 held_answer_back(&mut transient, &mut history);
                 events(LoopEvent::Done(DoneReason::Cancelled));
                 return Ok((history.into_shared(), DoneReason::Cancelled));
+            }
+            if task.is_some_and(|w| w.remaining_ms() == 0) {
+                held_answer_back(&mut transient, &mut history);
+                events(LoopEvent::Done(DoneReason::TimeLimit));
+                return Ok((history.into_shared(), DoneReason::TimeLimit));
             }
             if let Some(reason) = self.budget_spent(tokens_used, output_tokens, started) {
                 held_answer_back(&mut transient, &mut history);
@@ -614,17 +647,18 @@ impl AgentLoop {
                 }
                 let done = tokio::select! {
                     done = compactor.compact(&mut history, prompt_tokens) => done,
-                    _ = wait_cancel(&self.cancel) => {
+                    reason = stopped(&self.cancel, task) => {
                         if announced {
                             events(LoopEvent::Compacted { saved: 0 });
                         }
                         held_answer_back(&mut transient, &mut history);
-                        events(LoopEvent::Done(DoneReason::Cancelled));
-                        return Ok((history.into_shared(), DoneReason::Cancelled));
+                        events(LoopEvent::Done(reason));
+                        return Ok((history.into_shared(), reason));
                     }
                 };
                 match done {
                     Compaction::Saved(saved) => {
+                        restore_checkpoint = true;
                         // The answer a nudge held out goes back before the two
                         // copies are reconciled: it is conversation, and the
                         // summary that just ran could not have included it.
@@ -658,13 +692,24 @@ impl AgentLoop {
                 }
             }
 
-            let assembled: Vec<ChatMessage>;
-            let request: &[ChatMessage] = if transient.is_empty() {
+            let mut assembled;
+            let request: &[ChatMessage] = if transient.is_empty() && local.is_none() {
                 &history
             } else {
                 assembled = history.iter().chain(&transient).cloned().collect();
+                if let Some(run) = &local {
+                    run.prepare(&mut assembled, restore_checkpoint);
+                    restore_checkpoint = false;
+                }
                 &assembled
             };
+            turn_opts.task = task.map(|w| w.for_request(hosted, step == 1 && history.last().is_some_and(|m| m.role == Role::User)));
+            // A hosted step can run many generations before it asks for a
+            // client tool. Give it only the unspent output allowance.
+            if let (Some(_), Some(cap)) = (task, self.config.max_output_tokens) {
+                let left = cap.saturating_sub(output_tokens).clamp(1, i64::from(u32::MAX)) as u32;
+                turn_opts.max_tokens = Some(turn_opts.max_tokens.map_or(left, |n| n.min(left)));
+            }
             let estimated_prompt = estimate_request_tokens(&token_model, request, &specs);
             // A continuation writes the rest of an answer, not a new analysis.
             // Off resolves to the lowest supported preset when disabling is not
@@ -675,14 +720,19 @@ impl AgentLoop {
             }
             let opened = tokio::select! {
                 res = llm.turn_with_options(request, &specs, &turn_opts) => res,
-                _ = wait_cancel(&self.cancel) => {
+                reason = stopped(&self.cancel, task) => {
                     held_answer_back(&mut transient, &mut history);
-                    events(LoopEvent::Done(DoneReason::Cancelled));
-                    return Ok((history.into_shared(), DoneReason::Cancelled));
+                    events(LoopEvent::Done(reason));
+                    return Ok((history.into_shared(), reason));
                 }
             };
             let mut stream = match opened {
                 Ok(stream) => stream,
+                Err(source) if task.is_some() && source.to_string().contains("reasoning_deadline_exceeded") => {
+                    held_answer_back(&mut transient, &mut history);
+                    events(LoopEvent::Done(DoneReason::TimeLimit));
+                    return Ok((history.into_shared(), DoneReason::TimeLimit));
+                }
                 Err(source) => {
                     held_answer_back(&mut transient, &mut history);
                     return Err(LoopError::Llm { source, history: history.into_shared().snapshot() });
@@ -699,6 +749,7 @@ impl AgentLoop {
             let mut indexed_calls: Vec<(usize, ToolCall)> = Vec::new();
             // Tool calls written as text because the server did not parse them natively.
             let mut scanner = TextToolScanner::default();
+            let mut preview = None;
             let mut text_calls: Vec<ToolCall> = Vec::new();
             // Stopped at max_tokens: any tool call may be cut off mid-arguments, and JSON
             // repair would happily "complete" it.
@@ -712,7 +763,7 @@ impl AgentLoop {
             let mut text_watch = RepetitionWatch::default();
             let mut reasoning_watch = RepetitionWatch::default();
             // One watcher for the whole stream, not a new timer per delta.
-            let cancelled = wait_cancel(&self.cancel);
+            let cancelled = stopped(&self.cancel, task);
             tokio::pin!(cancelled);
 
             loop {
@@ -735,14 +786,14 @@ impl AgentLoop {
                         }
                         None => break,
                     },
-                    _ = &mut cancelled => {
+                    reason = &mut cancelled => {
                         // Keep what the user already saw; half-streamed tool calls are dropped unrun.
                         drain_held(&mut held, &prefix, &known_tools, &mut scanner, &mut assistant_text, &mut text_calls, &mut events);
                         held_answer_back(&mut transient, &mut history);
                         keep_partial(&mut history, assistant_text, assistant_reasoning, continuing);
                         history.sync();
-                        events(LoopEvent::Done(DoneReason::Cancelled));
-                        return Ok((history.into_shared(), DoneReason::Cancelled));
+                        events(LoopEvent::Done(reason));
+                        return Ok((history.into_shared(), reason));
                     }
                 };
                 let item = match item {
@@ -756,6 +807,29 @@ impl AgentLoop {
                     }
                 };
                 match item {
+                    LlmEvent::Task(update) => {
+                        if let Some(window) = task {
+                            if let TaskEvent::Started { remaining_ms, .. } = update {
+                                task = Some(window.limited_to(Duration::from_millis(remaining_ms)));
+                                cancelled.set(stopped(&self.cancel, task));
+                            }
+                            events(LoopEvent::Task(update));
+                            if update == TaskEvent::Expired {
+                                drain_held(&mut held, &prefix, &known_tools, &mut scanner, &mut assistant_text, &mut text_calls, &mut events);
+                                held_answer_back(&mut transient, &mut history);
+                                keep_partial(&mut history, assistant_text, assistant_reasoning, continuing);
+                                events(LoopEvent::Done(DoneReason::TimeLimit));
+                                return Ok((history.into_shared(), DoneReason::TimeLimit));
+                            }
+                        }
+                    }
+                    LlmEvent::ToolPreview(hint) => {
+                        let hint = hint.filter(|p| known_tools.contains(&p.name));
+                        if hint != preview {
+                            preview = hint;
+                            events(LoopEvent::ToolPreview(preview.clone()));
+                        }
+                    }
                     LlmEvent::TextDelta(t) => {
                         raw_text.push_str(&t);
                         let t = match held.as_mut() {
@@ -772,6 +846,11 @@ impl AgentLoop {
                         for ev in scanner.feed(&t) {
                             absorb_scanned(ev, &known_tools, &mut assistant_text, &mut text_calls, &mut events);
                         }
+                        let hint = scanner.preview().filter(|p| known_tools.contains(&p.name));
+                        if hint != preview {
+                            preview = hint;
+                            events(LoopEvent::ToolPreview(preview.clone()));
+                        }
                         if text_watch.is_looping(&assistant_text) {
                             clean_repetition_loop(&mut assistant_text);
                             break;
@@ -786,6 +865,7 @@ impl AgentLoop {
                         }
                     }
                     LlmEvent::ToolCallDelta { index, id, name, args_delta } => {
+                        preview = None;
                         let at = indexed_calls.binary_search_by_key(&index, |(i, _)| *i).unwrap_or_else(|at| {
                             indexed_calls.insert(at, (index, ToolCall { id: String::new(), name: String::new(), args_json: String::new() }));
                             at
@@ -827,12 +907,21 @@ impl AgentLoop {
                 .unwrap_or_else(|| i64::try_from(estimated_output).unwrap_or(i64::MAX));
             tokens_used = tokens_used.saturating_add(accounted_prompt).saturating_add(accounted_output);
             output_tokens = output_tokens.saturating_add(accounted_output);
+            if task.is_some() { events(LoopEvent::Task(TaskEvent::Spent { output: accounted_output })); }
             last_prompt_tokens = usize::try_from(accounted_prompt).ok();
             last_prompt_baseline = Some(estimated_prompt);
             if let Some(usage) = request_usage { events(LoopEvent::Usage(usage)); }
             drain_held(&mut held, &prefix, &known_tools, &mut scanner, &mut assistant_text, &mut text_calls, &mut events);
             for ev in scanner.finish() {
                 absorb_scanned(ev, &known_tools, &mut assistant_text, &mut text_calls, &mut events);
+            }
+
+            if preview.is_some() { events(LoopEvent::ToolPreview(None)); }
+            if task.is_some_and(|w| w.remaining_ms() == 0) {
+                held_answer_back(&mut transient, &mut history);
+                keep_partial(&mut history, assistant_text, assistant_reasoning, continuing);
+                events(LoopEvent::Done(DoneReason::TimeLimit));
+                return Ok((history.into_shared(), DoneReason::TimeLimit));
             }
 
             // A call that was still arriving when the stream ended is not a call:
@@ -1097,13 +1186,73 @@ impl AgentLoop {
                     }
                 })
                 .collect();
+            if let Some(run) = &mut local {
+                if typed_calls.iter().any(|c| Some(&c.name) == run.name.as_ref()) {
+                    use crate::persistent::Action;
+                    let mut interrupted = None;
+                    let mut update = None;
+                    for call in &typed_calls {
+                        events(LoopEvent::ToolStarted { id: call.id.clone(), name: call.name.clone(), args_json: call.args_json.clone() });
+                        let outcome = if typed_calls.len() == 1 {
+                            run.action(&call.args_json)
+                        } else {
+                            run.action("")
+                        };
+                        let (result, failed) = match outcome {
+                            Err(err) => (if typed_calls.len() == 1 { err.into() } else { "No actions ran. Use the task control alone.".into() }, true),
+                            Ok(Action::Clock) => (run.reply("clock"), false),
+                            Ok(Action::Checkpoint) => {
+                                events(LoopEvent::Task(TaskEvent::Checkpoint));
+                                (run.reply("Checkpoint saved. Take the next step now."), false)
+                            }
+                            Ok(Action::Sleep(delay)) => {
+                                events(LoopEvent::Task(TaskEvent::Waiting { duration_ms: delay.as_millis() as u64 }));
+                                let wake = async {
+                                    if let Some(rx) = &mut steer_rx {
+                                        if let Some(steer) = rx.recv().await { return steer; }
+                                    }
+                                    std::future::pending().await
+                                };
+                                let status = tokio::select! {
+                                    biased;
+                                    reason = stopped(&self.cancel, task) => { interrupted = Some(reason); "stopped" }
+                                    steer = wake => { update = Some(steer); "user update" }
+                                    _ = tokio::time::sleep(delay) => "elapsed",
+                                };
+                                if interrupted.is_none() { events(LoopEvent::Task(TaskEvent::Resumed)); }
+                                if delay >= Duration::from_secs(1) { run.made_progress(); }
+                                (run.reply(status), interrupted.is_some())
+                            }
+                        };
+                        events(LoopEvent::ToolFinished { id: call.id.clone(), name: call.name.clone(), is_error: failed,
+                            result_len: result.chars().count(), result: Some(result.clone()) });
+                        history.push(ChatMessage::tool_result(call.id.clone(), result));
+                    }
+                    if let Some(steer) = update {
+                        events(LoopEvent::SteeringInjected(steer.text.clone()));
+                        history.push(steer_as_message(steer));
+                        run.made_progress();
+                    }
+                    if let Some(reason) = interrupted {
+                        events(LoopEvent::Done(reason));
+                        return Ok((history.into_shared(), reason));
+                    }
+                    if run.stalled() {
+                        events(LoopEvent::Done(DoneReason::Failed));
+                        return Err(LoopError::Llm { source: LlmError::Stream("Repeated task controls without progress".into()), history: history.into_shared().snapshot() });
+                    }
+                    continue;
+                }
+                run.made_progress();
+            }
             // Calls run in waves: consecutive pure reads share a wave, consecutive
             // writes to strictly disjoint paths share a wave, and side-effectful /
             // colliding calls stay ordered across waves. Within a multi-call wave,
             // up to MAX_CONCURRENT_TOOLS run together and stream results live.
             let waves = plan_tool_waves(&typed_calls);
             for (wave_idx, wave) in waves.iter().enumerate() {
-                if self.cancel.load(Ordering::Relaxed) {
+                let timed_out = task.is_some_and(|w| w.remaining_ms() == 0);
+                if self.cancel.load(Ordering::Relaxed) || timed_out {
                     for rem_wave in &waves[wave_idx..] {
                         for &idx in rem_wave {
                             history.push(ChatMessage::tool_result(typed_calls[idx].id.clone(), CANCELLED_RESULT));
@@ -1111,8 +1260,9 @@ impl AgentLoop {
                     }
                     history.sync();
                     history.append(&mut image_msgs);
-                    events(LoopEvent::Done(DoneReason::Cancelled));
-                    return Ok((history.into_shared(), DoneReason::Cancelled));
+                    let reason = if timed_out { DoneReason::TimeLimit } else { DoneReason::Cancelled };
+                    events(LoopEvent::Done(reason));
+                    return Ok((history.into_shared(), reason));
                 }
 
                 let n = wave.len();
@@ -1149,7 +1299,8 @@ impl AgentLoop {
                                 result: Some(out.content.clone()),
                             });
                             results[pos] = Some(out);
-                            while next_to_start < n && in_flight.len() < MAX_CONCURRENT_TOOLS && !self.cancel.load(Ordering::Relaxed) {
+                            while next_to_start < n && in_flight.len() < MAX_CONCURRENT_TOOLS
+                                && !self.cancel.load(Ordering::Relaxed) && task.is_none_or(|w| w.remaining_ms() > 0) {
                                 let pos = next_to_start;
                                 next_to_start += 1;
                                 let call = &typed_calls[wave[pos]];
@@ -1158,7 +1309,7 @@ impl AgentLoop {
                                 in_flight.push(Box::pin(async move { (pos, tools.execute(call).await) }));
                             }
                         }
-                        _ = wait_cancel(&self.cancel) => {
+                        reason = stopped(&self.cancel, task) => {
                             // A file change under way goes on to its end even when dropped, and the
                             // model was told it had not run; it then redid a change already made.
                             // So it is let finish (for two seconds at most, in case it still waits
@@ -1221,8 +1372,8 @@ impl AgentLoop {
                             }
                             history.sync();
                             history.append(&mut image_msgs);
-                            events(LoopEvent::Done(DoneReason::Cancelled));
-                            return Ok((history.into_shared(), DoneReason::Cancelled));
+                            events(LoopEvent::Done(reason));
+                            return Ok((history.into_shared(), reason));
                         }
                     }
                 }
@@ -2276,6 +2427,149 @@ mod tests {
                 Ok(LlmEvent::Done(FinishReason::Stop)),
             ],
         }
+    }
+
+
+    fn persistent_loop() -> LoopConfig {
+        LoopConfig {
+            base_turn_options: flashagent_llm::TurnOptions {
+                task: Some(flashagent_llm::TaskWindow::new(Some(Duration::from_secs(120)))),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn control_turn(args: &str) -> MockTurn {
+        let mut turn = tool_turn("task_control", "c");
+        if let Ok(LlmEvent::ToolCallDelta { args_delta, .. }) = &mut turn.events[0] {
+            *args_delta = args.to_owned();
+        }
+        turn
+    }
+
+    #[test]
+    fn persistent_does_not_add_an_extra_round_to_a_finished_answer() {
+        let llm = MockLlm { turns: std::sync::Mutex::new(vec![text_turn("42")]) };
+        let l = AgentLoop::new(persistent_loop(), Arc::new(AtomicBool::new(false)));
+        let mut seen = Vec::new();
+        let (history, done) = run_loop(&l, &llm, &MockTools::new(), |e| seen.push(e));
+        assert_eq!(done, DoneReason::Completed);
+        assert_eq!(history.len(), 2);
+        assert!(matches!(seen.first(), Some(LoopEvent::Task(flashagent_llm::TaskEvent::Started {server:false,..}))));
+        assert!(!history.iter().any(|m| m.content.contains("Persistent task.")));
+        assert_eq!(history.last().unwrap().content,"42");
+    }
+
+    #[test]
+    fn persistent_checkpoint_is_local_and_the_next_step_sees_its_result() {
+        let llm = MockLlm { turns: std::sync::Mutex::new(vec![
+            control_turn(r#"{"action":"checkpoint","progress":"a","next":"b"}"#),
+            text_turn("verified"),
+        ]) };
+        let tools = MockTools::new();
+        let l = AgentLoop::new(persistent_loop(), Arc::new(AtomicBool::new(false)));
+        let mut seen = Vec::new();
+        let (history, done) = run_loop(&l, &llm, &tools, |e| seen.push(e));
+        assert_eq!(done, DoneReason::Completed);
+        assert!(tools.calls.lock().unwrap().is_empty());
+        assert!(seen.iter().any(|e| matches!(e,LoopEvent::Task(flashagent_llm::TaskEvent::Checkpoint))));
+        assert_eq!(history[2].role, Role::Tool);
+        assert!(history[2].content.contains("remaining_ms"));
+        assert_eq!(history[3].content, "verified");
+    }
+
+    #[test]
+    fn persistent_wait_wakes_on_steering_and_never_calls_external_tools() {
+        let llm = MockLlm { turns: std::sync::Mutex::new(vec![
+            control_turn(r#"{"action":"wait","duration_ms":60000,"next":"check"}"#),
+            text_turn("done"),
+        ]) };
+        let tools = MockTools::new();
+        let (tx,rx) = tokio::sync::mpsc::unbounded_channel();
+        let l = AgentLoop::with_steering(persistent_loop(),Arc::new(AtomicBool::new(false)),rx);
+        let (history, done) = run_loop(&l, &llm, &tools, |e| {
+            if matches!(e,LoopEvent::Task(flashagent_llm::TaskEvent::Waiting{..})) {
+                tx.send(Steer::text("finish now")).unwrap();
+            }
+        });
+        assert_eq!(done, DoneReason::Completed);
+        assert!(tools.calls.lock().unwrap().is_empty());
+        assert!(history[2].content.contains("user update"));
+        assert_eq!(history[2].tool_call_id.as_deref(),Some("c"));
+        assert!(history[3].content.contains("finish now"));
+        assert_eq!(history[3].role, Role::User);
+    }
+
+    #[test]
+    fn persistent_cancel_interrupts_wait_without_a_new_request() {
+        let llm = MockLlm { turns: std::sync::Mutex::new(vec![
+            control_turn(r#"{"action":"wait","duration_ms":60000,"next":"check"}"#)
+        ]) };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let l = AgentLoop::new(persistent_loop(),cancel.clone());
+        let (history,done) = run_loop(&l, &llm, &MockTools::new(), |e| {
+            if matches!(e,LoopEvent::Task(flashagent_llm::TaskEvent::Waiting{..})) {
+                cancel.store(true,Ordering::Relaxed);
+            }
+        });
+        assert_eq!(done,DoneReason::Cancelled);
+        assert_eq!(history.last().unwrap().tool_call_id.as_deref(),Some("c"));
+    }
+
+    #[test]
+    fn persistent_mixed_control_never_dispatches_the_other_call() {
+        let mut turn = control_turn(r#"{"action":"clock"}"#);
+        turn.events.insert(1, Ok(LlmEvent::ToolCallDelta {
+            index:1,id:Some("s".into()),name:Some("shell".into()),args_delta:"{}".into()
+        }));
+        let llm = MockLlm { turns: std::sync::Mutex::new(vec![turn,text_turn("stopped")]) };
+        let tools = MockTools::new();
+        let l = AgentLoop::new(persistent_loop(),Arc::new(AtomicBool::new(false)));
+        let (history,done) = run_loop(&l, &llm, &tools, |_|{});
+        assert_eq!(done,DoneReason::Completed);
+        assert!(tools.calls.lock().unwrap().is_empty());
+        assert_eq!(history.iter().filter(|m| m.role==Role::Tool && m.content.contains("No actions ran")).count(),2);
+    }
+
+    #[test]
+    fn tool_previews_are_transient_and_cannot_run_anything() {
+        let hint = flashagent_llm::ToolPreview {name:"shell".to_owned(),bytes:55};
+        let turn = MockTurn {events:vec![
+            Ok(LlmEvent::ToolPreview(Some(hint))),
+            Ok(LlmEvent::ToolPreview(None)),
+            Ok(LlmEvent::TextDelta("Cancelled".into())),
+            Ok(LlmEvent::Done(FinishReason::Stop))
+        ]};
+        let llm = MockLlm { turns:std::sync::Mutex::new(vec![turn]) };
+        let tools=MockTools::new();
+        let l=AgentLoop::new(LoopConfig::default(),Arc::new(AtomicBool::new(false)));
+        let mut events=Vec::new();
+        let (history,_) = run_loop(&l,&llm,&tools,|e|events.push(e));
+        assert_eq!(events.iter().filter(|e| matches!(e,LoopEvent::ToolPreview(_))).count(),2);
+        assert!(!events.iter().any(|e| matches!(e,LoopEvent::ToolPreparing{..}|LoopEvent::ToolStarted{..})));
+        assert!(tools.calls.lock().unwrap().is_empty());
+        assert_eq!(history.len(),2);
+        assert!(history[1].tool_calls.is_empty());
+    }
+
+    #[test]
+    fn fragmented_hermes_previews_a_known_tool_then_runs_it_once() {
+        let turn = MockTurn {events:vec![
+            Ok(LlmEvent::TextDelta(r#"<tool_call>{"name":"shell","arguments":{"cmd":"l"#.into())),
+            Ok(LlmEvent::TextDelta(r#"s"}}</tool_call>"#.into())),
+            Ok(LlmEvent::Done(FinishReason::Stop)),
+        ]};
+        let llm = MockLlm { turns:std::sync::Mutex::new(vec![turn, text_turn("done")]) };
+        let tools=MockTools::new();
+        let l=AgentLoop::new(LoopConfig::default(),Arc::new(AtomicBool::new(false)));
+        let mut events=Vec::new();
+        run_loop(&l,&llm,&tools,|e|events.push(e));
+        let p=events.iter().position(|e|matches!(e,LoopEvent::ToolPreview(Some(h)) if h.name=="shell")).unwrap();
+        let c=events.iter().position(|e|matches!(e,LoopEvent::ToolPreview(None))).unwrap();
+        let r=events.iter().position(|e|matches!(e,LoopEvent::ToolStarted{..})).unwrap();
+        assert!(p<c && c<r);
+        assert_eq!(tools.calls.lock().unwrap().len(),1);
     }
 
     #[test]

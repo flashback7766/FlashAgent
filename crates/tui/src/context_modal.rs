@@ -1,7 +1,7 @@
 //! `/context` breakdown modal.
 
 use flashagent_core::ContextUsage;
-use crate::{LineKind, RenderLine};
+use crate::RenderLine;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutorContextInfo {
@@ -14,11 +14,14 @@ pub struct ExecutorContextInfo {
 pub struct ContextModal {
     pub usage: ContextUsage,
     pub executor: Option<ExecutorContextInfo>,
+    known_limit: bool,
+    offset: usize,
+    range: std::cell::Cell<(usize, usize)>,
 }
 
 impl ContextModal {
     pub fn new(usage: ContextUsage) -> Self {
-        Self { usage, executor: None }
+        Self { usage, executor: None, known_limit: true, offset: 0, range: std::cell::Cell::new((0, 1)) }
     }
 
     pub fn with_executor(mut self, executor: Option<ExecutorContextInfo>) -> Self {
@@ -26,132 +29,135 @@ impl ContextModal {
         self
     }
 
+    /// A missing limit is not a zero-token window. F1 and the meter in
+    /// the status line must agree even before discovery finishes.
+    pub fn with_known_limit(mut self, known: bool) -> Self {
+        self.known_limit = known;
+        self
+    }
+
+    pub fn scroll(&mut self, delta: isize) -> bool {
+        let (limit, _) = self.range.get();
+        let before = self.offset.min(limit);
+        self.offset = before.saturating_add_signed(delta).min(limit);
+        before != self.offset
+    }
+
+    pub fn handle_key(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode::*;
+        let (_, page) = self.range.get();
+        let step = match code {
+            Up => -1,
+            Down => 1,
+            Home => isize::MIN,
+            End => isize::MAX,
+            PageUp => -(page as isize),
+            PageDown => page as isize,
+            _ => return,
+        };
+        self.scroll(step);
+    }
+
     pub fn render(&self, width: usize) -> Vec<RenderLine> {
-        let mut lines = Vec::new();
-        let border_color = "\x1b[38;2;95;90;85m";
-        let reset = "\x1b[0m";
-        let inner_w = width.saturating_sub(6).min(76);
+        self.render_in(width, usize::MAX)
+    }
 
-        let title = format!(" {} ", crate::i18n::tr("Context usage"));
-        let dash_count = inner_w.saturating_sub(title.chars().count() + 1);
-        lines.push((
-            LineKind::System,
-            format!("  {border_color}╭─\x1b[1;38;2;225;175;95m{title}{border_color}{}╮{reset}", "─".repeat(dash_count)),
-        ));
+    pub fn render_in(&self, width: usize, height: usize) -> Vec<RenderLine> {
+        use crate::panel::{padded, Panel, ACCENT, KEY, MUTED, RESET, RULE, TEXT};
+        use crate::i18n::tr;
+        use crate::visible_width;
 
+        let panel = Panel::new(width, 86);
         let used = self.usage.total_used();
         let cap = self.usage.total_capacity;
+        let known = self.known_limit && cap > 0;
         let pct = self.usage.percentage();
-        let rem = self.usage.remaining();
-
-        let pad_row = |content: &str| -> String {
-            let clipped = crate::tool_views::clip_ellipsis(content, inner_w.saturating_sub(2));
-            let pad = " ".repeat(inner_w.saturating_sub(crate::visible_width(&clipped) + 2));
-            format!("  {border_color}│{reset} {clipped}{pad} {border_color}│{reset}")
-        };
-
-        // The labels are a column of their own, so the numbers line up in
-        // either language.
-        let label = |text: &str| format!("{:<16}", crate::i18n::tr(text));
-        let tokens = crate::i18n::tr("tokens");
-        lines.push((LineKind::System, pad_row(&format!(
-            "\x1b[1;38;2;232;227;218m{}\x1b[0m\x1b[38;2;232;227;218m{:>7} {}\x1b[0m ({})",
-            label("Total window:"),
-            cap,
-            tokens,
-            ContextUsage::format_tokens(cap)
-        ))));
-        lines.push((LineKind::System, pad_row(&format!(
-            "\x1b[1;38;2;232;227;218m{}\x1b[0m\x1b[38;2;225;175;95m{:>7} {}\x1b[0m ({:.1}%)",
-            label("Total used:"),
-            used,
-            tokens,
-            pct
-        ))));
-        lines.push((LineKind::System, pad_row(&format!(
-            "\x1b[1;38;2;232;227;218m{}\x1b[0m\x1b[38;2;145;205;140m{:>7} {}\x1b[0m ({:.1}%)",
-            label("Remaining free:"),
-            rem,
-            tokens,
-            (100.0 - pct).max(0.0)
-        ))));
-
-        lines.push((LineKind::System, pad_row("")));
-        lines.push((LineKind::System, pad_row(&format!("\x1b[1;38;2;232;227;218m{}\x1b[0m", crate::i18n::tr("By component")))));
-
+        let remaining = self.usage.remaining();
         let mut items = vec![
-            (crate::i18n::tr("System prompt"), self.usage.system_tokens),
-            (crate::i18n::tr("Memory and project"), self.usage.memory_tokens),
-            (crate::i18n::tr("Tool definitions"), self.usage.tools_tokens),
-            (crate::i18n::tr("User prompts"), self.usage.user_tokens),
-            (crate::i18n::tr("Assistant replies"), self.usage.assistant_tokens),
-            (crate::i18n::tr("Reasoning content"), self.usage.reasoning_tokens),
-            (crate::i18n::tr("Tool outputs"), self.usage.tool_output_tokens),
+            (tr("System prompt"), self.usage.system_tokens),
+            (tr("Memory and project"), self.usage.memory_tokens),
+            (tr("Tool definitions"), self.usage.tools_tokens),
+            (tr("User prompts"), self.usage.user_tokens),
+            (tr("Assistant replies"), self.usage.assistant_tokens),
+            (tr("Reasoning content"), self.usage.reasoning_tokens),
+            (tr("Tool outputs"), self.usage.tool_output_tokens),
         ];
         if self.usage.image_tokens > 0 {
-            items.push((crate::i18n::tr("Images"), self.usage.image_tokens));
+            items.push((tr("Images"), self.usage.image_tokens));
         }
-        // The parts have to add up to the total above them: what the server
-        // read beyond anything the app can count (a proxy's own prompt, the
-        // chat template) used to make the column silently short.
+        // A proxy or the chat template can consume tokens the client never
+        // sees. Include that difference so the parts still add up.
         let unseen = used.saturating_sub(self.usage.local_used());
         if unseen > 0 {
-            items.push((crate::i18n::tr("Read by the server"), unseen));
+            items.push((tr("Read by the server"), unseen));
         }
 
-        // Label, count and share take 45 columns; the bar gets what is left, up to 16.
-        let bar_w = inner_w.saturating_sub(2 + 45).min(16);
-        for (label, count) in items {
-            let item_pct = if cap > 0 { (count as f32 / cap as f32) * 100.0 } else { 0.0 };
-            let bar_len = ((item_pct / 100.0) * bar_w as f32).round() as usize;
-            let bar = "█".repeat(bar_len.min(bar_w));
-            lines.push((LineKind::System, pad_row(&format!(
-                "  \x1b[38;2;160;155;145m{:<22}\x1b[0m {:>6} {}  \x1b[38;2;135;130;125m({:>4.1}%)\x1b[0m  \x1b[38;2;160;155;145m{bar}\x1b[0m",
-                label,
-                count,
-                tokens,
-                item_pct
-            ))));
-        }
-
-        if let Some(exec) = &self.executor {
-            lines.push((LineKind::System, pad_row("")));
-            lines.push((
-                LineKind::System,
-                pad_row(&format!(
-                    "\x1b[1;38;2;232;227;218m{}\x1b[0m \x1b[38;2;135;130;125m({} \u{b7} {})\x1b[0m",
-                    crate::i18n::tr("Executor window"),
-                    exec.model,
-                    exec.mode
-                )),
-            ));
-            let exec_pct = if exec.capacity > 0 {
-                (exec.used as f32 / exec.capacity as f32) * 100.0
+        let mut lines = vec![panel.top(tr("Context usage"))];
+        let full = height >= 14;
+        let reading = if known {
+            let headline = format!("{used} / {cap}  ·  {pct:.1}%");
+            if visible_width(&headline) > panel.inner {
+                format!("{}/{} {:.0}%", ContextUsage::format_tokens(used), ContextUsage::format_tokens(cap), pct)
             } else {
-                0.0
-            };
-            lines.push((
-                LineKind::System,
-                pad_row(&format!(
-                    "  \x1b[38;2;160;155;145m{}\x1b[0m {} / {} ({:.1}%)",
-                    label("Executor used:"),
-                    ContextUsage::format_tokens(exec.used),
-                    if exec.capacity > 0 { ContextUsage::format_tokens(exec.capacity) } else { "?".to_string() },
-                    exec_pct
-                )),
-            ));
+                headline
+            }
+        } else {
+            format!("{}  ·  {}", crate::plural(used, "token", "tokens"), tr("context unknown"))
+        };
+        let space = panel.inner.saturating_sub(visible_width(&reading) + 2);
+        let gauge = if known && space >= 6 {
+            let filled = (space as f32 * pct.clamp(0.0, 100.0) / 100.0).round() as usize;
+            let ink = if pct >= 90.0 { "\x1b[1;38;2;230;110;95m" } else { ACCENT };
+            format!("  {ink}{}{RULE}{}{RESET}", "█".repeat(filled), "─".repeat(space - filled))
+        } else {
+            String::new()
+        };
+        lines.push(panel.row(&format!("{TEXT}{reading}{RESET}{gauge}")));
+        if known && (full || height >= 9) {
+            let window = format!("{} {cap}   ·   ", tr("Total window:"));
+            let free = format!("{} {remaining}", tr("Remaining free:"));
+            let show_window = full && visible_width(&window) + visible_width(&free) <= panel.inner;
+            let extra = if show_window { window.as_str() } else { "" };
+            lines.push(panel.row(&format!("{MUTED}{extra}{KEY}{free}{RESET}")));
+        }
+        if let Some(exec) = &self.executor {
+            let limit = if exec.capacity > 0 { ContextUsage::format_tokens(exec.capacity) } else { "?".to_owned() };
+            lines.push(panel.row(&format!("{MUTED}{}  {TEXT}{}/{}  {MUTED}{} · {}{RESET}",
+                tr("Executor window"), ContextUsage::format_tokens(exec.used), limit, exec.model, exec.mode)));
+        }
+        if height >= 10 {
+            lines.push(panel.divider());
         }
 
-        lines.push((LineKind::System, pad_row("")));
-        let gauge = self.usage.format_compact_gauge(20);
-        lines.push((LineKind::System, pad_row(&format!("{} {gauge}", crate::i18n::tr("Gauge:")))));
-        lines.push((LineKind::System, pad_row(&crate::key_hints(&[("Esc", "close")], inner_w.saturating_sub(2)))));
-
-        lines.push((
-            LineKind::System,
-            format!("  {border_color}╰{}╯{reset}", "─".repeat(inner_w)),
-        ));
-
+        let slots = height.saturating_sub(lines.len() + 2).max(1);
+        let limit = items.len().saturating_sub(slots);
+        self.range.set((limit, slots.min(items.len())));
+        let from = self.offset.min(limit);
+        let to = (from + slots.min(items.len())).min(items.len());
+        let digits = items.iter().map(|(_, n)| n.to_string().len()).max().unwrap_or(1).max(5);
+        let share = known && panel.inner >= digits + 23;
+        let label_width = items.iter().map(|(s, _)| visible_width(s)).max().unwrap_or(0)
+            .min(panel.inner.saturating_sub(digits + 2 + if share { 9 } else { 0 }));
+        let bar_width = panel.inner.saturating_sub(label_width + digits + 13).min(28);
+        for &(label, n) in &items[from..to] {
+            let label = padded(label, label_width);
+            let ink = if n == 0 { MUTED } else { TEXT };
+            let mut row = format!("{ink}{label}  {n:>digits$}{RESET}");
+            if share {
+                let percent = 100.0 * n as f32 / cap as f32;
+                row.push_str(&format!("  {MUTED}{percent:>6.1}%{RESET}"));
+                if bar_width >= 5 && n > 0 {
+                    let fill = ((bar_width as f32 * percent / 100.0).round() as usize).clamp(1, bar_width);
+                    row.push_str(&format!("  {KEY}{}{RESET}", "█".repeat(fill)));
+                }
+            }
+            lines.push(panel.row(&row));
+        }
+        let pagination = if limit > 0 { format!("{KEY}{}-{}/{}{RESET}   ", from + 1, to, items.len()) } else { String::new() };
+        let keys: &[(&str, &str)] = if limit > 0 { &[("↑/↓", "scroll"), ("Esc", "close")] } else { &[("Esc", "close")] };
+        let hints = crate::key_hints(keys, panel.inner.saturating_sub(visible_width(&pagination)));
+        lines.push(panel.row(&format!("{pagination}{hints}")));
+        lines.push(panel.bottom());
         lines
     }
 }

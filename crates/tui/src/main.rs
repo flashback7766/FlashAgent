@@ -36,6 +36,7 @@ mod tokens;
 mod backend;
 mod menus;
 mod notices;
+mod persistent;
 mod attachments;
 mod sessions;
 mod prompt_history;
@@ -234,16 +235,14 @@ async fn startup_screens(config: &mut AppConfig, force_setup: bool) -> Option<bo
     // Carried into the first conversation: the screen it was printed on is about
     // to be cleared.
     let mut ran_setup = false;
+    let mut probe_tools = false;
     // A run that already knows where to go does not get asked where that is.
     // `--url` and `--model` answer the wizard's questions before it opens, and
     // asking a person who has just typed both to type them again in a form is
     // the wizard being noticed rather than being needed.
     let already_answered = !force_setup && config.is_ready_to_run(|k| std::env::var(k).ok());
     if (!config.setup_completed || force_setup) && !already_answered && std::io::stdout().is_terminal() {
-        let completed = flashagent_tui::run_wizard(config).await.unwrap_or(false);
-        if !completed {
-            return None;
-        }
+        probe_tools = flashagent_tui::wizard::run_startup_wizard(config).await.ok()??;
         // Nothing new to show: stamp the version so the next update has a baseline.
         config.last_seen_version = Some(flashagent_svc::updater::current_version().to_string());
         let _ = config.save();
@@ -272,7 +271,7 @@ async fn startup_screens(config: &mut AppConfig, force_setup: bool) -> Option<bo
         }
     }
 
-    Some(ran_setup)
+    Some(probe_tools)
 }
 
 struct BackendStartup {
@@ -308,7 +307,7 @@ fn start_directory(current: std::io::Result<std::path::PathBuf>) -> (std::path::
     }
 }
 
-async fn prepare_backend(config: &mut AppConfig, mut skip_trust: bool, ran_setup: bool) -> Result<Option<BackendStartup>> {
+async fn prepare_backend(config: &mut AppConfig, mut skip_trust: bool, probe_tools: bool) -> Result<Option<BackendStartup>> {
     let mut first_run_verdict: Option<String> = None;
     let endpoint = config.endpoint();
     let url = endpoint.url.clone();
@@ -349,7 +348,7 @@ async fn prepare_backend(config: &mut AppConfig, mut skip_trust: bool, ran_setup
         let _ = config.save();
     }
 
-    if ran_setup {
+    if probe_tools {
         // Whether the model can drive tools decides whether anything works. Asked
         // after the trust question, which is instant, so nobody waits for a check
         // before being asked where they are.
@@ -432,6 +431,8 @@ async fn prepare_backend(config: &mut AppConfig, mut skip_trust: bool, ran_setup
         "auto".to_string()
     };
     let source: Arc<BackendSource> = Arc::new(BackendSource(backend));
+    let initial_effort = if persistent::hosted(&source) { persistent::native_level(&initial_effort).into() } else { initial_effort };
+    flashagent_tui::autocomplete::set_flash_inference(persistent::hosted(&source));
     let cwd_display = display_cwd(&cwd);
 
     Ok(Some(BackendStartup { source, model, context_display, context_capacity, cwd_display, cwd, cwd_missing, initial_effort, available_models, first_run_verdict, pending_discovery }))
@@ -655,10 +656,11 @@ async fn main() -> Result<()> {
         .await
         .map(|_| ());
     }
+    flashagent_tui::i18n::set(flashagent_tui::i18n::Lang::from_code(&config.interface_language));
     let Some((force_setup, skip_trust, session_start, cli_prompt)) = cli_start(&mut config).await? else { return Ok(()) };
     trace("main: command line read");
 
-    let ran_setup = if cli_prompt.is_some() {
+    let probe_tools = if cli_prompt.is_some() {
         false
     } else {
         let Some(ran) = startup_screens(&mut config, force_setup).await else { return Ok(()) };
@@ -667,13 +669,8 @@ async fn main() -> Result<()> {
     trace("main: startup screens done");
     trace("main: preparing the backend");
     let Some(BackendStartup { source, mut model, context_display, mut context_capacity, cwd_display, cwd, cwd_missing, mut initial_effort, available_models, first_run_verdict, pending_discovery }) =
-        prepare_backend(&mut config, skip_trust || cli_prompt.is_some(), ran_setup).await? else { return Ok(()) };
+        prepare_backend(&mut config, skip_trust || cli_prompt.is_some(), probe_tools).await? else { return Ok(()) };
     trace("main: backend ready");
-
-    // The interface language before anything renders; the system prompt is
-    // not part of it. Set before the questions about MCP servers, which the
-    // person reads.
-    flashagent_tui::i18n::set(flashagent_tui::i18n::Lang::from_code(&config.interface_language));
 
     let gate = TuiGate::new();
     let question_gate = TuiQuestionGate::new();
@@ -822,22 +819,20 @@ async fn main() -> Result<()> {
     // clock, a folder that cannot answer costs its rules, not the interface.
     trace("main: reading memory");
     let (memory_block, memory_docs) = {
-        let (m, c, h) = (model.clone(), cwd.clone(), home.clone());
-        let budget = config.token_budget;
-        match tokio::time::timeout(
+        let (c, h) = (cwd.clone(), home.clone());
+        let docs = match tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || flashagent_core::memory_context(&m, &c, &h, budget)),
-        )
-        .await
-        {
+            tokio::task::spawn_blocking(move || flashagent_core::memory::memory_docs(&c, &h)),
+        ).await {
             Ok(Ok(found)) => found,
             _ => {
                 trace("main: the project folder did not answer; global memory only this session");
-                // The global vault lives under the home folder and still counts;
-                // the walk of the project's rules is what the wait drops.
-                flashagent_core::memory_context(&model, &std::env::temp_dir(), &home, config.token_budget)
+                flashagent_core::memory::memory_docs(&std::env::temp_dir(), &home)
             }
-        }
+        };
+        // Only the folder walk is timed. A cold tokenizer can take longer than
+        // two seconds under load and must never discard already-read rules.
+        (flashagent_core::memory::injection_block(&model, &docs, config.token_budget), docs.len())
     };
     trace("main: memory read");
 
@@ -1091,8 +1086,7 @@ struct App {
     history_search: Option<flashagent_tui::HistorySearch>,
     current_draft: String,
     confirm_select: ConfirmSelect,
-    /// The call whose whole diff `v` already put in the conversation.
-    whole_change_shown: Option<String>,
+    approval_review: ApprovalReview,
     /// The last look at the server got no answer; cleared when one comes.
     server_silent: bool,
     /// Ctrl+X, waiting for Ctrl+E.
@@ -1277,6 +1271,7 @@ struct App {
     token_tracker: TokenTracker,
     max_steps: Option<u32>,
     goal_state: Option<SavedGoalState>,
+    persistent_run: Option<persistent::Run>,
     /// From loop events, for the progress line and the final report.
     goal_ledger: Option<GoalLedger>,
     copy_toast: Option<(String, std::time::Instant)>,
@@ -1449,7 +1444,7 @@ async fn init_active_orchestrator(
 /// How the line under the prompt says the server is not there, so a switch
 /// of provider can take it away.
 pub(crate) fn offline_notice() -> &'static str {
-    flashagent_tui::i18n::tr("No answer from")
+    flashagent_tui::i18n::tr("No model list from")
 }
 
 struct AppContext {
@@ -1986,7 +1981,7 @@ fn initial_app(init: InitialApp) -> App {
         history_search: None,
         current_draft: String::new(),
         confirm_select: ConfirmSelect::new(),
-        whole_change_shown: None,
+        approval_review: ApprovalReview::default(),
         ctrl_x_at: None,
         chat: ChatView::default(),
         pending_switch: PendingSwitch::default(),
@@ -2073,6 +2068,7 @@ fn initial_app(init: InitialApp) -> App {
         turn_elapsed: None,
         max_steps: app_config.max_steps,
         goal_state: None,
+        persistent_run: None,
         goal_ledger: None,
         retry_after_error: false,
         auto_retry_attempt: 0,
@@ -4053,6 +4049,8 @@ mod tests {
     fn a_warning_is_only_given_when_the_server_says_the_model_is_blind() {
         use flashagent_llm::{DiscoveredModel, ServerDiscovery, ThinkingProfile};
         let model = |id: &str, vision: bool| DiscoveredModel {
+            persistent: None,
+            tool_progress: false,
             id: id.to_string(),
             display_name: None,
             is_loaded: true,

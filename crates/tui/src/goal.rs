@@ -265,6 +265,12 @@ impl GoalLedger {
         parts.join(" · ")
     }
 
+    /// A simple read-only Persistent turn needs no full-width action report.
+    pub fn read_only_success(&self) -> bool {
+        self.written.is_empty() && self.edited.is_empty() && self.shell_ok == 0
+            && self.shell_failed.is_empty() && self.tool_failures.is_empty() && self.cost.total().is_none()
+    }
+
     /// Every line is a fact the loop reported, not a model claim.
     pub fn report(&self, reason: DoneReason) -> Vec<String> {
         let mut out = Vec::new();

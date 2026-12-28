@@ -899,6 +899,40 @@ const START_CALL_FENCE: &str = "```tool_call";
 const CALL_FENCE_END: &str = "\n```";
 
 impl TextToolScanner {
+    /// Preview only an open call recognised by the actual scanner. Never parse
+    /// the growing payload or interpret a partial value as executable input.
+    pub fn preview(&self) -> Option<crate::ToolPreview> {
+        let open = self.open.as_ref()?;
+        let mut end = self.buf.len().min(384);
+        while !self.buf.is_char_boundary(end) { end -= 1; }
+        let head = &self.buf[..end];
+        let body = match open.kind {
+            BlockKind::Hermes => head.strip_prefix(START_HERMES)?,
+            BlockKind::CallFence => head.strip_prefix(START_CALL_FENCE)?,
+            BlockKind::Mistral => head.strip_prefix(START_MISTRAL)?,
+            BlockKind::Bare => head,
+        }.trim_start();
+        let name = if let Some(xml) = body.strip_prefix("<function=") {
+            xml.split_once('>')?.0.trim().trim_matches(['"', '\''])
+        } else {
+            let body = body.strip_prefix('[').unwrap_or(body).trim_start().strip_prefix('{')?.trim_start();
+            let (key, rest) = body.split_once(':')?;
+            let key = key.trim().trim_matches(['"', '\'']);
+            let rest = rest.trim_start();
+            if matches!(key, "name" | "tool" | "function") {
+                let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+                rest[1..].split_once(quote)?.0
+            } else if rest.starts_with('{') {
+                key
+            } else {
+                return None;
+            }
+        };
+        if name.is_empty() || name.len() > 128 { return None; }
+        Some(crate::ToolPreview { name: name.to_owned(), bytes: self.buf.len() })
+    }
+
+
     pub fn feed(&mut self, delta: &str) -> Vec<ScannerEvent> {
         self.buf.push_str(delta);
         if let Some(open) = self.open.as_mut() {
@@ -1390,6 +1424,21 @@ const TOOL_CALL_KEYS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_follow_scanner_boundaries_and_ignore_examples() {
+        for start in ["<tool_call>", "[TOOL_CALLS][", "```tool_call\n", ""] {
+            let mut scanner = TextToolScanner::default();
+            let open = format!("{start}{{\"name\":\"read\",\"arguments\":{{\"path\":\"{}", "漢".repeat(500));
+            for c in open.chars() { scanner.feed(&c.to_string()); }
+            let p = scanner.preview().unwrap_or_else(|| panic!("no preview for {start}"));
+            assert_eq!(p.name, "read");
+            assert_eq!(p.bytes, open.len());
+        }
+        let mut scanner=TextToolScanner::default();
+        scanner.feed("```json\n<tool_call>{\"name\":\"read\",\"arguments\":{");
+        assert!(scanner.preview().is_none());
+    }
 
     #[test]
     fn a_fence_that_arrives_in_its_own_delta_still_hides_its_example() {

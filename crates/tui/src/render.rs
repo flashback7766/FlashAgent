@@ -1,4 +1,5 @@
 use super::*;
+mod dock;
 use flashagent_tui::i18n::tr_fill;
 use flashagent_tui::anim::{self, Rgb};
 use flashagent_tui::theme;
@@ -68,9 +69,7 @@ pub(crate) struct Renderer {
     /// The screen's width, as last painted: the scrollbar lives in the last
     /// column, and a press is told by its column.
     pub(crate) screen_width: usize,
-    /// Blank rows above the first painted row: the composer block ends at the
-    /// bottom of the screen, so a short conversation leaves its empty space
-    /// above the prompt, not below it.
+    /// First screen row of the transcript. The launcher is centred in the available room.
     top_pad: usize,
     /// A thumb under the mouse: where it was grabbed and what the scroll
     /// looked like then. Moving the mouse maps the row difference back
@@ -128,6 +127,8 @@ pub(crate) struct PopupRows {
 impl PopupRows {
     /// The popup row a screen row holds: 0 is the top border, the item rows
     /// follow, the last row is the bottom border. `None` off the popup.
+    pub(crate) fn height(&self) -> usize { self.count }
+
     pub(crate) fn row_at(&self, row: u16) -> Option<usize> {
         let at = (row as usize).checked_sub(self.top)? + self.skipped;
         (at > 0 && at + 1 < self.count).then_some(at)
@@ -155,6 +156,12 @@ pub(crate) struct Scrollbar {
 
 pub(crate) struct FrameState<'a> {
     pub(crate) input: &'a flashagent_tui::Composer,
+    pub(crate) project: &'a str,
+    pub(crate) effort: &'a str,
+    pub(crate) task_caption: Option<&'a str>,
+    pub(crate) task_activity: Option<&'a str>,
+    pub(crate) home: bool,
+    pub(crate) list_unavailable: bool,
     /// The provider in use and its model, at the end of the status line: the
     /// first to go when it is narrow.
     pub(crate) provider: (&'a str, &'a str),
@@ -184,6 +191,7 @@ pub(crate) struct FrameState<'a> {
     /// say the wrong thing confidently.
     pub(crate) cost_display: Option<&'a str>,
     pub(crate) confirm_selection: ConfirmChoice,
+    pub(crate) review: &'a ApprovalReview,
     pub(crate) question_state: Option<&'a QuestionUiState>,
     pub(crate) custom_placeholder: Option<&'a str>,
     pub(crate) suggested_prompt: Option<&'a str>,
@@ -294,8 +302,10 @@ impl CardRows {
 /// decides the rest, so a click and a key cannot disagree.
 #[derive(Clone, Copy)]
 pub(crate) enum CardHit {
+    Effort,
     /// An approval button: Allow, Always allow or Deny.
     Confirm(ConfirmChoice),
+    Review,
     /// A question option, by index.
     Option(usize),
     /// The "Something else" row that starts a written answer.
@@ -910,7 +920,7 @@ struct FooterVisibility {
     autocomplete: bool,
 }
 
-fn footer_hint(shown: FooterVisibility, st: &FrameState<'_>, width: usize, t: u64) -> String {
+fn footer_hint(shown: FooterVisibility, st: &FrameState<'_>, width: usize) -> String {
     let left_hint = if let Some(toast) = st.copy_toast {
         format!("  \x1b[1;38;2;145;205;140m{toast}\x1b[0m")
     } else if st.history_search.is_some() {
@@ -933,82 +943,19 @@ fn footer_hint(shown: FooterVisibility, st: &FrameState<'_>, width: usize, t: u6
         let hints = [("Tab", "complete"), ("↑/↓", "select"), ("Enter", "run"), ("Esc", "close")];
         format!("  {}", key_hints(&hints, width.saturating_sub(2)))
     } else if st.running {
-        // The spinner says it is alive; then only how fast it writes and how fast it
-        // read the prompt. A speed of 0 before the first token reads as a stall, so
-        // it waits for one.
-        let dot = " \x1b[38;2;95;90;85m·\x1b[0m ";
-        let role_rgb = if st.role_badge == Some("E") {
-            anim::Rgb(138, 180, 248)
-        } else {
-            anim::Rgb(225, 175, 95)
-        };
-        let spin_rgb = if anim::enabled() {
-            anim::pulse(t, 1500, anim::Rgb(135, 130, 125), role_rgb)
-        } else {
-            role_rgb
-        };
-        let mut live = format!("  {}{}\x1b[0m", spin_rgb.fg(), anim::spinner(t));
-        if let Some(secs) = st.rate_limit_wait {
-            live.push_str(&format!(
-                " \x1b[38;2;230;190;120m{}\x1b[0m",
-                tr_fill("waiting {secs}s for the rate limit", &[("secs", &secs.to_string())])
-            ));
-        }
-        if let Some(speed) = st.tokens_per_sec.filter(|s| *s > 0.0) {
-            live.push_str(&format!(" \x1b[38;2;160;155;145m{speed:.1} t/s\x1b[0m"));
-        }
-        if let Some(turn) = st.turn_tokens.as_deref() {
-            live.push_str(&format!("{dot}{turn}"));
-        }
-        if let Some(draft) = st.draft_acceptance {
-            live.push_str(&format!("{dot}{draft}"));
-        }
-        // A nearby server is a machine: its time to first token is worth showing
-        // and its cache share beside it. A hosted one is a queue and a network, so
-        // the number on the line was never about the model, and the cache share
-        // says what the prefix actually cost.
-        if st.nearby_server {
-            if let Some(prefill) = st.ttft_display {
-                live.push_str(&format!("{dot}{prefill}"));
-            }
-            if let Some(cache) = st.cache_display {
-                live.push_str(&format!("{dot}{cache}"));
-            }
-        } else if let Some(cache) = st.cache_display {
-            live.push_str(&format!("{dot}{cache}"));
-        }
-        // The counters show the model is alive and the notice must not be missed;
-        // the key hints give way when both do not fit.
-        let esc_does = if st.input.is_empty() { "interrupt" } else { "clear" };
-        let esc = key_hints(&[("Esc", esc_does)], width);
-        let steer = key_hints(&[("Enter", "steer or /command"), ("Esc", esc_does)], width);
-        let head = match st.background {
-            Some(text) => format!("{live}{dot}{}", st.background_style.paint(text)),
-            None => live.clone(),
-        };
-        let detach = key_hints(&[("Ctrl+B", "background"), ("Esc", esc_does)], width);
-        let detach_steer = key_hints(&[("Ctrl+B", "background"), ("Enter", "steer"), ("Esc", esc_does)], width);
-        let hints: Vec<&str> = match (st.shell_running, st.background.is_some()) {
-            (true, true) => vec![&detach, &esc, ""],
-            (true, false) => vec![&detach_steer, &detach, &esc, ""],
-            (false, true) => vec![&esc, ""],
-            (false, false) => vec![&steer, &esc, ""],
-        };
-        // The longest hint that fits, never cut mid-word.
-        hints
-            .into_iter()
-            .map(|hint| if hint.is_empty() { head.clone() } else { format!("{head}{dot}{hint}") })
-            .find(|line| visible_width(line) <= width)
-            .unwrap_or(head)
+        dock::running_hint(st, width)
     } else if let Some(text) = st.background {
         format!("  {}", st.background_style.paint(text))
     } else if !st.input.is_empty() {
         let hints = [("Enter", "send"), ("Alt/Shift+Enter", "new line"), ("Ctrl+W", "delete word"), ("Ctrl+F", "history"), ("Esc", "clear")];
         format!("  {}", key_hints(&hints, width.saturating_sub(2)))
     } else {
-        // The one key that finds every other. The welcome card lists more, but
-        // an empty row under the prompt read as a line that failed to draw.
-        format!("  {}", key_hints(&[("Ctrl+K", "commands"), ("/help", ""), ("Ctrl+D", "quit")], width.saturating_sub(2)))
+        let hints: &[_] = if st.home {
+            &[("Ctrl+K", "commands"), ("/help", ""), ("Ctrl+D", "quit")]
+        } else {
+            &[("Ctrl+K", "commands"), ("Tab", "settings"), ("F2", "details"), ("/help", ""), ("Ctrl+D", "quit")]
+        };
+        format!("  {}", key_hints(hints, width.saturating_sub(2)))
     };
     left_hint
 }
@@ -1062,18 +1009,7 @@ fn footer_status(
     } else {
         flashagent_tui::i18n::tr(st.mode.label()).to_string()
     };
-    let mode_room = 2 + visible_width(&mode_label) + 2 + 1;
     let gauges = context_gauges(context_usage, st.context_reported, st.context_warn_threshold);
-    let gauge_str = gauges.into_iter().find(|g| mode_room + visible_width(g) + 3 <= width).unwrap_or_default();
-    // What the session costs sits next to the context gauge, and goes before it
-    // when the window is narrow: the gauge is what stops a turn from fitting,
-    // the bill does not.
-    let gauge_str = match st.cost_display {
-        Some(cost) if mode_room + visible_width(cost) + 3 + visible_width(&gauge_str) <= width => {
-            format!("\x1b[38;2;160;155;145m{cost}\x1b[0m · {gauge_str}")
-        }
-        _ => gauge_str,
-    };
     let expand_status = if st.reasoning_expand.all {
         // The words are the interface's; the brackets are a label's.
         " \x1b[38;2;95;90;85m·\x1b[0m \x1b[38;2;160;155;145m{v}\x1b[0m"
@@ -1090,7 +1026,7 @@ fn footer_status(
         _ => String::new(),
     };
     let left_telemetry = format_status_left(
-        st.running,
+        st.running || st.list_unavailable,
         st.is_goal_active,
         awaiting_user,
         st.goal_progress,
@@ -1103,14 +1039,27 @@ fn footer_status(
     // to Accept All, so a press there would promise something it cannot do.
     let mode_end = 2 + visible_width(&mode_label) + 2;
     let mode_cols = (!st.is_goal_active && width > mode_end).then_some((2, mode_end));
-    let provider_str = format_provider(st.provider.0, st.provider.1);
+    let (provider, model) = if st.home { ("", "") } else { st.provider };
+    let provider_str = format_provider(provider, model);
+    // Shrink the decorative bar before hiding which model will answer.
+    let left_width = visible_width(&left_telemetry);
+    let both = left_width + visible_width(&provider_str);
+    let gauge_str = [both, left_width, mode_end].into_iter()
+        .find_map(|used| gauges.iter().find(|g| used + visible_width(g) + 3 <= width))
+        .cloned().unwrap_or_default();
+    let gauge_str = match st.cost_display {
+        Some(cost) if both + visible_width(cost) + 6 + visible_width(&gauge_str) <= width => {
+            format!("\x1b[38;2;160;155;145m{cost}\x1b[0m · {gauge_str}")
+        }
+        _ => gauge_str,
+    };
     let (row, gauge) = fit_status_row(width, &left_telemetry, &provider_str, &gauge_str);
     // The provider and the model are buttons on the same row: a click on one
     // opens what /provider opens, on the other what F3 opens. Their cells are
     // named only when the row did not have to clip — a clipped name is half a
     // name, and a click on the half that stands would open a menu for a word
     // the screen cut off.
-    let (provider_cols, model_cols) = status_name_zones(width, &left_telemetry, st.provider.0, st.provider.1, gauge);
+    let (provider_cols, model_cols) = status_name_zones(width, &left_telemetry, provider, model, gauge);
     (row, gauge, mode_cols, provider_cols, model_cols)
 }
 
@@ -1119,17 +1068,15 @@ fn footer_status(
 /// name, and a click on the half that stands would open a menu for a word
 /// the screen cut off.
 fn status_name_zones(width: usize, left: &str, provider: &str, model: &str, gauge_vis: usize) -> (Zone, Zone) {
-    let provider_str = format_provider(provider, model);
-    let fits = visible_width(left) + visible_width(&provider_str) + gauge_vis + 3 <= width;
-    if !fits {
-        return (None, None);
-    }
+    let budget = width.saturating_sub(gauge_vis + 3);
     let prov_vis = visible_width(provider);
     let model_vis = visible_width(model);
     let left_vis = visible_width(left);
     let dot = 3usize; // " · "
-    let provider_cols = (!provider.is_empty()).then_some((left_vis + dot, left_vis + dot + prov_vis));
-    let model_cols = (!model.is_empty()).then_some((left_vis + dot + prov_vis + dot, left_vis + dot + prov_vis + dot + model_vis));
+    let provider_end = left_vis + dot + prov_vis;
+    let provider_cols = (!provider.is_empty() && provider_end <= budget).then_some((left_vis + dot, provider_end));
+    let model_start = if provider.is_empty() { left_vis + dot } else { provider_end + dot };
+    let model_cols = (!model.is_empty() && model_start + model_vis <= budget).then_some((model_start, model_start + model_vis));
     (provider_cols, model_cols)
 }
 
@@ -1162,18 +1109,17 @@ fn fit_status_row(width: usize, left: &str, provider: &str, gauge_str: &str) -> 
     (status_row, gauge_vis)
 }
 
-/// The change an approval card asks about, one styled row per diff line.
-/// The card shows as many as fit; `v` puts them all in the conversation.
-pub(crate) fn diff_rows(diff: &str, inner_w: usize) -> Vec<String> {
-    flashagent_tui::tool_views::diff_body(diff)
-        .into_iter()
-        .map(|(_, row)| format!("  {}", clip_ansi(&row, inner_w.saturating_sub(2))))
-        .collect()
-}
-/// Diff rows the card has room for: the rest of the screen, less the card's
-/// own rows, the footer and a few lines of the conversation.
-fn approval_preview_rows(height: usize) -> usize {
-    height.saturating_sub(16).max(6)
+/// Keep leading whitespace, control markers and whole grapheme clusters.
+fn diff_rows(diff: &str, inner_w: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (_, row) in flashagent_tui::tool_views::diff_body(diff) {
+        let row = if inner_w < 64 { row.trim_start() } else { &row };
+        for (i, part) in flashagent_tui::split_cells_styled(row, inner_w.saturating_sub(3)).into_iter().enumerate() {
+            let marker = if i == 0 { "  " } else { "\x1b[38;2;135;130;125m· \x1b[0m" };
+            rows.push(format!("{marker}{part}\x1b[0m"));
+        }
+    }
+    rows
 }
 
 /// `joined` is true when the work box above has already drawn the top edge of
@@ -1187,6 +1133,7 @@ fn append_approval_card(tail: &mut Vec<RenderLine>, gate: &TuiGate, st: &FrameSt
     // had already answered the request. Rendering answers the screen; it does
     // not assert about it.
     let Some(req) = gate.pending() else { return (0, Vec::new()) };
+    let card_top = tail.len();
     let reset = "\x1b[0m";
     // The composer becomes the approval card.
     // Shows exactly what is approved, and never lets model-supplied escape codes
@@ -1222,18 +1169,6 @@ fn append_approval_card(tail: &mut Vec<RenderLine>, gate: &TuiGate, st: &FrameSt
     }
 
     let field = |k: &str| args.get(k).and_then(|v| v.as_str()).map(card_safe);
-    let label_row = |label: &str, value: &str| {
-        pad_box_row(
-            &format!(
-                " \x1b[38;2;160;155;145m{label}\x1b[0m \x1b[1;38;2;232;227;218m{}\x1b[0m",
-                clip_ansi(value, inner_w.saturating_sub(visible_width(label) + 4))
-            ),
-            width,
-        )
-    };
-    // The same budget label_row clips to, for the widest label: rows of
-    // any other width lost their ends.
-    let value_w = inner_w.saturating_sub(12).max(1);
     let (label, value): (&str, String) = if let Some(cmd) = field("command") {
         (flashagent_tui::i18n::tr("command:"), cmd)
     } else if let Some(path) = field("path") {
@@ -1256,22 +1191,66 @@ fn append_approval_card(tail: &mut Vec<RenderLine>, gate: &TuiGate, st: &FrameSt
     } else {
         ("", String::new())
     };
-    for (i, row) in card_rows(&value, value_w, 6).iter().enumerate() {
-        tail.push((LineKind::System, label_row(if i == 0 { label } else { "        " }, row)));
+    // Wrap instead of trimming the end of a command. Each row consumes
+    // exactly its own cells, including the indent after a wrapped label.
+    let value_w = inner_w.saturating_sub(visible_width(label) + 3).max(1);
+    let mut rows = Vec::new();
+    let indent = " ".repeat(visible_width(label));
+    let values = if st.review.open {
+        // Long runs of spaces are summarised in the preview only. In the
+        // full view keep the exact command and mark real line breaks.
+        let raw = if several_files {
+            card_safe(&serde_json::to_string_pretty(&args["files"]).unwrap_or_default())
+        } else {
+            value.clone()
+        };
+        flashagent_tui::split_cells_styled(&raw.replace('\n', "¶"), value_w)
+    } else {
+        card_rows(&value, value_w, usize::MAX)
+    };
+    for (i, part) in values.iter().enumerate() {
+        let tag = if i == 0 { label } else { &indent };
+        rows.push(format!(" \x1b[38;2;160;155;145m{tag}\x1b[0m \x1b[1;38;2;232;227;218m{part}\x1b[0m"));
     }
-
-    if let Some(ref diff) = req.diff {
-        // The file is named on the target row; the preview rows are for the change.
-        let rows = diff_rows(diff, inner_w);
-        let room = approval_preview_rows(height);
-        // A last row that would only say "+1 more line" shows that line instead.
-        let shown = if rows.len() <= room + 1 { rows.len() } else { room };
-        for row in &rows[..shown] {
+    if let Some(diff) = &req.diff {
+        rows.extend(diff_rows(diff, inner_w));
+    }
+    // Title, buttons, bottom border, hints and status stay in view. A
+    // one-line compact header leaves more room on a phone or split pane.
+    let available = height.saturating_sub(5).max(1);
+    let preview = if req.diff.is_some() {
+        height.saturating_sub(15).max(5).min(available)
+    } else {
+        available.min(6)
+    };
+    let expandable = rows.len() > preview || several_files || value.contains("    ");
+    let mut review_hit = None;
+    if st.review.open || expandable {
+        let slots = if st.review.open { available } else { preview }.saturating_sub(1).max(1);
+        let window = st.review.viewport(rows.len(), slots);
+        for row in &rows[window.clone()] {
             tail.push((LineKind::System, pad_box_row(row, width)));
         }
-        if rows.len() > shown {
-            let more = flashagent_tui::plural(rows.len() - shown, "more line", "more lines");
-            tail.push((LineKind::System, pad_box_row(&format!("    \x1b[38;2;95;90;85m+{more} · \x1b[38;2;225;175;95mv\x1b[38;2;95;90;85m {}\x1b[0m", flashagent_tui::i18n::tr("shows the whole change")), width)));
+        let ink = "\x1b[38;2;138;180;248m";
+        let note = if st.review.open {
+            let keys = if inner_w >= 50 { "↑/↓ PgUp/PgDn" } else { "↑/↓" };
+            format!(" {ink}{}-{}/{} · {keys} · v {}{reset}", window.start + 1, window.end, rows.len(), tr("collapse"))
+        } else {
+            let hidden = rows.len().saturating_sub(window.end);
+            let more = flashagent_tui::plural(hidden, "more line", "more lines");
+            let long = format!(" +{more} · v {}", tr("shows the whole change"));
+            if hidden > 0 && visible_width(&long) < inner_w && req.diff.is_some() {
+                format!("{ink}{long}{reset}")
+            } else {
+                let count = if hidden > 0 { format!("  +{hidden}") } else { String::new() };
+                format!(" {ink}v {}{count}{reset}", tr("review in full"))
+            }
+        };
+        review_hit = Some(CardHitRow { at: tail.len(), from: 1, to: width.saturating_sub(1), hit: CardHit::Review });
+        tail.push((LineKind::System, pad_box_row(&note, width)));
+    } else {
+        for row in &rows {
+            tail.push((LineKind::System, pad_box_row(row, width)));
         }
     }
 
@@ -1284,21 +1263,24 @@ fn append_approval_card(tail: &mut Vec<RenderLine>, gate: &TuiGate, st: &FrameSt
             format!("\x1b[38;2;232;227;218m {label} \x1b[0m")
         }
     };
-    tail.push((LineKind::System, pad_box_row(" ", width)));
+    if tail.len() - card_top + 5 <= height && !st.review.open {
+        tail.push((LineKind::System, pad_box_row(" ", width)));
+    }
     // The three buttons share a row; each one answers its own cells, counted
     // from the row's first content column and shifted past the box's edge.
-    let mut row = String::from(" ");
+    let compact = visible_width(tr("Allow")) + visible_width(tr("Always allow")) + visible_width(tr("Deny")) + 11 > inner_w;
+    let mut row = if compact { String::new() } else { String::from(" ") };
     let mut buttons = Vec::new();
     for (i, (label, choice)) in [
         (tr("Allow"), ConfirmChoice::Allow),
-        (tr("Always allow"), ConfirmChoice::Always),
+        (tr(if compact { "Always" } else { "Always allow" }), ConfirmChoice::Always),
         (tr("Deny"), ConfirmChoice::Deny),
     ]
     .into_iter()
     .enumerate()
     {
         if i > 0 {
-            row.push_str("  ");
+            row.push_str(if compact { " " } else { "  " });
         }
         let from = visible_width(&row) + 1;
         let piece = button(label, choice);
@@ -1310,6 +1292,7 @@ fn append_approval_card(tail: &mut Vec<RenderLine>, gate: &TuiGate, st: &FrameSt
     let hits: Vec<CardHitRow> = buttons
         .into_iter()
         .map(|hit| CardHitRow { at: button_at, ..hit })
+        .chain(review_hit)
         .collect();
 
     let input_line_idx = tail.len();
@@ -1426,7 +1409,7 @@ fn append_question_card(tail: &mut Vec<RenderLine>, req: &QuestionRequest, quest
             let at = tail.len();
             tail.push((
                 LineKind::System,
-                pad_box_row(&format!("  {write_ptr} {colour}{write_num}. Something else: just type it\x1b[0m"), width),
+                pad_box_row(&format!("  {write_ptr} {colour}{write_num}. {}\x1b[0m", tr("Something else: just type it")), width),
             ));
             hits.push(CardHitRow { at, from: 1, to: width.saturating_sub(1), hit: CardHit::Write });
             let numbers = format!("1-{write_num}");
@@ -1476,17 +1459,17 @@ fn append_composer(
     st: &FrameState<'_>,
     width: usize,
     height: u16,
-    _t: u64,
+    t: u64,
     border_color: &str,
     joined: bool,
-) -> (usize, Option<u16>) {
+) -> (usize, Option<u16>, Zone) {
     let inner_w = width.saturating_sub(2);
     let reset = "\x1b[0m";
+    let mut effort = None;
     if !joined {
-        tail.push((
-            LineKind::System,
-            format!("{border_color}╭{}╮{reset}", "─".repeat(inner_w)),
-        ));
+        let (edge, hit) = dock::edge(st, width, border_color, t);
+        tail.push((LineKind::System, edge));
+        effort = hit;
     }
 
     // Attachments go above the line they go with.
@@ -1525,14 +1508,9 @@ fn append_composer(
             })
             .collect()
     } else if st.input.is_empty() {
-        vec![if let Some(prefill) = st.prefill_status {
-            format!(" {prompt_styled}  {prefill}")
-        } else if st.running {
-            // What the agent is at, in the language of the interface; the
-            // label itself stays English for the tests that pin it.
-            let what = st.turn_phase.map_or_else(|| flashagent_tui::i18n::tr("Working on task").to_string(), |p| flashagent_tui::i18n::tr(p.label().as_str()).to_string());
-            let colour = if matches!(st.turn_phase, Some(TurnPhase::Stopping)) { "\x1b[38;2;230;110;95m" } else { "\x1b[38;2;135;130;125m" };
-            format!(" {prompt_styled} {colour}{what}…\x1b[0m")
+        vec![if st.running {
+            let placeholder = if width >= 52 { tr("Send a clarification while I work…") } else { tr("Steer this turn…") };
+            format!(" {prompt_styled}  \x1b[38;2;160;155;145m{placeholder}\x1b[0m")
         } else if let Some(sug) = st.suggested_prompt {
             format!(" {prompt_styled}  \x1b[38;2;155;160;175m{sug}\x1b[0m  {}", key_hints(&[("→", "use")], width))
         } else if !st.attachments.is_empty() {
@@ -1587,7 +1565,7 @@ fn append_composer(
         LineKind::System,
         format!("{border_color}╰{}╯{reset}", "─".repeat(inner_w)),
     ));
-    (input_line_idx, text_cursor)
+    (input_line_idx, text_cursor, effort)
 }
 
 fn append_channel_card(tail: &mut Vec<RenderLine>, st: &FrameState<'_>, width: usize, inner_w: usize, t: u64, joined: bool) -> (usize, Vec<CardHitRow>) {
@@ -1664,7 +1642,7 @@ struct LayoutInputs<'a> {
     /// The cells a just-clicked welcome button, the gauge or the marker keeps
     /// a pressed look on, for a moment.
     zone_flash: Option<(u16, usize, usize)>,
-    /// Rows the command popup takes under the card, when it is open.
+    /// Rows the command popup takes above the composer, when it is open.
     popup_lines: usize,
     /// The live plan for the corner box, when it may draw.
     plan: Option<&'a [flashagent_tools::plan_tool::PlanStep]>,
@@ -1699,8 +1677,8 @@ impl Renderer {
 
         if !st.pending_steers.is_empty() {
             for (steer, _) in st.pending_steers {
-                let suffix = " \x1b[38;2;135;130;125m· steer queued\x1b[0m";
-                let avail = width.saturating_sub(18).max(10);
+                let suffix = format!(" \x1b[38;2;135;130;125m· {}\x1b[0m", tr("steer queued"));
+                let avail = width.saturating_sub(visible_width(&suffix) + 4).max(10);
                 let wrapped = wrap_plain(steer, avail);
                 for (j, chunk) in wrapped.into_iter().enumerate() {
                     let text = if j == 0 {
@@ -1714,8 +1692,8 @@ impl Renderer {
         }
 
         for command in st.queued_commands {
-            let suffix = " \x1b[38;2;135;130;125m· runs when the turn ends\x1b[0m";
-            let shown = flashagent_tui::truncate_middle(command, width.saturating_sub(34).max(10));
+            let suffix = format!(" \x1b[38;2;135;130;125m· {}\x1b[0m", tr("runs when the turn ends"));
+            let shown = flashagent_tui::truncate_middle(command, width.saturating_sub(visible_width(&suffix) + 4).max(10));
             tail.push((LineKind::User, format!(" \x1b[1;38;2;225;175;95m›\x1b[0m \x1b[1;38;2;232;227;218m{shown}\x1b[0m{suffix}")));
         }
 
@@ -1728,14 +1706,18 @@ impl Renderer {
         // lines: without its edges these read as part of the chat, and the eye
         // has to work out that they are not what was said.
         let box_t = anim::now_ms();
-        let box_rows = work_box(
+        let box_rows = if gate.pending_id().is_some() || question_gate.pending().is_some() || overlay.is_some() {
+            Vec::new()
+        } else {
+            work_box(
             st.agent_rows,
             st.agent_expanded,
             st.agent_details,
             st.background_rows,
             width,
             box_t,
-        );
+            )
+        };
         // The rows a click may land on start under the box's own top edge. Kept
         // as a tail index: the box goes into the pinned block, whose rows the
         // composer under it shares, and `card_start` below is what turns this
@@ -1765,6 +1747,13 @@ impl Renderer {
         // screen: the box is what the user is working next to.
         let card_start = tail.len();
         tail.extend(box_rows);
+        // Completion grows upwards. Typing another character must not move
+        // the cursor down a different number of rows with each match count.
+        let popup_start = tail.len();
+        if let Some(ac) = autocomplete {
+            tail.extend(ac.render_in(width, (height as usize).saturating_sub(5)));
+        }
+        let popup_lines = tail.len() - popup_start;
         // Where the card itself starts, one row set below the box's own top edge.
         // Painting, unfolding and trimming act on the card and leave the box be.
         let paint_start = tail.len();
@@ -1822,6 +1811,9 @@ impl Renderer {
             let composer = append_composer(&mut tail, &st, width, height, t, &border_color, joined);
             input_line_idx = composer.0;
             text_cursor = composer.1;
+            if let Some((from, to)) = composer.2 {
+                card_hits.push(CardHitRow { at: paint_start, from, to, hit: CardHit::Effort });
+            }
         }
 
         // The sides of a boxed card match its top and bottom.
@@ -1842,13 +1834,6 @@ impl Renderer {
             .map(|hit| CardHitRow { at: hit.at - paint_start, ..hit })
             .collect();
 
-        if let Some(ac) = autocomplete {
-            tail.extend(ac.render(width));
-        }
-        // The popup sits between the card and the footer; its rows are what a
-        // click above the composer may reach.
-        let popup_lines = if autocomplete.is_some() { tail.len().saturating_sub(paint_start + card_drawn) } else { 0 };
-
         // Two footer lines: hints and context status.
         let shown = FooterVisibility {
             approval: gate.pending().is_some(),
@@ -1856,7 +1841,18 @@ impl Renderer {
             overlay: overlay.is_some(),
             autocomplete: autocomplete.is_some(),
         };
-        tail.push((LineKind::System, footer_hint(shown, &st, width, t)));
+        // Centre a panel on an empty launcher. Its hit targets, close
+        // button and wheel all use the same shifted card coordinates.
+        let panel_open = matches!(card_key, CardKey::Overlay(_));
+        let hint = footer_hint(shown, &st, width);
+        if panel_open && chat.welcome_len() > 0 && !joined {
+            let occupied = tail.len() - card_start + settled.len().saturating_sub(chat.welcome_len()) + card_start + 2;
+            let pad = (height as usize).saturating_sub(occupied) / 2;
+            tail.extend(std::iter::repeat_n((LineKind::System, String::new()), pad));
+        }
+        if !hint.is_empty() || !panel_open || height >= 17 {
+            tail.push((LineKind::System, hint));
+        }
         let awaiting_user = gate.pending().is_some() || question_gate.pending().is_some();
         let (status_row, gauge_vis, mode_cols, provider_cols, model_cols) = footer_status(width, context_usage, &st, awaiting_user);
         tail.push((LineKind::System, status_row));
@@ -1934,7 +1930,11 @@ impl Renderer {
     let chat_room = height.saturating_sub(bottom.len());
     // The chat is anchored to the bottom: the rows above the room are not
     // drawn at all, and the card's first row moves up by that many.
-    let chat_skipped = chat_len.saturating_sub(chat_room);
+    // The launcher is one object. When an overlay would cut through it,
+    // hide it as a whole and keep all notices beneath it accessible.
+    let clipped = chat_len.saturating_sub(chat_room);
+    let hidden_home = if clipped > 0 || matches!(card_key, CardKey::Overlay(_)) { welcome_lines.min(chat_len) } else { 0 };
+    let chat_skipped = clipped.max(hidden_home);
     let growth = chat_len.saturating_sub(self.total_lines);
     let old_room = self.chat_view.1.saturating_add(usize::from(self.scroll_offset > 0));
     if self.scroll_offset > 0 {
@@ -1951,7 +1951,7 @@ impl Renderer {
     // that line there is nothing to read back into: the view is pinned, and an
     // accepted offset that changes nothing on screen is an offset the user cannot
     // undo by scrolling.
-    self.max_scroll = scroll_max(chat_len, chat_room);
+    self.max_scroll = scroll_max(chat_len - hidden_home, chat_room);
     self.scroll_offset = self.scroll_offset.min(self.max_scroll);
 
     // Every row gets its kind's colour, restored after each reset inside it,
@@ -1962,73 +1962,65 @@ impl Renderer {
         format!("{prefix}{}\x1b[39m", restore_line_color(&clip_ansi(text, width), &prefix))
     };
     let chat = || settled.iter().chain(tail[..card_start].iter());
-    let mut first_chat_row = chat_len.saturating_sub(chat_room);
+    let mut first_chat_row = chat_skipped;
     let mut rows: Vec<String> = if self.scroll_offset > 0 && chat_room > 1 {
         let end = chat_len - self.scroll_offset;
-        let start = end.saturating_sub(chat_room - 1);
+        let start = end.saturating_sub(chat_room - 1).max(hidden_home);
         first_chat_row = start;
         let mut rows: Vec<String> = chat().skip(start).take(end - start).map(styled).collect();
         // The last row of the conversation, and with the box pinned directly
         // under it that is also the row directly above the box -- the same
         // place, so it says there is more above the block the user works in,
         // not above some composer floating in the middle of the chat.
-        let marker = format!(
-            " \x1b[38;2;95;90;85m── \x1b[38;2;225;175;95m↓ {} below\x1b[38;2;95;90;85m · click or End to return ──\x1b[0m",
+        let count = if flashagent_tui::i18n::current() == flashagent_tui::i18n::Lang::Russian {
+            flashagent_tui::plural(self.scroll_offset, "line", "lines")
+        } else {
             flashagent_tui::plural(self.scroll_offset, "more line", "more lines")
+        };
+        let below = tr_fill("{count} below", &[("count", &count)]);
+        let back = if width >= visible_width(&below) + 36 { tr("click or End to return") } else { tr("End to return") };
+        let marker = format!(
+            " \x1b[38;2;95;90;85m── \x1b[38;2;225;175;95m↓ {below}\x1b[38;2;160;155;145m · {back} ──\x1b[0m"
         );
         rows.push(marker);
         rows
     } else {
-        // Anchored: the end of the conversation right above the composer, or, while
-        // it is short, the composer right under it.
         chat().skip(chat_skipped).map(styled).collect()
     };
     let chat_rows = rows.len();
-    rows.extend(bottom.iter().map(styled));
-    // A composer taller than the screen keeps its end, where the typing is.
-    let cut = rows.len().saturating_sub(height);
-    rows.drain(..cut);
-    // The conversation starts at the top and grows downward; the prompt sits
-    // under the last line, where the eye already is. Blank space at the bottom
-    // belongs to the terminal, not to a composer pushed away from the text.
-    let pad = 0usize;
-    self.top_pad = pad;
-    // The "more lines below" marker is the conversation's last painted row;
-    // whatever the screen cut from the top, that is where a click finds it.
-    self.scroll_marker = (self.scroll_offset > 0).then(|| pad + chat_rows.saturating_sub(1).saturating_sub(cut));
+    // The dock always ends at the last screen row. A short conversation
+    // grows downwards without shifting earlier lines. The first screen
+    // centres its launcher in the space above the dock.
+    let spare = chat_room.saturating_sub(chat_rows);
+    self.top_pad = if welcome_lines > 0 && hidden_home == 0 { spare / 2 } else { 0 };
+    if self.top_pad != 0 {
+        rows.splice(..0, std::iter::repeat_n(String::new(), self.top_pad));
+    }
+    rows.resize_with(chat_room, String::new);
+    let cut = bottom.len().saturating_sub(height);
+    rows.extend(bottom.iter().skip(cut).map(styled));
+    self.scroll_marker = (self.scroll_offset > 0).then(|| self.top_pad + chat_rows.saturating_sub(1));
     let scrolled_marker = usize::from(self.scroll_offset > 0);
-    self.chat_view = (first_chat_row + cut, chat_rows.saturating_sub(scrolled_marker).saturating_sub(cut));
-    self.chat_rows_on_screen = chat_rows.saturating_sub(cut);
+    self.chat_view = (first_chat_row, chat_rows.saturating_sub(scrolled_marker));
+    self.chat_rows_on_screen = chat_rows;
     self.screen_width = width;
-    // Where the open overlay's card begins on screen, for clicks. The rows
-    // on screen are the chat first (which already holds everything of the
-    // tail up to `card_start`, the blank separator included) and the bottom
-    // block after it, so the card's first line sits at the chat's end, moved
-    // down by whatever the work box above it took, and up by whatever the
-    // screen cut from the top. Measured against a real screen, a row that
-    // counts the tail before the card twice lands one line low, and every
-    // click and hover on the card answers one row beneath the pointer.
-    let card_first_abs = (settled.len() + paint_start).saturating_sub(chat_skipped);
-    let (top, first) = match card_first_abs.checked_sub(cut) {
-        Some(top) => (pad + top, 0),
-        None => (pad, cut - card_first_abs),
+    // All interactive parts share the same conversion from a tail index to
+    // a screen row. A very short window can cut the head of the dock off.
+    let dock_row = |index: usize| {
+        index.checked_sub(card_start + cut).map(|row| chat_room + row)
     };
-    let card_drawn_on_screen = card_lines.len();
+    let placement = |index: usize| {
+        (dock_row(index).unwrap_or(0), (card_start + cut).saturating_sub(index))
+    };
+    let (top, first) = placement(paint_start);
     self.card_rows = Some(CardRows {
         top,
         first,
         lines: card_lines,
     });
-    // The command popup follows the card block: its first screen row is the
-    // card's last one plus one, and whatever the screen cut from the top took
-    // some of its rows with it.
     self.popup_rows = (popup_lines > 0).then(|| {
-        let popup_first_abs = card_first_abs + card_drawn_on_screen;
-        PopupRows {
-            top: pad + popup_first_abs.saturating_sub(cut),
-            skipped: cut.saturating_sub(popup_first_abs),
-            count: popup_lines,
-        }
+        let (top, skipped) = placement(paint_start - popup_lines);
+        PopupRows { top, skipped, count: popup_lines }
     });
     // The ✕ lives on the card's first row, which a card taller than the screen
     // takes off the top: a corner nobody can reach is not a button.
@@ -2045,13 +2037,12 @@ impl Renderer {
     if let Some((row, col)) = hover_chat {
         // The pointer names a screen row; the transcript counts from the top
         // of its own block, which sits under the blank rows.
-        let r = (row as usize).saturating_sub(self.top_pad);
-        if r < self.chat_rows_on_screen && (row as usize) < rows.len() {
+        if let Some(chat_row) = self.chat_row_at(row).filter(|_| (row as usize) < rows.len()) {
             // A welcome-card button lights exactly its own cells; a thought
             // or tool call lights its whole row.
-            if let Some((from, to)) = (zone_at)(self.chat_view.0 + r, col as usize) {
+            if let Some((from, to)) = (zone_at)(chat_row, col as usize) {
                 rows[row as usize] = flashagent_tui::style_span(&rows[row as usize], from, to, "\x1b[48;2;38;36;33m", "\x1b[49m");
-            } else if (owner_at)(self.chat_view.0 + r).is_some() {
+            } else if (owner_at)(chat_row).is_some() {
                 rows[row as usize] = flashagent_tui::style_span(&rows[row as usize], 0, width, "\x1b[48;2;38;36;33m", "\x1b[49m");
             }
         }
@@ -2133,11 +2124,11 @@ impl Renderer {
     // now lives in the bottom block, so its row is counted from where the block
     // starts on screen -- the rows under the box belong to no child.
     if let Some(first) = self.agent_first {
-        let base = chat_rows + first - card_start;
+        let base = first;
         let mut opened = 0usize;
         for (i, (id, _)) in self.agent_plan.iter().enumerate() {
             let at = base + i + opened;
-            if let Some(screen) = at.checked_sub(cut).map(|row| row + pad) {
+            if let Some(screen) = dock_row(at) {
                 self.agent_screen.push((screen, id.clone()));
             }
             if self.agent_open.contains(id) {
@@ -2148,7 +2139,7 @@ impl Renderer {
     // The terminal's cursor is shown only where text is typed; cards and menus
     // mark their own choice.
     let cursor = text_cursor.and_then(|col| {
-        let row = (chat_rows + input_line_idx.checked_sub(card_start)?).checked_sub(cut).map(|row| row + pad)?;
+        let row = dock_row(input_line_idx)?;
         Some((row as u16, col))
     });
     // The plan's box rides the screen's top-right corner when the room
@@ -2169,10 +2160,17 @@ impl Renderer {
             // box stands under it instead of over it, and when the card is
             // scrolled away the box returns to the very top.
             let welcome_bottom = welcome_lines.saturating_sub(self.chat_view.0);
-            let top = welcome_bottom.min(rows.len());
-            if top + box_h <= self.chat_rows_on_screen && top + box_h <= rows.len() {
+            let first = (self.top_pad + welcome_bottom).min(rows.len());
+            // Never replace the end of a message with the plan. Walk down
+            // to a free rectangle, or leave just the inline plan summary.
+            let top = (first..chat_room).find(|&start| {
+                start + box_h <= chat_room && rows[start..start + box_h].iter().all(|row| {
+                    visible_width(flashagent_tui::strip_ansi(row).trim_end()) <= from
+                })
+            });
+            if let Some(top) = top {
                 let done = plan.iter().filter(|s| s.status == PlanStatus::Completed).count();
-                let title = format!(" Plan · {done}/{} ", plan.len());
+                let title = format!(" {} · {done}/{} ", tr("Plan"), plan.len());
                 // The borders and the interior add up to one width: the header
                 // gives its line its dashes, every step row pads its text, and
                 // the bottom closes at the same cell. Three parts measured
@@ -2352,7 +2350,17 @@ fn with_close_button(line: &mut String, hover: Option<(usize, u16)>) -> Option<u
 impl App {
     pub(crate) fn draw(&mut self, cx: &LoopCtx<'_>, autocomplete: Option<&AutocompletePopup>) {
         anim::set_enabled(self.config.animations);
-        self.chat.set_awaiting_user(cx.gate.pending().is_some() || cx.question_gate.pending().is_some());
+        let effort = self.dock_effort(cx.source);
+        let run = self.persistent_run.as_ref().filter(|_| self.running);
+        let task_caption = run.map(persistent::Run::caption);
+        let task_activity = run.and_then(persistent::Run::activity);
+        let approval_id = cx.gate.pending_id();
+        if self.approval_review.id != approval_id {
+            self.confirm_select = ConfirmSelect::new();
+            self.approval_review = ApprovalReview::default();
+            self.approval_review.id = approval_id;
+        }
+        self.chat.set_awaiting_user(approval_id.is_some() || cx.question_gate.pending().is_some());
         self.show_progress(cx);
         // Read every frame, so leaving settings without saving restores the theme;
         // while Settings is open, the theme picked there is the one shown.
@@ -2480,7 +2488,7 @@ impl App {
                 };
                 let hover_chat = self
                     .mouse_at
-                    .filter(|(row, _)| (*row as usize) < self.renderer.chat_rows_on_screen);
+                    .filter(|(row, _)| self.renderer.chat_row_at(*row).is_some());
                 // The corner box holds the plan while it is alive: something
                 // still to do, and not sent away by hand.
                 let plan = (!self.plan.is_empty()
@@ -2509,6 +2517,12 @@ impl App {
                     plan,
                 cost_display: cost_display.as_deref(),
                 input: &self.input,
+                project: &self.cwd_display,
+                effort: &effort,
+                task_caption: task_caption.as_deref(),
+                task_activity: task_activity.as_deref(),
+                home: self.chat.welcome_len() > 0 && self.overlay.is_none() && !self.running && autocomplete.is_none(),
+                list_unavailable: self.announced_mood == MascotMood::Offline,
                 provider: (status_prov.as_str(), status_model.as_str()),
                 history_search: self
                     .history_search
@@ -2526,6 +2540,7 @@ impl App {
                 draft_acceptance: draft.as_deref().filter(|_| config.show_tokens),
                 turn_tokens: config.show_tokens.then(|| self.turn_token_phrase()).flatten(),
                 confirm_selection: self.confirm_select.choice(),
+                review: &self.approval_review,
                 question_state: Some(&self.question_ui_state),
                 custom_placeholder: self.custom_placeholder.as_deref(),
                 suggested_prompt: self.suggested_prompt.as_deref(),
@@ -2575,7 +2590,7 @@ impl App {
         // rather than added to a number the context bar can never reach.
         let mut phrase = String::new();
         if out > 0 {
-            phrase.push_str(&format!("{} out", flashagent_tui::goal::human_count(out as i64)));
+            phrase.push_str(&format!("{} {}", flashagent_tui::goal::human_count(out as i64), tr("out")));
         }
         if agents > 0 {
             if !phrase.is_empty() {
@@ -2913,9 +2928,19 @@ mod footer_tests {
         let cells = |(from, to): (usize, usize)| plain[from..to].iter().collect::<String>();
         assert_eq!(cells(provider_cols.expect("the provider names its cells on a wide row")), "Default", "{plain:?}");
         assert_eq!(cells(model_cols.expect("the model names its cells")), "mock-model", "{plain:?}");
-        // A row that had to clip names no cells: a half name is no button.
-        let (provider_cols, model_cols) = status_name_zones(60, &left, "Default", "mock-model", visible_width(gauge));
-        assert!(provider_cols.is_none() && model_cols.is_none());
+        // Each complete name still acts as its button, even when the other
+        // one no longer fits. Check the actual glyphs at each width.
+        for width in 32..=120 {
+            let (row, gauge_width) = fit_status_row(width, &left, &format_provider("Default", "mock-model"), gauge);
+            let (p, m) = status_name_zones(width, &left, "Default", "mock-model", gauge_width);
+            let plain = flashagent_tui::strip_ansi(&row);
+            for (name, zone) in [("Default", p), ("mock-model", m)] {
+                assert_eq!(zone.is_some(), plain.contains(name), "{width}: {plain:?}");
+                if let Some((from, to)) = zone {
+                    assert_eq!(plain.chars().skip(from).take(to - from).collect::<String>(), name);
+                }
+            }
+        }
     }
 
     #[test]
