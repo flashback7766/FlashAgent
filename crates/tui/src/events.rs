@@ -696,13 +696,13 @@ impl App {
         match e {
             LoopEvent::TurnDelta(text) => {
                 let added = self.token_tracker.on_delta(text);
-                self.context_usage.assistant_tokens = self.context_usage.assistant_tokens.saturating_add(added);
+                self.context_usage.assistant_tokens = self.context_usage.assistant_tokens.saturating_add_signed(added);
                 self.turn_outcome.answer_chars += text.chars().count();
                 self.turn_phase = TurnPhase::Writing;
             }
             LoopEvent::ReasoningDelta(text) => {
-                let added = self.token_tracker.on_delta(text);
-                self.context_usage.reasoning_tokens = self.context_usage.reasoning_tokens.saturating_add(added);
+                let added = self.token_tracker.on_stream_delta(text, true);
+                self.context_usage.reasoning_tokens = self.context_usage.reasoning_tokens.saturating_add_signed(added);
                 self.turn_outcome.reasoning_chars += text.chars().count();
                 self.turn_phase = TurnPhase::Thinking;
             }

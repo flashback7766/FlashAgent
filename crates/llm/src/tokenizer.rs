@@ -1,7 +1,10 @@
 //! Token estimates for the model a request is sent to.
 //!
 //! The UI, schema budgets and compaction use [`count_tokens`]. Known older
-//! OpenAI families use `cl100k_base`; newer and other models use `o200k_base`.
+//! OpenAI families use `cl100k_base`; newer OpenAI and unknown models use `o200k_base`.
+//! Qwen4 models use the embedded GGUF byte BPE.
+mod qwen4;
+pub use qwen4::StreamCount;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,6 +35,7 @@ fn table_for(model: &str) -> Option<&'static CoreBPE> {
 }
 
 fn table_count(model: &str, text: &str) -> usize {
+    if qwen4::matches(model) { return qwen4::count(text); }
     if text.is_empty() {
         return 0;
     }

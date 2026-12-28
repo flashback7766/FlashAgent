@@ -23,7 +23,9 @@ pub(crate) struct TokenTracker {
     /// The children's total across the whole session, so a new turn counts only
     /// what its children produced after it started.
     pub(crate) subagent_seen: usize,
-    pub(crate) window: std::collections::VecDeque<(std::time::Instant, usize)>,
+    pub(crate) window: std::collections::VecDeque<(std::time::Instant, isize)>,
+    stream: flashagent_llm::tokenizer::StreamCount,
+    reasoning_stream: bool,
     /// The share of the prompt the last turn read from the server's cache. It
     /// describes that turn and nothing else: kept into the next one it turned a
     /// cold prompt into a borrowed cache hit, and that figure was recorded as a
@@ -69,6 +71,8 @@ impl TokenTracker {
             subagent_tokens: 0,
             subagent_seen: 0,
             window: std::collections::VecDeque::new(),
+            stream: Default::default(),
+            reasoning_stream: false,
             last_f_keep: None,
             reported_usage: false,
             request_text: String::new(),
@@ -96,6 +100,7 @@ impl TokenTracker {
         // turn, and only what it produces from here belongs to this one.
         self.subagent_tokens = 0;
         self.window.clear();
+        self.stream.reset();
         // The previous turn's cache share says nothing about this prompt. Carried
         // over it made a cold start look like a nearly-free prefill, live and in
         // the learned prefill stats, before the server reported the real one.
@@ -151,19 +156,25 @@ impl TokenTracker {
         }
     }
 
-    pub(crate) fn on_delta(&mut self, text: &str) -> usize {
+    pub(crate) fn on_delta(&mut self, text: &str) -> isize {
+        self.on_stream_delta(text, false)
+    }
+
+    pub(crate) fn on_stream_delta(&mut self, text: &str, reasoning: bool) -> isize {
         if text.is_empty() {
             return 0;
         }
         self.request_text.push_str(text);
         let now = std::time::Instant::now();
         self.on_first_output();
-        // Count only the incoming delta (O(delta) instead of O(T^2) over the whole request_text).
-        // Server `Usage` reconciles the exact per-request completion total when it arrives.
-        let added = flashagent_llm::count_tokens(&self.model, text);
-        self.request_tokens = self.request_tokens.saturating_add(added);
-        self.turn_retained_tokens = self.turn_retained_tokens.saturating_add(added);
-        self.total_model_tokens = self.total_model_tokens.saturating_add(added);
+        if self.reasoning_stream != reasoning {
+            self.stream.reset();
+            self.reasoning_stream = reasoning;
+        }
+        let added = self.stream.push(&self.model, text);
+        self.request_tokens = self.request_tokens.saturating_add_signed(added);
+        self.turn_retained_tokens = self.turn_retained_tokens.saturating_add_signed(added);
+        self.total_model_tokens = self.total_model_tokens.saturating_add_signed(added);
         self.window.push_back((now, added));
         added
     }
@@ -228,6 +239,7 @@ impl TokenTracker {
         self.first_token_time = None;
         self.turn_start_time = Some(std::time::Instant::now());
         self.window.clear();
+        self.stream.reset();
         self.last_f_keep = None;
     }
 
@@ -239,6 +251,7 @@ impl TokenTracker {
         self.last_ttft = None;
         self.last_prefill_speed = None;
         self.window.clear();
+        self.stream.reset();
     }
 
     /// A tool call's name and arguments. Where the server prices the request it
@@ -261,8 +274,11 @@ impl TokenTracker {
             self.turn_retained_tokens = self.turn_retained_tokens.saturating_add(added);
             return;
         }
+        self.stream.reset();
         self.on_delta(name);
+        self.stream.reset();
         self.on_delta(args_json);
+        self.stream.reset();
     }
 
     /// What every child has produced this session, so the turn can count the
@@ -332,10 +348,10 @@ impl TokenTracker {
             return 0.0;
         }
 
-        let sum: usize = self.window.iter().map(|(_, n)| *n).sum();
+        let sum: isize = self.window.iter().map(|(_, n)| *n).sum();
         let earliest = self.window.front().map(|(t, _)| *t).unwrap_or(now);
         let dt = now.duration_since(earliest).as_secs_f64().max(0.25);
-        sum as f64 / dt
+        sum.max(0) as f64 / dt
     }
 
     pub(crate) fn live_prefill_status(&self, nearby: bool) -> Option<String> {
@@ -384,6 +400,24 @@ impl TokenTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_stream_keeps_fields_and_requests_separate() {
+        let model = "Qwen4 Thinking Adapted FFI";
+        let mut t = TokenTracker::new(model.into());
+        t.on_turn_start(model.into(), 0);
+        for part in ["<", "thi", "nk", ">"] {
+            t.on_stream_delta(part, true);
+        }
+        assert_eq!(t.request_tokens, 1);
+        for part in ["При", "вет", ", мир!"] { t.on_delta(part); }
+        assert_eq!(t.request_tokens, 7);
+        assert_eq!(t.window.iter().map(|(_, v)| v).sum::<isize>(), 7);
+        t.on_request_start();
+        t.on_delta("12345");
+        assert_eq!(t.request_tokens, 5);
+        assert_eq!(t.total_model_tokens, 12);
+    }
 
     #[tokio::test]
     async fn responses_wire_calibrates_raw_output_before_ui_transformations() {
