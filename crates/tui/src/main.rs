@@ -2328,6 +2328,8 @@ async fn run_app(ctx: AppContext) -> Result<SaveOutcome> {
     let prompt_reasoning = model_reasoning_supported(&w.source, &ctx.model);
     let prompt_detail = flashagent_core::PromptDetail::auto(prompt_local, ctx.context_capacity, &ctx.config.prompt_detail);
     let system_prompt_config = SystemPromptConfig::new()
+        .with_interactive_chat()
+        .with_plan_tool(has_tool("plan"))
         .with_detail(prompt_detail)
         .with_reasoning(prompt_reasoning)
         .with_local(prompt_local)
@@ -2909,6 +2911,7 @@ async fn run_headless_prompt(
         .active_orchestrator_preset()
         .map(|_| flashagent_core::OrchestratorPromptRole::Planner);
     let prompt_config = SystemPromptConfig::new()
+        .with_plan_tool(has_tool("plan"))
         .with_detail(detail)
         .with_reasoning(reasoning)
         .with_local(local)

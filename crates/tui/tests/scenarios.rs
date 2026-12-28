@@ -4829,6 +4829,55 @@ fn esc_sends_the_plan_box_away_and_the_next_call_brings_it_back() {
 
 
 #[test]
+fn swift_updates_survive_tool_progress_and_replay_in_the_same_step() {
+    let model = "Qwen4 Thinking Adapted FFI";
+    let update = "Порог задан дважды. Сверю второй файл.";
+    let server = MockServer::start_with_model(model, vec![
+        Reply::ToolCall { name: "read".into(), arguments: serde_json::json!({"path":"limits.txt"}) },
+        Reply::WithUpdate {
+            text: update.into(), name: "read".into(), arguments: serde_json::json!({"path":"local.txt"}),
+        },
+        Reply::Held { before: "Comparison complete.".into(), after: " Both are 42.".into() },
+    ]);
+    server.report_flash_inference();
+    let home = Home::new();
+    for file in ["limits.txt", "local.txt"] {
+        std::fs::write(home.work().join(file), "limit=42\n").unwrap();
+    }
+    let term = ready_with(&home, &server, serde_json::json!({
+        "model":model, "thinking_effort":"max", "disabled_tools":["plan"]
+    }));
+    term.type_text("Compare the limits");
+    term.send(ENTER);
+    let live = term.wait_for("Comparison complete.", WAIT);
+    assert_eq!(live.matches(update).count(), 1, "{live}");
+    server.release();
+    term.wait_for("Both are 42.", WAIT);
+    let folded = term.wait_for("› Worked for", WAIT);
+    assert!(!folded.contains(update), "{folded}");
+    let (row, col) = term.find_on_screen("› Worked for").unwrap();
+    term.click(row, col);
+    let open = term.wait_for(update, WAIT);
+    assert_eq!(open.matches(update).count(), 1, "{open}");
+    assert!(open.find("limits.txt").unwrap() < open.find(update).unwrap());
+    assert!(open.find(update).unwrap() < open.find("local.txt").unwrap());
+    let turns = server.turns();
+    assert_eq!(turns.len(), 3, "no separate request for commentary");
+    let history = turns[2].body["messages"].as_array().unwrap();
+    let step = history.iter().find(|m| m["content"] == update).unwrap();
+    assert_eq!(step["role"], "assistant");
+    assert_eq!(step["tool_calls"][0]["function"]["name"], "read");
+    let system = history[0]["content"].as_str().unwrap();
+    assert!(system.contains("PROGRESS UPDATES:"), "{system}");
+    assert!(!system.contains("call silently") && !system.contains("with plan"));
+    for turn in &turns {
+        assert!(!turn.body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "plan"));
+        assert_eq!(turn.body["flashinference_tool_progress"], true);
+        assert_eq!(turn.body["messages"][0], history[0]);
+    }
+}
+
+#[test]
 fn persistent_goal_keeps_permissions_and_hands_back_effort() {
     let server = MockServer::start(vec![
         shell_call("touch forbidden.txt"), Reply::Text("Denied as requested.".into()),

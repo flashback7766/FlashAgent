@@ -2027,6 +2027,7 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
             subagents_available: false,
             ask_user_available: true,
             plan_available,
+            interactive_chat: false,
             tgbot_mode: profile.is_some(),
             goal_mode: false,
             detail,

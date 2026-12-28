@@ -3,21 +3,22 @@ use flashagent_tui::i18n::{tr, tr_fill};
 
 /// The tools the prompt talks about, and whether they are on offer.
 ///
-/// The prompt describes `agent` and `user_interaction`, and the owner can
-/// switch either off. A prompt that describes a tool the model was not
+/// The owner can switch off delegation, questions and planning.
+/// A prompt that describes a tool the model was not
 /// offered sends it looking for something that is not there, and a turn is
 /// spent on the refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OfferedTools {
     pub subagents: bool,
     pub ask_user: bool,
+    pub plan: bool,
 }
 
 impl OfferedTools {
     /// What the model can call right now.
     pub(crate) fn from_specs(specs: &[flashagent_llm::ToolSpec]) -> Self {
         let has = |name: &str| specs.iter().any(|s| s.name == name);
-        Self { subagents: has("agent"), ask_user: has("user_interaction") }
+        Self { subagents: has("agent"), ask_user: has("user_interaction"), plan: has("plan") }
     }
 }
 
@@ -162,6 +163,7 @@ impl App {
             || self.prompt_config.effort.as_deref() != Some(self.current_effort.as_str())
             || self.prompt_config.subagents_available != offered.subagents
             || self.prompt_config.ask_user_available != offered.ask_user
+            || self.prompt_config.plan_available != offered.plan
             || self.prompt_config.orchestrator_role != orch_role
         {
             self.prompt_config = self
@@ -171,6 +173,7 @@ impl App {
                 .with_effort(&self.current_effort)
                 .with_subagents(offered.subagents)
                 .with_ask_user(offered.ask_user)
+                .with_plan_tool(offered.plan)
                 .with_orchestrator_role(orch_role);
             self.apply_personality();
         }

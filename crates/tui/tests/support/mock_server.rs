@@ -15,6 +15,9 @@ pub enum Reply {
     /// Streamed a word at a time.
     Text(String),
     ToolCall { name: String, arguments: serde_json::Value },
+    /// FlashInference streams public text, a preparation signal and the call
+    /// in separate frames of one assistant response.
+    WithUpdate { text: String, name: String, arguments: serde_json::Value },
     /// For a turn still running when the scenario acts.
     Slow { text: String, per_word: Duration },
     /// Cut off at the output limit (`finish_reason: length`).
@@ -340,6 +343,7 @@ fn serve(
             Reply::Text(t) | Reply::Slow { text: t, .. } | Reply::Cut(t) => t.clone(),
             Reply::Held { before, after } => format!("{before}{after}"),
             Reply::ToolCall { .. } => String::new(),
+            Reply::WithUpdate { text, .. } => text.clone(),
         };
         return json(&mut out, &serde_json::json!({
             "choices": [ { "message": { "role": "assistant", "content": text }, "finish_reason": "stop" } ],
@@ -349,6 +353,17 @@ fn serve(
 
     out.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")?;
     let chunk = |out: &mut TcpStream, v: serde_json::Value| out.write_all(format!("data: {v}\n\n").as_bytes());
+    if let Reply::WithUpdate { text, name, .. } = &reply {
+        for word in words(text) {
+            chunk(&mut out, serde_json::json!({"choices":[{"delta":{"content":word}}]}))?;
+        }
+        for progress in [serde_json::json!({"name":name,"bytes":58}), serde_json::Value::Null] {
+            chunk(&mut out, serde_json::json!({
+                "choices":[{"index":0,"delta":{},"finish_reason":null}],
+                "flashinference":{"tool_progress":progress}
+            }))?;
+        }
+    }
     match reply {
         Reply::Text(text) => {
             for word in words(&text) {
@@ -388,7 +403,7 @@ fn serve(
             }
             chunk(&mut out, serde_json::json!({ "choices": [ { "delta": {}, "finish_reason": "length" } ] }))?;
         }
-        Reply::ToolCall { name, arguments } => {
+        Reply::WithUpdate { name, arguments, .. } | Reply::ToolCall { name, arguments } => {
             chunk(&mut out, serde_json::json!({ "choices": [ { "delta": { "tool_calls": [ {
                 "index": 0, "id": "call_1", "type": "function",
                 "function": { "name": name, "arguments": arguments.to_string() }
