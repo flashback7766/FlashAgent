@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 flashagent-core = { path = "../../crates/core" }
 flashagent-llm = { path = "../../crates/llm" }
+flashagent-svc = { path = "../../crates/svc" }
 flashagent-tools = { path = "../../crates/tools" }
 flashagent-tui = { path = "../../crates/tui" }
 async-trait = "0.1"

@@ -1,4 +1,4 @@
-//! Standalone FlashAgent Mobile native engine (`b800`).
+//! Standalone FlashAgent Mobile native engine.
 //! One request per Android socketpair connection. Closing the socket cancels the turn.
 #![recursion_limit = "256"]
 use async_trait::async_trait;
@@ -115,6 +115,7 @@ struct History {
 #[derive(Clone, Deserialize)]
 struct Request {
     op: String,
+    update_channel: Option<String>,
     home: Option<PathBuf>,
     workspace: Option<PathBuf>,
     #[serde(default)]
@@ -280,13 +281,30 @@ async fn reply(
                 json!({
                     "info": {
                         "engine": "flashagent-core",
-                        "version": "b800",
+                        "version": flashagent_svc::updater::current_version(),
                         "crateVersion": env!("CARGO_PKG_VERSION"),
                         "sandbox": r.sandbox.active(),
                     }
                 }),
             )
             .await;
+        }
+        "check_apk" => {
+            use flashagent_svc::{Version, updater::{self, UpdateChannel}};
+            let channel = match r.update_channel.as_deref() {
+                Some(ch) if ch.eq_ignore_ascii_case("stable") => UpdateChannel::Stable,
+                Some(ch) if ch.eq_ignore_ascii_case("beta") => UpdateChannel::Beta,
+                _ => return emit(&mut w, json!({"error":"settings"})).await,
+            };
+            let current = Version::parse(updater::current_version());
+            let result = match (current, updater::newest_apk(channel).await) {
+                (Some(installed), Ok(Some(latest))) => json!({"info":{
+                    "latest":latest.to_string(), "newer":latest > installed
+                }}),
+                (_, Ok(None)) => json!({"info":{}}),
+                _ => json!({"error":"updates"}),
+            };
+            return emit(&mut w, result).await;
         }
         "catalog" => return emit(&mut w, json!({"info": catalog()})).await,
         "presets" => return emit(&mut w, presets::presets_json()).await,
@@ -1073,6 +1091,24 @@ mod tests {
         let (other_k, _) =
             presets::saved_credentials(&cfg, "OpenCode Go", "https://other.example.com/v1");
         assert_eq!(other_k, None);
+    }
+
+    #[tokio::test]
+    async fn mobile_reports_its_real_build_and_rejects_unknown_channels_offline() {
+        async fn request(value: Value) -> Value {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let data = serde_json::to_vec(&value).unwrap();
+            client.write_u32(data.len() as u32).await.unwrap();
+            client.write_all(&data).await.unwrap();
+            serve(server).await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            serde_json::from_slice(&reply).unwrap()
+        }
+        let info = request(json!({"op":"info"})).await;
+        assert_eq!(info["info"]["version"], flashagent_svc::updater::current_version());
+        let bad = request(json!({"op":"check_apk", "update_channel":"preview"})).await;
+        assert_eq!(bad["error"], "settings");
     }
 
     #[tokio::test]

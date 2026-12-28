@@ -191,6 +191,25 @@ pub async fn newest_on_channel(
     Ok(find_target_release(&releases, channel).map(extract_release_version))
 }
 
+/// Android's GUI needs an APK. The Android CLI archive is a separate artifact,
+/// and a rolling tag like "beta" is never the installed version.
+pub async fn newest_apk(channel: UpdateChannel) -> anyhow::Result<Option<crate::Version>> {
+    let releases = fetch_releases(DEFAULT_RELEASES_API).await?;
+    Ok(apk_version(&releases, channel))
+}
+
+fn apk_version(releases: &[GitHubRelease], channel: UpdateChannel) -> Option<crate::Version> {
+    releases.iter()
+        .filter(|r| on_channel(r, channel))
+        .flat_map(|r| &r.assets)
+        .filter_map(|asset| {
+            let name = asset.name.strip_prefix("FlashAgent-")?.strip_suffix("-android.apk")?;
+            crate::Version::parse(name)
+        })
+        .filter(|v| channel == UpdateChannel::Beta || !v.is_beta())
+        .max()
+}
+
 async fn fetch_releases(api_url: &str) -> anyhow::Result<Vec<GitHubRelease>> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -998,6 +1017,33 @@ mod tests {
         .unwrap();
         assert!(!in_source_tree(&other.join("flashagent")));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mobile_requires_an_apk_and_compares_build_numbers_on_the_requested_channel() {
+        let release = |tag: &str, version: &str, suffix: &str| GitHubRelease {
+            tag_name: tag.into(),
+            name: Some(format!("FlashAgent {version}")),
+            prerelease: tag == "beta",
+            body: None,
+            assets: vec![ReleaseAsset {
+                name: format!("FlashAgent-{version}-{suffix}"),
+                browser_download_url: String::new(),
+            }],
+        };
+        let mut releases = vec![
+            release("beta", "b920", "android-aarch64.tar.gz"),
+            release("stable", "v1.0.0+b820", "android.apk"),
+            release("beta", "b830", "android.apk"),
+            release("beta", "b83", "android.apk"),
+        ];
+        let newest = |rs: &[GitHubRelease], c| apk_version(rs, c).map(|v| v.to_string());
+        assert_eq!(newest(&releases[..1], UpdateChannel::Beta), None);
+        assert_eq!(newest(&releases[2..], UpdateChannel::Stable), None);
+        assert_eq!(newest(&releases, UpdateChannel::Stable).as_deref(), Some("v1.0.0+b820"));
+        assert_eq!(newest(&releases, UpdateChannel::Beta).as_deref(), Some("b830"));
+        releases.push(release("stable", "v1.1.0+b830", "android.apk"));
+        assert_eq!(newest(&releases, UpdateChannel::Beta).as_deref(), Some("v1.1.0+b830"));
     }
 
     #[test]

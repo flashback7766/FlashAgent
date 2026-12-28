@@ -280,6 +280,12 @@ class AndroidAgent(private val context: Context) : AgentClient {
             List(effs.length()) { effs.getString(it) }
     }
 
+    suspend fun checkApk(channel: String): JSONObject {
+        val resp = call { JSONObject().put("op", "check_apk").put("update_channel", channel) }
+        if (resp.has("error")) throw AgentProblem(tr(useEnglish, "Не удалось получить список выпусков.", "Could not retrieve releases."))
+        return resp.getJSONObject("info")
+    }
+
     suspend fun presets(): List<BackendPresetInfo> {
         val resp = call { JSONObject().put("op", "presets") }
         if (resp.has("error")) throw AgentProblem(errorMessage(resp))

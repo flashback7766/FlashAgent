@@ -3,6 +3,13 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.2.10'
 }
 
+// Use the same version for Compose, the manifest and the JNI core. Reserve
+// the next code for the stable release cut from a given beta.
+def appVersion = System.getenv('FLASHAGENT_VERSION')?.trim() ?:
+    file('../CHANGELOG.md').readLines('UTF-8').find { it.startsWith('## ') }.tokenize()[1]
+def buildNumber = (appVersion =~ /(?:^|\+)b([0-9]+)$/)
+def appCode = buildNumber.find() ? 2 * buildNumber.group(1).toInteger() + (appVersion.startsWith('v') ? 1 : 0) : 19
+
 android {
     namespace = 'dev.flashagent.mobile'
     compileSdk = 36
@@ -12,8 +19,8 @@ android {
         minSdk = 28
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
         targetSdk = 36
-        versionCode = 18
-        versionName = System.getenv('FLASHAGENT_VERSION')?.trim() ?: 'b800'
+        versionCode = appCode
+        versionName = appVersion
         resValue "string", "app_version", versionName
     }
     packaging {
@@ -22,6 +29,7 @@ android {
         }
     }
     sourceSets.main.jniLibs.srcDir('build/native')
+    sourceSets.main.assets.srcDir('build/notices')
     buildFeatures { compose = true; resValues = true }
     buildTypes {
         preview {
@@ -53,6 +61,9 @@ dependencies {
 
 
 def buildAgent = tasks.register('buildAgent', Exec) {
+    inputs.property('appVersion', appVersion)
+    inputs.file('../CHANGELOG.md')
+    environment 'FLASHAGENT_VERSION', appVersion
     inputs.files(fileTree('native') { exclude 'target/**' }, 'build-native',
                  fileTree('../crates/tui/src'), '../crates/tui/Cargo.toml',
                  fileTree('../crates/svc/src'), '../crates/svc/Cargo.toml',
@@ -62,4 +73,12 @@ def buildAgent = tasks.register('buildAgent', Exec) {
     environment 'ANDROID_HOME', androidComponents.sdkComponents.sdkDirectory.get().asFile.absolutePath
     commandLine './build-native'
 }
-tasks.named('preBuild').configure { dependsOn buildAgent }
+def notices = tasks.register('copyLicenseNotices', Sync) {
+    into layout.buildDirectory.dir('notices/licenses')
+    from('../LICENSE')
+    from('../crates/llm/src/tokenizer') {
+        include 'README.md', 'LICENSE-APACHE'
+        into 'qwen4'
+    }
+}
+tasks.named('preBuild').configure { dependsOn buildAgent, notices }

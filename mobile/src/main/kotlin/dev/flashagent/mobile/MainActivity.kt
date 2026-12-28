@@ -573,8 +573,8 @@ fun FlashAgentApp(vm: Demo) {
                         notice(
                             tr(
                                 en,
-                                "FlashAgent Mobile b800 · ${vm.activeDistroName} Linux и мультидистрибутивы",
-                                "FlashAgent Mobile b800 · ${vm.activeDistroName} Linux + multi-distro",
+                                "FlashAgent Mobile ${context.getString(R.string.app_version)} · ${vm.activeDistroName} Linux и мультидистрибутивы",
+                                "FlashAgent Mobile ${context.getString(R.string.app_version)} · ${vm.activeDistroName} Linux + multi-distro",
                             )
                         )
                         "/exit" -> (context as? android.app.Activity)?.moveTaskToBack(true)

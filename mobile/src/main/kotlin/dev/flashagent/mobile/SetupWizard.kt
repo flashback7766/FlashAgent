@@ -454,7 +454,7 @@ internal fun SetupWizard(vm: Demo, onDone: () -> Unit) {
                                                 letterSpacing = (-0.9).sp,
                                                 color = ink,
                                             )
-                                            FlashBadge("b800", accent)
+                                            FlashBadge(androidx.compose.ui.res.stringResource(R.string.app_version), accent)
                                         }
                                         Text(
                                             tr(

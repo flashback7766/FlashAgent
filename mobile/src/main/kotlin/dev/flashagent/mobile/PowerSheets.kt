@@ -835,11 +835,12 @@ internal fun DoctorSheet(vm: Demo, close: () -> Unit) {
         else true
     val freeGb = remember { runCatching { context.filesDir.usableSpace / (1024f * 1024f * 1024f) }.getOrDefault(0f) }
 
+    val version = androidx.compose.ui.res.stringResource(R.string.app_version)
     val checks =
         listOf(
             DoctorCheck(
                 title = tr(en, "Ядро Rust (JNI)", "Rust core (JNI)"),
-                detail = if (vm.androidAgent != null) tr(en, "Активно · flashagent-core b800", "Active · flashagent-core b800") else tr(en, "Не инициализировано", "Not initialized"),
+                detail = if (vm.androidAgent != null) tr(en, "Активно · flashagent-core $version", "Active · flashagent-core $version") else tr(en, "Не инициализировано", "Not initialized"),
                 ok = vm.androidAgent != null,
             ),
             DoctorCheck(

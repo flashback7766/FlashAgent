@@ -378,6 +378,7 @@ dependencies = [
  "async-trait",
  "flashagent-core",
  "flashagent-llm",
+ "flashagent-svc",
  "flashagent-tools",
  "flashagent-tui",
  "futures",

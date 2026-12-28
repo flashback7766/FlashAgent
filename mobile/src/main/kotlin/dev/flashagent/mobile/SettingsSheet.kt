@@ -63,6 +63,7 @@ internal fun SettingsSheet(
         mutableStateOf(initial)
     }
     val cfg = vm.config
+    val appVersion = androidx.compose.ui.res.stringResource(R.string.app_version)
     val scope = rememberCoroutineScope()
     val systemDark = isSystemInDarkTheme()
     val isLight = lightMode
@@ -172,7 +173,7 @@ internal fun SettingsSheet(
                             FlashRow(
                                 Icons.Rounded.SystemUpdate,
                                 tr(en, "Обновления", "Updates"),
-                                "${localizeUpdateChannel(cfg?.updateChannel ?: "Beta", en)} · b800",
+                                "${localizeUpdateChannel(cfg?.updateChannel ?: "Beta", en)} · $appVersion",
                                 showChevron = true,
                             ) { page = SettingsPage.Updates }
                         }
@@ -416,7 +417,7 @@ internal fun SettingsSheet(
                         Icons.Rounded.TrackChanges,
                         tr(en, "Канал выпусков", "Release channel"),
                         if (ch == "Stable") tr(en, "Стабильный · проверенные релизы", "Stable · stable releases")
-                        else tr(en, "Бета · свежие сборки (b800)", "Beta · latest builds (b800)"),
+                        else tr(en, "Бета · свежие сборки", "Beta · latest builds"),
                         trailing = localizeUpdateChannel(ch, en),
                     ) {
                         val next = if (ch == "Stable") "Beta" else "Stable"
@@ -425,11 +426,11 @@ internal fun SettingsSheet(
                     FlashRow(
                         Icons.Rounded.Info,
                         tr(en, "Версия сборки", "Build version"),
-                        "FlashAgent Mobile · ${androidx.compose.ui.res.stringResource(R.string.app_version)}",
-                        trailing = "b800",
+                        "FlashAgent Mobile",
+                        trailing = appVersion,
                     ) {}
-                    var checking by remember { mutableStateOf(false) }
-                    var releaseInfo by remember { mutableStateOf<String?>(null) }
+                    var checking by remember(ch) { mutableStateOf(false) }
+                    var releaseInfo by remember(ch) { mutableStateOf<String?>(null) }
                     Spacer(Modifier.height(6.dp))
                     FlashButton(
                         text = if (checking) tr(en, "Проверяю релизы…", "Checking releases…") else tr(en, "Проверить обновления", "Check for updates"),
@@ -442,49 +443,24 @@ internal fun SettingsSheet(
                         checking = true
                         scope.launch {
                             val result =
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                    runCatching {
-                                        val conn =
-                                            (java.net.URL(
-                                                    "https://api.github.com/repos/flashback7766/FlashAgent/releases?per_page=3"
-                                                )
-                                                .openConnection() as java.net.HttpURLConnection)
-                                                .apply {
-                                                    connectTimeout = 10_000
-                                                    readTimeout = 10_000
-                                                    setRequestProperty("Accept", "application/vnd.github+json")
-                                                    setRequestProperty("User-Agent", "FlashAgent-Mobile-b800")
-                                                }
-                                        try {
-                                            if (conn.responseCode !in 200..299) {
-                                                tr(
-                                                    en,
-                                                    "Текущая сборка b800 · GitHub вернул HTTP ${conn.responseCode}",
-                                                    "Current build b800 · GitHub returned HTTP ${conn.responseCode}",
-                                                )
-                                            } else {
-                                                val arr = JSONArray(conn.inputStream.bufferedReader().use { it.readText() })
-                                                if (arr.length() == 0) {
-                                                    tr(en, "Установлена актуальная сборка b800", "Build b800 is up to date")
-                                                } else {
-                                                    val top = arr.getJSONObject(0)
-                                                    val tag = top.optString("tag_name", "b800")
-                                                    val name = top.optString("name", tag)
-                                                    if (tag.contains("b800", ignoreCase = true)) {
-                                                        tr(en, "У тебя последняя версия · $name", "You are on the latest version · $name")
-                                                    } else {
-                                                        tr(en, "Доступен релиз: $name ($tag)", "Release available: $name ($tag)")
-                                                    }
-                                                }
-                                            }
-                                        } finally {
-                                            conn.disconnect()
-                                        }
-                                    }.getOrElse { tr(en, "Не удалось проверить: ${it.message}", "Failed to check: ${it.message}") }
+                                try {
+                                    val info = vm.androidAgent?.checkApk(ch)
+                                    val latestVersion = info?.optString("latest")
+                                    when {
+                                        info == null -> tr(en, "Ядро недоступно", "Core unavailable")
+                                        !info.has("latest") -> tr(en, "В этом канале пока нет APK", "No APK on this channel yet")
+                                        info.getBoolean("newer") -> tr(en, "Доступна сборка $latestVersion", "Build $latestVersion is available")
+                                        else -> tr(en, "Для $appVersion нет обновлений", "No update available for $appVersion")
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (error: Exception) {
+                                    tr(en, "Не удалось проверить обновления. ${error.message}", "Update check failed. ${error.message}")
+                                } finally {
+                                    checking = false
                                 }
                             releaseInfo = result
                             vm.logNotice(tr(en, "Обновления", "Updates"), result)
-                            checking = false
                         }
                     }
                     releaseInfo?.let {

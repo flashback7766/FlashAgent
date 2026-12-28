@@ -1,4 +1,4 @@
-# FlashAgent Mobile (`b800`)
+# FlashAgent Mobile
 
 Standalone Android 9+ (API 28+) Jetpack Compose GUI backed directly by the FlashAgent Rust core (`flashagent-core`, `flashagent-llm`, `flashagent-tools`, `flashagent-tui`) via JNI.
 
