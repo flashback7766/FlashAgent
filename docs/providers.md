@@ -33,6 +33,14 @@ For a local FlashInference server listening on port 8036, choose **Custom** and 
 | **Cerebras** | `https://api.cerebras.ai/v1` | OpenAI-compatible | `CEREBRAS_API_KEY` |
 | **Custom** | any address | read from the address; <kbd>Tab</kbd> in the wizard changes it | optional |
 
+## Qwen4 and Swift
+
+Model IDs containing `qwen4` use the bundled [Qwen4 vocabulary](../crates/llm/src/tokenizer/README.md) for local token counts, including streamed text. Server usage takes precedence when it arrives. Run `flashagent --licenses` for the application and vocabulary licenses.
+
+In terminal chat, `Qwen4 Thinking Adapted FFI` and model IDs containing `Swift-Qwen4` get additional guidance for investigating a problem, testing a fix and explaining progress. The model can send a short update in the same response as a tool call. Open **Work** to revisit the updates after the answer. Ask for silent work or an exact response format to skip updates. The model decides what to write.
+
+This guidance leaves the reasoning level, sampling settings and server configuration alone. It only applies in the interactive chat, including Persistent tasks. Scripts using `-p`, Telegram, the dual-model orchestrator and autonomous runs keep their usual prompts.
+
 ## OpenCode Go
 
 No server on the machine at all? **OpenCode Go** is a $10/month subscription ([opencode.ai/go](https://opencode.ai/go)) for a curated set of coding models: Kimi, GLM, DeepSeek, MiniMax, Claude Haiku and more, all behind one API key.
