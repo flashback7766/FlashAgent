@@ -18,7 +18,7 @@ Read a codebase, review edits and run tests in one Rust application.
 
 </div>
 
-**Stable v1.0.0** · **Beta b820** · [Release channels](VERSIONING.md)
+**Stable v1.0.0** · **Beta b830** · [Release channels](VERSIONING.md)
 
 ## Quick start
 

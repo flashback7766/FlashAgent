@@ -1,5 +1,29 @@
 # Changelog
 
+## b830 — A clearer work log, more reliable search and Qwen4 token counts
+
+- **Chat.** Follow live steps under one guide. When the turn finishes,
+  **Work** folds the steps and interim notes together. The answer, errors and
+  approval requests stay visible. A step you opened stays open.
+- **Web search.** Without a key, FlashAgent tries Firecrawl, Mwmbl and
+  DuckDuckGo in that order. With a Brave key it tries Brave first. Blocked
+  services get a cooldown. A valid empty result stops the search. Open a
+  search once to see links and excerpts. Set `FLASHAGENT_SEARCH_PROVIDERS`
+  to limit which services receive queries.
+- **Swift.** In interactive chat, Swift-Qwen4 and Qwen4 Thinking Adapted FFI
+  now get guidance to check assumptions, verify fixes and explain important
+  findings between calls. An update can travel with the next tool call.
+  Turning off the plan tool also removes its instructions.
+- **Token counts.** Qwen4 models use a bundled byte-pair vocabulary for
+  context and streaming estimates. Counts can adjust as text arrives.
+  Completed requests use server usage when available.
+- **Terminal.** Search commands from the palette, review long MCP commands
+  with arrow and page keys, and see clearer errors in English and Russian.
+  Closing the terminal no longer leaves the input loop spinning.
+- **Android.** The app shows its installed build throughout setup, settings
+  and diagnostics. Manual update checks compare APK versions on the selected
+  channel and ignore Termux packages.
+
 ## b820 — Persistent tasks, live tool previews and a refreshed terminal
 
 - **Persistent tasks.** Run `/persistent <task>` once or use `/persistent on`,
