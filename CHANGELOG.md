@@ -1,5 +1,18 @@
 # Changelog
 
+## b838 — Optional periodic progress recaps in Style & Personality
+
+- **Progress recaps.** Turn on **Progress recaps** in **Settings -> Style**
+  (and on Android) to let models write a concise 2-4 sentence mini-summary of
+  the last ~10 tool steps between calls during long tasks. Off by default;
+  default prompt behavior is unchanged.
+- **Deep-context & compaction safety.** When enabled, the system prompt drops
+  conflicting silence rules and the agent loop adds a transient reminder after
+  10 consecutive silent tool steps, including right after mid-turn compaction,
+  without polluting saved session history or breaking prompt-cache prefixes.
+- **Windows terminals.** Catalog window estimates now use the ASCII tilde (`~`)
+  for clean rendering across Windows console fonts.
+
 ## b835 — Model discovery for Bansos and compatible gateways
 
 - **Bansos.** Use Custom with `https://bansos.gratis/v1`. When the gateway
