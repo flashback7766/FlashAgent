@@ -188,6 +188,12 @@ impl OrchestratorRunner {
         let loop_config = LoopConfig {
             max_steps: self.config.max_steps,
             soft_step_limit: None,
+            progress_recap_every: self
+                .config
+                .planner
+                .prompt_config
+                .progress_recaps
+                .then_some(crate::loop_::PROGRESS_RECAP_INTERVAL),
             wrap_up_at_step_limit: self.config.max_steps.is_some(),
             max_tokens: self.config.max_tokens,
             max_output_tokens: self.config.max_output_tokens,
@@ -489,6 +495,7 @@ impl PlannerToolExec {
         let exec_loop_config = LoopConfig {
             max_steps: remaining_steps,
             soft_step_limit: None,
+            progress_recap_every: None,
             wrap_up_at_step_limit: remaining_steps.is_some(),
             max_tokens: remaining_tokens,
             max_output_tokens: remaining_output_tokens,

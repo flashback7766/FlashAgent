@@ -1678,6 +1678,9 @@ static RU: &[(&str, &str)] = &[
     ("More paragraphs instead of lists", "Больше абзацев вместо списков"),
     ("Use more emoji", "Больше эмодзи"),
     ("Don't use as many emoji", "Меньше эмодзи"),
+    ("Progress recaps", "Мини-сводки по ходу"),
+    ("Enabled (brief summary every ~10 steps)", "Вкл (мини-сводка каждые ~10 шагов)"),
+    ("Writes a brief summary of the last ~10 steps between tool calls in long tasks.", "Пишет краткую сводку за последние ~10 шагов между вызовами инструментов в длинных задачах."),
     // --- Dual-model Orchestrator & Subagent Profiles ---
     ("plural: error/errors", "ошибка|ошибки|ошибок"),
     ("plural: handoff/handoffs", "передача|передачи|передач"),

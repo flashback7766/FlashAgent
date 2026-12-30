@@ -734,6 +734,8 @@ struct ServeApp {
     compactor: Option<Arc<crate::compact::TurnCompactor>>,
     /// Soft step nudge from the room profile (`None` = unlimited without nudge).
     soft_step_limit: Option<u32>,
+    /// Optional periodic progress recap reminder when not in tgbot mode.
+    progress_recap_every: Option<u32>,
     /// True when the model behind this serve can see pictures: a room that
     /// sends a screenshot gets it into the first request, not only a note
     /// pointing at a file the model may never open.
@@ -786,6 +788,8 @@ impl ServeApp {
             system_prompt: base.system_prompt.clone(),
             compactor,
             soft_step_limit: base.profile.and_then(|p| p.soft_step_limit),
+            progress_recap_every: (base.profile.is_none() && base.config.personality.progress_recaps)
+                .then_some(flashagent_core::PROGRESS_RECAP_INTERVAL),
             vision: base.vision,
             unlimited_turn_budget: base.profile.is_some_and(|p| p.unlimited_turn_budget),
         }
@@ -852,6 +856,7 @@ impl ServeApp {
         let compactor = self.compactor.clone();
         let between_turns = self.compactor.clone();
         let soft_step_limit = self.soft_step_limit;
+        let progress_recap_every = self.progress_recap_every;
         let unlimited_turn_budget = self.unlimited_turn_budget;
         let session_map = self.session_map.clone();
         let session_map_path = self.session_map_path.clone();
@@ -870,6 +875,7 @@ impl ServeApp {
             let loop_config = flashagent_core::loop_::LoopConfig {
                 base_turn_options: turn_opts,
                 soft_step_limit,
+                progress_recap_every,
                 ..Default::default()
             };
             let mut loop_ =
@@ -2024,6 +2030,7 @@ pub(crate) async fn run_serve(mut config: flashagent_core::AppConfig, opts: Serv
             memory: Some(memory_block),
             plan: Some(outline),
             uses_emoji: false,
+            progress_recaps: false,
             subagents_available: false,
             ask_user_available: true,
             plan_available,

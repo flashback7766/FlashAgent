@@ -409,6 +409,7 @@ pub fn config_to_json(cfg: &AppConfig) -> Value {
             "traitEnthusiastic": format!("{:?}", cfg.personality.enthusiastic),
             "traitHeadersLists": format!("{:?}", cfg.personality.headers_lists),
             "traitEmoji": format!("{:?}", cfg.personality.emoji),
+            "progressRecaps": cfg.personality.progress_recaps,
             "activeOrchestrator": cfg.active_orchestrator.as_deref().unwrap_or(""),
             "escalationErrorThreshold": cfg.orchestrator.escalation_error_threshold,
             "fallbackToPlanner": cfg.orchestrator.fallback_to_planner_on_executor_error,
@@ -561,6 +562,9 @@ pub fn patch_config(home: &Path, patch: &Value) -> Result<Value, &'static str> {
     }
     if let Some(v) = patch.get("traitEmoji").and_then(Value::as_str) {
         cfg.personality.emoji = parse_level(v);
+    }
+    if let Some(v) = patch.get("progressRecaps").and_then(Value::as_bool) {
+        cfg.personality.progress_recaps = v;
     }
     if let Some(v) = patch.get("activeOrchestrator").and_then(Value::as_str) {
         cfg.active_orchestrator = if v.trim().is_empty() {

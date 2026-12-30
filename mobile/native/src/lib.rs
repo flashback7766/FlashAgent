@@ -858,6 +858,10 @@ async fn reply(
         let agent = AgentLoop::with_steering(
             LoopConfig {
                 max_steps,
+                progress_recap_every: cfg
+                    .personality
+                    .progress_recaps
+                    .then_some(flashagent_core::PROGRESS_RECAP_INTERVAL),
                 max_output_tokens,
                 time_budget,
                 base_turn_options: options,

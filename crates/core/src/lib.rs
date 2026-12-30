@@ -43,8 +43,8 @@ pub use effort_memory::{EffortMemory, ModelBias, TurnOutcome};
 pub use loop_::{
     collapse_failed_retry_tail, is_prompt, mark_cut_short, prepare_resume_after_error,
     stopped_by_user, AgentLoop, Compaction, Compactor, CutShort, Steer, CANCELLED_RESULT,
-    RETRY_AFTER_ERROR_NOTE, STOPPED_RESULT, DoneReason, LoopConfig, LoopError, LoopEvent,
-    LlmSource, ToolExec, ToolOutput, WritePreview,
+    PROGRESS_RECAP_INTERVAL, RETRY_AFTER_ERROR_NOTE, STOPPED_RESULT, DoneReason, LoopConfig,
+    LoopError, LoopEvent, LlmSource, ToolExec, ToolOutput, WritePreview,
 };
 pub use memory_store::{
     backup_legacy, import_legacy, legacy_inventory, project_slug, remove_legacy_project_dir,

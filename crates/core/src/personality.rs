@@ -247,6 +247,10 @@ impl Trait {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Personality {
@@ -255,6 +259,9 @@ pub struct Personality {
     pub enthusiastic: Level,
     pub headers_lists: Level,
     pub emoji: Level,
+    /// Optional mid-turn mini-summaries over the last ~10 tool steps.
+    #[serde(skip_serializing_if = "is_false")]
+    pub progress_recaps: bool,
 }
 
 impl Personality {
@@ -351,6 +358,9 @@ impl Personality {
                 Level::Default => {}
             }
         }
+        if self.progress_recaps {
+            parts.push("progress recaps".to_string());
+        }
         parts.join(" · ")
     }
 }
@@ -429,5 +439,12 @@ mod tests {
         assert_eq!(json, r#"{"base":"candid","warm":"default","enthusiastic":"default","headers_lists":"more","emoji":"default"}"#);
         assert_eq!(serde_json::from_str::<Personality>(&json).unwrap(), p);
         assert_eq!(serde_json::from_str::<Personality>(r#"{"base":"quirky"}"#).unwrap().base, BaseStyle::Quirky);
+
+        let with_recaps = Personality { progress_recaps: true, ..Default::default() };
+        let recaps_json = serde_json::to_string(&with_recaps).unwrap();
+        assert!(recaps_json.contains(r#""progress_recaps":true"#), "{recaps_json}");
+        assert_eq!(serde_json::from_str::<Personality>(&recaps_json).unwrap(), with_recaps);
+        assert_eq!(with_recaps.prompt_section(), None, "progress_recaps alone does not emit YOUR VOICE sample");
+        assert_eq!(with_recaps.summary(), "Default · progress recaps");
     }
 }

@@ -419,6 +419,11 @@ pub(crate) fn refresh_prompt_tier(&mut self, cx: &LoopCtx<'_>) {
                 self.turn_counter,
             ));
         } else {
+            let progress_recap_every = self
+                .config
+                .personality
+                .progress_recaps
+                .then_some(flashagent_core::PROGRESS_RECAP_INTERVAL);
             self.active_turn_handle = Some(spawn_turn(
                 cx.cancel.clone(),
                 cx.source.clone(),
@@ -430,6 +435,7 @@ pub(crate) fn refresh_prompt_tier(&mut self, cx: &LoopCtx<'_>) {
                 steer_rx,
                 self.turn_counter,
                 compactor,
+                progress_recap_every,
             ));
         }
     }

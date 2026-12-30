@@ -2827,11 +2827,13 @@ fn spawn_turn(
     steer_rx: tokio::sync::mpsc::UnboundedReceiver<flashagent_core::Steer>,
     turn_id: u64,
     compactor: Option<Arc<TurnCompactor>>,
+    progress_recap_every: Option<u32>,
 ) -> tokio::task::JoinHandle<()> {
     cancel.store(false, Ordering::Relaxed);
     tokio::spawn(async move {
         let config = LoopConfig {
             max_steps: budgets.steps,
+            progress_recap_every,
             max_output_tokens: budgets.output_tokens,
             time_budget: budgets.time,
             base_turn_options: turn_opts,
@@ -3045,6 +3047,10 @@ async fn run_headless_prompt(
     } else {
         let loop_cfg = LoopConfig {
             max_steps: config.max_steps,
+            progress_recap_every: config
+                .personality
+                .progress_recaps
+                .then_some(flashagent_core::PROGRESS_RECAP_INTERVAL),
             base_turn_options: build_turn_options(config, effort),
             ..Default::default()
         };

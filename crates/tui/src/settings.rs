@@ -448,6 +448,14 @@ impl SettingsView {
                     },
                 ));
             }
+            rows.push((
+                crate::i18n::tr("Progress recaps"),
+                if p.progress_recaps {
+                    crate::i18n::tr("Enabled (brief summary every ~10 steps)").into()
+                } else {
+                    crate::i18n::tr("Disabled").into()
+                },
+            ));
             rows
         }
         SettingsTab::Tools => vec![
@@ -732,11 +740,16 @@ impl SettingsView {
         match self.active_tab {
             SettingsTab::Style => {
                 let personality = &mut self.config.personality;
-                match self.selected_index.checked_sub(1).and_then(|i| PersonalityTrait::ALL.get(i)) {
-                    None => personality.base = personality.base.cycle(delta > 0),
-                    Some(t) => {
-                        let level = personality.level_mut(*t);
-                        *level = level.cycle(delta > 0);
+                let recap_row = 1 + PersonalityTrait::ALL.len();
+                if self.selected_index == recap_row {
+                    personality.progress_recaps = !personality.progress_recaps;
+                } else {
+                    match self.selected_index.checked_sub(1).and_then(|i| PersonalityTrait::ALL.get(i)) {
+                        None => personality.base = personality.base.cycle(delta > 0),
+                        Some(t) => {
+                            let level = personality.level_mut(*t);
+                            *level = level.cycle(delta > 0);
+                        }
                     }
                 }
             }
@@ -1082,7 +1095,7 @@ impl SettingsView {
             (SettingsTab::General, 0) => value.rsplit_once(" · ").map_or(value, |(name, _)| name),
             (SettingsTab::General, 9) => tr("Add a provider"),
             (SettingsTab::General, 3..=6) | (SettingsTab::Updates, 0) |
-            (SettingsTab::Aesthetics, 0..=4) | (SettingsTab::Reasoning, 3 | 4 | 7) => {
+            (SettingsTab::Aesthetics, 0..=4) | (SettingsTab::Reasoning, 3 | 4 | 7) | (SettingsTab::Style, 5) => {
                 value.split_once(" (").map_or(value, |(on, _)| on.trim_end_matches('.'))
             }
             _ => value,
@@ -1101,6 +1114,9 @@ impl SettingsView {
         }
         match self.active_tab {
             SettingsTab::Updates => tr("* Takes effect after a restart").to_owned(),
+            SettingsTab::Style if self.selected_index == 1 + PersonalityTrait::ALL.len() => {
+                tr("Writes a brief summary of the last ~10 steps between tool calls in long tasks.").to_owned()
+            }
             SettingsTab::Style => tr("Tone only: tools and code are unaffected. Applies from your next message.").to_owned(),
             SettingsTab::General if self.selected_index == 1 => tr("Enter opens the model list").to_owned(),
             SettingsTab::General if self.selected_index == 2 => tr("Shift+Tab cycles permission modes in the chat").to_owned(),
@@ -1439,9 +1455,15 @@ mod tests {
         }
         view.handle_key(KeyCode::Left, KeyModifiers::empty());
         assert_eq!(view.config.personality.emoji, flashagent_core::TraitLevel::Less);
+        view.handle_key(KeyCode::Down, KeyModifiers::empty());
+        assert!(!view.config.personality.progress_recaps);
+        view.handle_key(KeyCode::Enter, KeyModifiers::empty());
+        assert!(view.config.personality.progress_recaps);
         let shown = view.render(100, None, None).iter().map(|(_, t)| crate::strip_ansi(t)).collect::<Vec<_>>().join("\n");
         assert!(shown.contains("Friendly — Warm and chatty"), "{shown}");
         assert!(shown.contains("Less — Don't use as many emoji"), "{shown}");
+        assert!(shown.contains("Progress recaps"), "{shown}");
+        assert!(shown.contains("brief summary every ~10 steps"), "{shown}");
         assert!(shown.lines().all(|l| crate::visible_width(l) <= 100), "{shown}");
     }
 }

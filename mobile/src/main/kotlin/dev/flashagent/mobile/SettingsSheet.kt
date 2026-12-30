@@ -884,6 +884,14 @@ internal fun SettingsSheet(
                             vm.patchConfig { put("traitEmoji", lvl) }
                         }
                     }
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = edge)
+                    FlashToggleRow(
+                        tr(en, "Мини-сводки по ходу", "Progress recaps"),
+                        tr(en, "Краткая сводка за последние ~10 шагов между вызовами инструментов", "Brief summary of the last ~10 steps between tool calls"),
+                        cfg?.progressRecaps ?: false,
+                    ) { enabled ->
+                        vm.patchConfig { put("progressRecaps", enabled) }
+                    }
                 }
 
                 SettingsPage.Orchestrator -> {

@@ -80,6 +80,10 @@ pub trait WritePreview: Send + Sync {
     }
 }
 
+/// Default cadence (in silent tool steps) for the optional Personality
+/// progress-recap reminder in deep contexts and across compactions.
+pub const PROGRESS_RECAP_INTERVAL: u32 = 10;
+
 #[derive(Debug, Clone, Default)]
 pub struct LoopConfig {
     /// `None` means unlimited.
@@ -88,6 +92,11 @@ pub struct LoopConfig {
     /// reminder to answer directly if enough facts are already gathered,
     /// without cutting off tools or ending the turn. `None` disables it.
     pub soft_step_limit: Option<u32>,
+    /// Optional periodic progress recap reminder (Personality toggle): after
+    /// this many consecutive silent tool steps, inject a transient notice at
+    /// the tail of the next request so the rule never gets lost in deep
+    /// context or after compaction. `None` disables it.
+    pub progress_recap_every: Option<u32>,
     /// Reaching `max_steps` asks the model to wrap up and says so in its
     /// history, rather than ending the run mid-thought. A run that ends on a
     /// hard limit keeps whatever it had already said, but a child that is cut
@@ -549,6 +558,7 @@ impl AgentLoop {
         let mut continuing = false;
 
         let mut step: u32 = 0;
+        let mut steps_since_recap: u32 = 0;
         let mut wrapped_up = false;
         let mut soft_nudged = false;
         // Steps bought by the wrap-up request. The request itself is worthless
@@ -688,6 +698,27 @@ impl AgentLoop {
                         if announced {
                             events(LoopEvent::Compacted { saved: 0 });
                         }
+                    }
+                }
+            }
+
+            // Deep-context & post-compaction reinforcement for the optional
+            // Personality progress-recap toggle: runs AFTER mid-turn compaction
+            // so the reminder survives compaction and lands at the tail of the
+            // request without polluting saved history.
+            if transient.is_empty() && !continuing && !wrapped_up {
+                if let Some(every) = self.config.progress_recap_every.filter(|&n| n > 0) {
+                    if steps_since_recap >= every {
+                        let since = steps_since_recap;
+                        steps_since_recap = 0;
+                        transient.push(ChatMessage::user(app_notice(&format!(
+                            "{since} tool steps have passed without a brief progress recap. \
+                             Before your next tool call in this same reply, write a concise 2-4 sentence \
+                             mini-summary in the user's language covering what you checked, found, or changed \
+                             over the last ~{since} steps and what you will do next (end pre-tool text with a \
+                             period, not a colon, and keep working unless the task is done). \
+                             Skip if this is a strict output format or if you are answering directly now."
+                        ))));
                     }
                 }
             }
@@ -1165,6 +1196,12 @@ impl AgentLoop {
                     return Ok((history.into_shared(), reason));
                 }
                 continue;
+            }
+
+            if assistant_text.trim().is_empty() {
+                steps_since_recap = steps_since_recap.saturating_add(1);
+            } else {
+                steps_since_recap = 0;
             }
 
             // Every recorded call must get a tool result, even on cancel, or strict
@@ -5157,5 +5194,109 @@ mod tests {
         assert_eq!(finished.len(), 2, "each call emitted ToolFinished exactly once: {finished:?}");
         let results_c: Vec<&str> = history_c.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_str()).collect();
         assert_eq!(results_c, ["real-c0", STOPPED_RESULT]);
+    }
+
+    #[test]
+    fn progress_recap_reminder_fires_after_silent_steps_and_survives_compaction() {
+        struct CompactOnce(AtomicBool);
+        #[async_trait]
+        impl Compactor for CompactOnce {
+            fn will_compact(&self, history: &[ChatMessage], _prompt_tokens: Option<usize>) -> bool {
+                history.len() >= 8 && !self.0.load(Ordering::Relaxed)
+            }
+            async fn compact(&self, history: &mut Vec<ChatMessage>, _prompt_tokens: Option<usize>) -> Compaction {
+                if history.len() < 8 || self.0.swap(true, Ordering::Relaxed) {
+                    return Compaction::NotNeeded;
+                }
+                // Simulate mid-turn compaction rewriting history while keeping system + latest tail.
+                if let Some(first) = history.first_mut() {
+                    first.content.push_str("\n\n[Compacted Conversation History]:\nsummary");
+                }
+                Compaction::Saved(100)
+            }
+        }
+
+        // 3 silent tool steps with interval=3 and compaction firing right on step 4
+        // (before the post-compaction request): the reminder must survive compaction,
+        // land at the tail of request #4, and stay out of saved history.
+        let llm = RecordingLlm::new(vec![
+            tool_turn("read", "c1"),
+            tool_turn("read", "c2"),
+            tool_turn("read", "c3"),
+            text_turn("Done."),
+        ]);
+        let tools = ScriptedTools::new(vec![(false, "a"), (false, "b"), (false, "c")]);
+        let loop_ = AgentLoop::new(
+            LoopConfig { progress_recap_every: Some(3), ..Default::default() },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_compactor(Arc::new(CompactOnce(AtomicBool::new(false))));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (shared, done) = rt
+            .block_on(loop_.run(
+                &llm,
+                &tools,
+                SharedHistory::new(vec![ChatMessage::system("sys"), ChatMessage::user("work")]),
+                |_| {},
+            ))
+            .unwrap();
+        assert_eq!(done, DoneReason::Completed);
+        let seen = llm.requests.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(
+            !seen[..3].iter().flatten().any(|m| m.content.contains("without a brief progress recap")),
+            "must not remind before 3 silent steps"
+        );
+        let tail = seen[3].last().unwrap();
+        assert!(
+            seen[3][0].content.contains("[Compacted Conversation History]"),
+            "compaction must have fired right before request #4"
+        );
+        assert_eq!(tail.role, Role::User);
+        assert!(tail.content.contains("3 tool steps have passed without a brief progress recap"), "{tail:?}");
+        // Transient notice must never pollute saved history.
+        let history = shared.snapshot();
+        assert!(
+            !history.iter().any(|m| m.content.contains("without a brief progress recap")),
+            "transient recap reminder leaked into saved history"
+        );
+
+        // Visible text alongside a tool call resets the silent counter.
+        let text_and_tool = MockTurn {
+            events: vec![
+                Ok(LlmEvent::TextDelta("Checked two files, moving to the third.".into())),
+                Ok(LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("c2".into()),
+                    name: Some("read".into()),
+                    args_delta: "{}".into(),
+                }),
+                Ok(LlmEvent::Done(FinishReason::ToolUse)),
+            ],
+        };
+        let llm2 = RecordingLlm::new(vec![
+            tool_turn("read", "c1"),
+            text_and_tool,
+            tool_turn("read", "c3"),
+            text_turn("Done."),
+        ]);
+        let tools2 = ScriptedTools::new(vec![(false, "a"), (false, "b"), (false, "c")]);
+        let loop2 = AgentLoop::new(
+            LoopConfig { progress_recap_every: Some(2), ..Default::default() },
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (_, done2) = rt
+            .block_on(loop2.run(
+                &llm2,
+                &tools2,
+                SharedHistory::new(vec![ChatMessage::system("sys"), ChatMessage::user("work")]),
+                |_| {},
+            ))
+            .unwrap();
+        assert_eq!(done2, DoneReason::Completed);
+        assert!(
+            !llm2.requests.lock().unwrap().iter().flatten().any(|m| m.content.contains("without a brief progress recap")),
+            "visible pre-tool update must reset the silent-step counter"
+        );
     }
 }
