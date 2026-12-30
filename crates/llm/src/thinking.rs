@@ -108,6 +108,9 @@ pub struct DiscoveredModel {
 /// sampling it refuses costs a refused request on every launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ModelLimits {
+    /// A live catalog match, not limits guaranteed by this gateway.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub openrouter_estimate: bool,
     /// The prompt budget when the server names it apart from the window.
     pub prompt: Option<usize>,
     /// The longest reply the model may produce.
@@ -136,7 +139,8 @@ impl DiscoveredModel {
     /// the gauge and the compaction are about what a request may carry.
     pub fn context_display(&self) -> Option<String> {
         let len = self.prompt_budget()?;
-        Some(format!("{} ctx", token_count_label(len)))
+        let prefix = if self.limits.openrouter_estimate && self.limits.prompt.is_none() { "≈" } else { "" };
+        Some(format!("{prefix}{} ctx", token_count_label(len)))
     }
 
     /// E.g. `Gemini 3 Flash · 128k ctx · tools · thinking: on [off,on]`.
@@ -151,6 +155,9 @@ impl DiscoveredModel {
             parts.push(name.to_string());
         }
 
+        if self.limits.openrouter_estimate {
+            parts.push("OpenRouter".to_string());
+        }
         if let Some(ctx) = self.context_display() {
             parts.push(ctx);
         }

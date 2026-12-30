@@ -33,6 +33,36 @@ For a local FlashInference server listening on port 8036, choose **Custom** and 
 | **Cerebras** | `https://api.cerebras.ai/v1` | OpenAI-compatible | `CEREBRAS_API_KEY` |
 | **Custom** | any address | read from the address; <kbd>Tab</kbd> in the wizard changes it | optional |
 
+## Bansos and other gateways that list only IDs
+
+Choose **Custom**, **OpenAI-compatible** and `https://bansos.gratis/v1`.
+Enter the key in the provider editor or use `FLASHAGENT_API_KEY`.
+Select a model with **F3** and its reasoning effort with **F4**.
+
+When Bansos returns only identifiers and basic ownership fields, FlashAgent
+requests the [public OpenRouter model list](https://openrouter.ai/api/v1/models).
+The catalog request uses a separate HTTP client, a fixed URL, no redirects
+and no provider credentials, selected model names or conversation data.
+OpenRouter can see the IP address and the FlashAgent user agent. The full
+catalog is matched locally by exact ID or an unambiguous short ID. The model
+name sent to Bansos stays unchanged. FlashAgent never sends chat requests to
+OpenRouter as part of this lookup.
+
+**OpenRouter** marks catalog information in the model and effort pickers.
+**≈** marks an estimated context window. These are reference values for
+context, tools, image input and reasoning levels. The gateway can impose
+other limits or ignore fields. A configured context window takes precedence
+over the estimate. Gateway entries that already include capability or limit
+fields are left alone. Catalog matching never enables FlashInference Persistent,
+imports another provider's sampling restrictions or sets a reply limit.
+
+The catalog is held in memory for 15 minutes. A failed fetch leaves the
+gateway list usable and delays the next lookup for 30 seconds. There is no
+bundled table of models. Set `FLASHAGENT_CATALOG_HOSTS=` to disable lookups.
+To allow another HTTPS gateway, replace the default list with exact hostnames,
+for example `FLASHAGENT_CATALOG_HOSTS=bansos.gratis,gateway.example`.
+Local endpoints are excluded.
+
 ## Qwen4 and Swift
 
 Model IDs containing `qwen4` use the bundled [Qwen4 vocabulary](../crates/llm/src/tokenizer/README.md) for local token counts, including streamed text. Server usage takes precedence when it arrives. Run `flashagent --licenses` for the application and vocabulary licenses.

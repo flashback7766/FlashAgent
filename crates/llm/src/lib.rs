@@ -14,6 +14,7 @@ pub mod thinking;
 pub mod tokenizer;
 
 mod anthropic;
+mod catalog;
 mod client;
 mod gemini;
 mod ollama;

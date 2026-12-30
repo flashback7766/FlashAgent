@@ -416,7 +416,7 @@ impl Client {
     pub(crate) fn settle_discovery(
         &self,
         generation: u64,
-        models: Vec<DiscoveredModel>,
+        mut models: Vec<DiscoveredModel>,
         kind: ServerKind,
         models_url: Option<String>,
     ) -> Option<ServerDiscovery> {
@@ -430,6 +430,17 @@ impl Client {
             return None;
         }
         let current = self.model();
+        for m in models.iter_mut().filter(|m| m.limits.openrouter_estimate) {
+            // A configured window describes this gateway better than a catalog.
+            m.limits.prompt = endpoint.context_window;
+            if m.id == current {
+                if let Some(profile) = self.profile().filter(|p| !p.is_unreported()) {
+                    // A 400 can teach a different ladder. Do not replace that
+                    // correction on a background refresh of a bare listing.
+                    m.thinking = profile;
+                }
+            }
+        }
         // Ollama loads any installed model on demand, so there the model the
         // user chose stays chosen; preferring a loaded one would undo a pick at
         // the next look.
@@ -1272,6 +1283,7 @@ mod tests {
                     refuses_temperature: true,
                     refuses_top_p: true,
                     refuses_top_k: false,
+                    ..Default::default()
                 },
                 ..Default::default()
             }],

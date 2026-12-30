@@ -97,8 +97,13 @@ pub(crate) fn build_model_menu(source: &BackendSource, provider: &str) -> Select
             .map(str::to_owned)
             .unwrap_or_else(|| flashagent_tui::prettify_model_id(&m.id));
         let mut tags = vec![tr(if m.is_loaded { "● loaded" } else { "○ available" }).to_owned()];
+        if m.limits.openrouter_estimate {
+            tags.push("OpenRouter".to_owned());
+        }
         if let Some(tokens) = m.prompt_budget() {
-            tags.push(flashagent_llm::thinking::token_count_label(tokens));
+            let label = flashagent_llm::thinking::token_count_label(tokens);
+            let estimated = m.limits.openrouter_estimate && m.limits.prompt.is_none();
+            tags.push(if estimated { format!("≈{label}") } else { label });
         }
         if m.supports_tools {
             tags.push(tr("tools").to_owned());
@@ -145,11 +150,8 @@ pub(crate) fn build_model_menu_with_orchestrators(source: &BackendSource, config
 /// model offers them, plus the two the app adds: `auto`, which learns, and
 /// `default`, the server's own.
 ///
-/// Nothing here is invented. A model that reports `xhigh` or `max` gets those
-/// as choices; a model that reports nothing gets `off` alone rather than a
-/// ladder of levels its API would refuse. This is the one list the picker, the
-/// Settings row and `/effort` all read, so they cannot disagree about what the
-/// model takes.
+/// A discovered profile can come from the gateway or a marked public
+/// catalog match. Without either, only auto and off are offered.
 pub(crate) fn effort_choices(source: &BackendSource) -> Vec<String> {
     if persistent::hosted(source) {
         return persistent::LEVELS.into_iter().map(str::to_owned).collect();
@@ -257,7 +259,11 @@ pub(crate) fn build_effort_menu(
         items.push(SelectItem::with_description("xhigh", flashagent_tui::i18n::tr("Maximum thinking budget for difficult tasks"), "xhigh".to_string()));
         items.push(SelectItem::with_description("max", flashagent_tui::i18n::tr("The most thinking the model will do"), "max".to_string()));
     }
-    SelectMenu::new(flashagent_tui::i18n::tr("Thinking effort"), items).with_noun(flashagent_tui::select::Noun::OPTIONS)
+    let mut title = flashagent_tui::i18n::tr("Thinking effort").to_owned();
+    if source.discovery().and_then(|d| d.model(model).map(|m| m.limits.openrouter_estimate)).unwrap_or(false) {
+        title.push_str(" · OpenRouter");
+    }
+    SelectMenu::new(title, items).with_noun(flashagent_tui::select::Noun::OPTIONS)
 }
 
 pub(crate) fn thinking_summary_str(source: &BackendSource, current_effort: &str) -> String {
@@ -498,5 +504,41 @@ mod rewind_confirm_tests {
         };
         let joined: String = rc.render(80).into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("will not change any files"));
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use flashagent_llm::{Client, DiscoveredModel, Endpoint, ModelLimits, ServerDiscovery, ThinkingProfile};
+
+    #[test]
+    fn model_and_effort_picker_follow_the_catalog_source_across_switches() {
+        let source = BackendSource(Client::new(Endpoint::detect("https://gateway.example/v1", None), "listed"));
+        let listed = DiscoveredModel {
+            id: "listed".into(),
+            context_length: Some(1_000_000),
+            limits: ModelLimits { openrouter_estimate: true, ..Default::default() },
+            thinking: ThinkingProfile {
+                presets: vec!["low".into(), "high".into(), "max".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let unknown = DiscoveredModel {
+            id: "unknown".into(), thinking: ThinkingProfile::unreported(), ..Default::default()
+        };
+        source.0.adopt_discovery(&ServerDiscovery { models: vec![listed, unknown], ..Default::default() });
+        let menu = build_model_menu(&source, "test");
+        assert!(menu.items[0].description.as_deref().unwrap().contains("OpenRouter · ≈1M"));
+        assert!(!menu.items[1].description.as_deref().unwrap().contains("OpenRouter"));
+        let memory = flashagent_core::EffortMemory::default();
+        let levels = build_effort_menu(&source, &memory, "listed");
+        assert!(levels.title.contains("OpenRouter"));
+        assert_eq!(effort_choices(&source), ["auto", "low", "high", "max"]);
+        assert_eq!(levels.items.iter().map(|i| &i.value).collect::<Vec<_>>(), effort_choices(&source).iter().collect::<Vec<_>>());
+        source.set_model("unknown");
+        assert!(!build_effort_menu(&source, &memory, "unknown").title.contains("OpenRouter"));
+        assert_eq!(effort_choices(&source), ["auto", "off"]);
     }
 }

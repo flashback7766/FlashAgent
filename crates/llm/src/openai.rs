@@ -672,7 +672,7 @@ async fn discover_gemini(client: &Client, generation: u64) -> Option<ServerDisco
         headers.insert("x-goog-api-key", value);
     }
     let val = client.get_json(&url, &headers, Duration::from_secs(5)).await?;
-    apply_listing(client, generation, &url, &val, None)
+    apply_listing(client, generation, &url, &val, None).await
 }
 
 /// A server on this machine or network answers at once; a cloud API's list
@@ -723,13 +723,24 @@ pub(crate) async fn discover(client: &Client, generation: u64) -> Option<ServerD
             (url, val)
         }
     };
+    // This gateway publishes a single OpenAI list. Avoid three extra
+    // authenticated probes of unrelated paths on every new connection.
+    if crate::protocol::url_host(&base).as_deref() == Some("bansos.gratis") {
+        let (url, listing) = probe(format!("{base}/models")).await;
+        if let Some(val) = listing {
+            if let Some(disc) = apply_listing(client, generation, &url, &val, None).await {
+                return Some(disc);
+            }
+        }
+        return without_listing(client, generation, &base, &headers).await;
+    }
     let v0_url = format!("{root}/api/v0/models");
 
     let cached = client.working_models_url.read().clone();
     if let Some(url) = cached {
         if let (_, Some(val)) = probe(url.clone()).await {
             let extra = if url.ends_with("/api/v1/models") { probe(v0_url.clone()).await.1 } else { None };
-            if let Some(disc) = apply_listing(client, generation, &url, &val, extra.as_ref()) {
+            if let Some(disc) = apply_listing(client, generation, &url, &val, extra.as_ref()).await {
                 return Some(disc);
             }
         }
@@ -752,22 +763,26 @@ pub(crate) async fn discover(client: &Client, generation: u64) -> Option<ServerD
     for (url, val) in &results {
         let Some(val) = val else { continue };
         let extra = if url.ends_with("/api/v1/models") { v0 } else { None };
-        if let Some(disc) = apply_listing(client, generation, url, val, extra) {
+        if let Some(disc) = apply_listing(client, generation, url, val, extra).await {
             return Some(disc);
         }
     }
 
+    without_listing(client, generation, &base, &headers).await
+}
+
+async fn without_listing(client: &Client, generation: u64, base: &str, headers: &reqwest::header::HeaderMap) -> Option<ServerDiscovery> {
     // Nothing listed. Before calling the server dead, find out whether it is
     // merely slow: a cloud list that outran its timeout is a server that is
     // working, and the status bar saying "no answer" while it streams is the
     // kind of lie that sends someone to reboot a machine that is fine.
-    if reachable_without_listing(client, &base, &headers).await {
+    if reachable_without_listing(client, base, headers).await {
         // Through the same gate as a real listing: if the endpoint changed while
         // the probe was in flight, this answer belongs to a server nobody is
         // talking to any more.
         if client.generation() == generation {
             let disc = ServerDiscovery {
-                base_url: base.clone(),
+                base_url: base.to_owned(),
                 reachable_without_listing: true,
                 ..Default::default()
             };
@@ -787,7 +802,7 @@ async fn reachable_without_listing(client: &Client, base: &str, headers: &reqwes
 
 /// A model list that answered at `url`; `extra_v0` is LM Studio's older list,
 /// which knows things the newer one does not.
-fn apply_listing(
+async fn apply_listing(
     client: &Client,
     generation: u64,
     url: &str,
@@ -812,6 +827,9 @@ fn apply_listing(
     }
     if models.is_empty() {
         return None;
+    }
+    if kind == ServerKind::Other && extra_v0.is_none() {
+        crate::catalog::enrich(url, val, &mut models).await;
     }
     client.settle_discovery(generation, models, kind, Some(url.to_string()))
 }
@@ -1363,14 +1381,14 @@ mod tests {
         assert!(body(&b, &[ChatMessage::user("hi")], &[], &opts).get("top_k").is_some());
     }
 
-    #[test]
-    fn discovery_keeps_the_model_named_exactly_and_knows_openrouter_from_lm_studio() {
+    #[tokio::test]
+    async fn discovery_keeps_the_model_named_exactly_and_knows_openrouter_from_lm_studio() {
         let b = client("https://openrouter.ai/api/v1", "openai/gpt-4o");
         let listing = serde_json::json!({ "data": [
             { "id": "openai/gpt-4o-audio-preview", "context_length": 128000 },
             { "id": "openai/gpt-4o", "context_length": 128000 }
         ] });
-        let disc = apply_listing(&b, 0, "https://openrouter.ai/api/v1/models", &listing, None).expect("discovered");
+        let disc = apply_listing(&b, 0, "https://openrouter.ai/api/v1/models", &listing, None).await.expect("discovered");
         assert_eq!(b.model(), "openai/gpt-4o");
         assert_eq!(disc.kind, crate::thinking::ServerKind::Other);
     }
@@ -1748,8 +1766,8 @@ mod tests {
         assert!(last.get("reasoning_effort").is_none() && last["top_p"].is_number() && last["top_k"].is_number(), "{last}");
     }
 
-    #[test]
-    fn cloud_model_lists_say_what_each_model_takes() {
+    #[tokio::test]
+    async fn cloud_model_lists_say_what_each_model_takes() {
         let b = client("https://openrouter.ai/api/v1", "deepseek/deepseek-r1");
         let openrouter = serde_json::json!({ "data": [
             { "id": "deepseek/deepseek-r1", "context_length": 163840, "architecture": { "input_modalities": ["text"] },
@@ -1757,7 +1775,7 @@ mod tests {
             { "id": "openai/gpt-4o", "context_length": 128000, "architecture": { "input_modalities": ["text", "image"] },
               "supported_parameters": ["max_tokens", "tools"] }
         ] });
-        let disc = apply_listing(&b, 0, "https://openrouter.ai/api/v1/models", &openrouter, None).unwrap();
+        let disc = apply_listing(&b, 0, "https://openrouter.ai/api/v1/models", &openrouter, None).await.unwrap();
         let r1 = &disc.models[0];
         assert!(r1.supports_tools && !r1.supports_vision && r1.context_length == Some(163840));
         assert_eq!(r1.thinking.protocol, ThinkingProtocol::ReasoningObject);
@@ -1766,14 +1784,14 @@ mod tests {
         assert!(gpt.supports_vision && gpt.thinking.is_unreported(), "no reasoning parameter: nothing claimed");
 
         let groq = serde_json::json!({ "object": "list", "data": [ { "id": "llama-3.3-70b-versatile", "owned_by": "Meta", "context_window": 131072, "active": true } ] });
-        let disc = apply_listing(&client("https://api.groq.com/openai/v1", "m"), 0, "https://api.groq.com/openai/v1/models", &groq, None).unwrap();
+        let disc = apply_listing(&client("https://api.groq.com/openai/v1", "m"), 0, "https://api.groq.com/openai/v1/models", &groq, None).await.unwrap();
         assert_eq!(disc.models[0].context_length, Some(131072));
 
         let mistral = serde_json::json!({ "object": "list", "data": [
             { "id": "mistral-embed", "capabilities": { "completion_chat": false, "function_calling": false }, "max_context_length": 8192 },
             { "id": "pixtral-large-latest", "capabilities": { "completion_chat": true, "function_calling": true, "vision": true }, "max_context_length": 131072 }
         ] });
-        let disc = apply_listing(&client("https://api.mistral.ai/v1", "m"), 0, "https://api.mistral.ai/v1/models", &mistral, None).unwrap();
+        let disc = apply_listing(&client("https://api.mistral.ai/v1", "m"), 0, "https://api.mistral.ai/v1/models", &mistral, None).await.unwrap();
         assert_eq!(disc.models.len(), 1, "the embedding model is not offered for chat");
         assert!(disc.models[0].supports_tools && disc.models[0].supports_vision);
         assert_eq!(disc.models[0].max_context_length, Some(131072));
