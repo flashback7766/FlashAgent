@@ -1,5 +1,17 @@
 # Changelog
 
+## b835 — Model discovery for Bansos and compatible gateways
+
+- **Bansos.** Use Custom with `https://bansos.gratis/v1`. When the gateway
+  lists only IDs, F3 and F4 show context, tools, vision and reasoning levels
+  from the live OpenRouter catalog. Estimated windows carry an ≈ mark.
+- **Privacy.** FlashAgent fetches the full public list without your API key,
+  model names or conversation. Matching happens locally. No test generations
+  run during discovery. Set `FLASHAGENT_CATALOG_HOSTS=` to turn it off.
+- **Compatibility.** Exact IDs and unambiguous short names keep the gateway's
+  original model ID. A configured context window overrides the estimate.
+  The gateway list stays available if the public catalog is unreachable.
+
 ## b830 — A clearer work log, more reliable search and Qwen4 token counts
 
 - **Chat.** Follow live steps under one guide. When the turn finishes,
