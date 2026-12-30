@@ -49,7 +49,7 @@ name sent to Bansos stays unchanged. FlashAgent never sends chat requests to
 OpenRouter as part of this lookup.
 
 **OpenRouter** marks catalog information in the model and effort pickers.
-**≈** marks an estimated context window. These are reference values for
+`~` marks an estimated context window. These are reference values for
 context, tools, image input and reasoning levels. The gateway can impose
 other limits or ignore fields. A configured context window takes precedence
 over the estimate. Gateway entries that already include capability or limit

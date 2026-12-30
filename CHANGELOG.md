@@ -4,7 +4,7 @@
 
 - **Bansos.** Use Custom with `https://bansos.gratis/v1`. When the gateway
   lists only IDs, F3 and F4 show context, tools, vision and reasoning levels
-  from the live OpenRouter catalog. Estimated windows carry an ≈ mark.
+  from the live OpenRouter catalog. Estimated windows start with `~`.
 - **Privacy.** FlashAgent fetches the full public list without your API key,
   model names or conversation. Matching happens locally. No test generations
   run during discovery. Set `FLASHAGENT_CATALOG_HOSTS=` to turn it off.

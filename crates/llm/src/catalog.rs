@@ -230,7 +230,7 @@ mod tests {
         let m = &models[0];
         assert_eq!(m.id, "model-x");
         assert!(m.limits.openrouter_estimate && m.supports_tools && m.supports_vision);
-        assert!(m.capabilities_summary().contains("OpenRouter · ≈"));
+        assert!(m.capabilities_summary().contains("OpenRouter · ~"));
         assert_eq!(m.prompt_budget(), Some(1_050_000));
         assert_eq!(m.limits.output, None);
         assert!(m.persistent.is_none() && !m.tool_progress);

@@ -103,7 +103,7 @@ pub(crate) fn build_model_menu(source: &BackendSource, provider: &str) -> Select
         if let Some(tokens) = m.prompt_budget() {
             let label = flashagent_llm::thinking::token_count_label(tokens);
             let estimated = m.limits.openrouter_estimate && m.limits.prompt.is_none();
-            tags.push(if estimated { format!("≈{label}") } else { label });
+            tags.push(if estimated { format!("~{label}") } else { label });
         }
         if m.supports_tools {
             tags.push(tr("tools").to_owned());
@@ -530,7 +530,7 @@ mod catalog_tests {
         };
         source.0.adopt_discovery(&ServerDiscovery { models: vec![listed, unknown], ..Default::default() });
         let menu = build_model_menu(&source, "test");
-        assert!(menu.items[0].description.as_deref().unwrap().contains("OpenRouter · ≈1M"));
+        assert!(menu.items[0].description.as_deref().unwrap().contains("OpenRouter · ~1M"));
         assert!(!menu.items[1].description.as_deref().unwrap().contains("OpenRouter"));
         let memory = flashagent_core::EffortMemory::default();
         let levels = build_effort_menu(&source, &memory, "listed");

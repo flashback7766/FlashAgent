@@ -139,7 +139,7 @@ impl DiscoveredModel {
     /// the gauge and the compaction are about what a request may carry.
     pub fn context_display(&self) -> Option<String> {
         let len = self.prompt_budget()?;
-        let prefix = if self.limits.openrouter_estimate && self.limits.prompt.is_none() { "≈" } else { "" };
+        let prefix = if self.limits.openrouter_estimate && self.limits.prompt.is_none() { "~" } else { "" };
         Some(format!("{prefix}{} ctx", token_count_label(len)))
     }
 
